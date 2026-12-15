@@ -5,7 +5,6 @@ const assert = require('node:assert/strict');
 
 const {
   buildPartnerMoveSet,
-  simulateCombatSecondsPerDefeat,
 } = require('../electron/scout/combat-sim');
 
 test('Combat simulation prefers the partner equipped moves over the species learnset', () => {
