@@ -190,6 +190,36 @@ test('Electron client UI locales maintain full key and placeholder parity and co
 
 });
 
+test('time-to-kill and ETA labels are resolved through the locale bundle', () => {
+  const appJs = fs.readFileSync(path.join(UI_DIR, 'app.js'), 'utf8');
+  const start = appJs.indexOf('function formatTtk(');
+  const end = appJs.indexOf('\n  function regionDisplayName(', start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+
+  const t = (key, vars = {}) => {
+    const suffix = Object.entries(vars).map(([name, value]) => `|${name}=${value}`).join('');
+    return `${key}${suffix}`;
+  };
+  const getNumberFormat = (key, options = {}) => new Intl.NumberFormat('en', options);
+  const sandbox = { t, getNumberFormat };
+  vm.runInNewContext(
+    `${appJs.slice(start, end)}\n` +
+    'globalThis.testTtk = formatTtk;\n' +
+    'globalThis.testEta = formatEtaFromPerHour;\n' +
+    'const formatInt = (value) => String(Math.round(Number(value)));',
+    sandbox,
+  );
+
+  assert.equal(sandbox.testTtk(0.5), 'time.underOneSecond');
+  assert.equal(sandbox.testTtk(12.34), 'time.seconds|value=12.3');
+  assert.equal(sandbox.testTtk(80), 'time.minutesSeconds|minutes=1|seconds=20');
+  assert.equal(sandbox.testEta(2), 'time.minutesShort|value=30');
+  assert.equal(sandbox.testEta(1), 'time.hoursShort|value=1');
+  assert.equal(sandbox.testEta(1 / 48), 'time.hoursShort|value=48');
+  assert.equal(sandbox.testEta(1 / 240), 'time.daysShort|value=10');
+});
+
 test('restoring wrong-game automation settings clears and persists the disabled preference', () => {
   const appJs = fs.readFileSync(path.join(UI_DIR, 'app.js'), 'utf8');
   const start = appJs.indexOf('function clearWrongGameAutomationPreference(');
@@ -353,7 +383,7 @@ test(
       assert.equal(report.bountyCandidate, 'Venusaur');
       assert.equal(report.automationVisible, true);
       assert.equal(report.automationActive, true);
-      assert.equal(report.automationOptionCount, 10);
+      assert.equal(report.automationOptionCount, 11);
       assert.equal(report.automationAccountCount, 4);
       assert.equal(report.accountPreferencesIsolated, true);
       assert.deepEqual(report.rendererErrors, []);

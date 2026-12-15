@@ -50,18 +50,31 @@ function loadMainWithMockElectron() {
       this.visible = options.show;
       this.minimized = false;
       this.focused = false;
+      this.destroyed = false;
+      this.listeners = new Map();
       this.webContents = createWebContents();
       this.contentView = { addChildView() {}, removeChildView() {} };
       windows.push(this);
     }
 
-    static getAllWindows() { return []; }
+    static getAllWindows() { return windows.filter((window) => !window.destroyed); }
 
     loadFile(file) { this.loadedFile = file; return Promise.resolve(); }
 
-    on() { return this; }
+    on(event, fn) {
+      this.listeners.set(event, [...(this.listeners.get(event) || []), fn]);
+      return this;
+    }
 
-    isDestroyed() { return false; }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      for (const fn of this.listeners.get('closed') || []) fn();
+    }
+
+    close() { this.destroy(); }
+
+    isDestroyed() { return this.destroyed; }
 
     isVisible() { return this.visible; }
     isMinimized() { return this.minimized; }
@@ -92,6 +105,7 @@ function loadMainWithMockElectron() {
       userAgentFallback: 'Mozilla/5.0 Chrome/140 Electron/45 Safari/537.36',
       setPath(name, value) { appPaths.set(name, value); },
       requestSingleInstanceLock: () => true,
+      isReady: () => true,
       on(event, fn) { appEvents.set(event, fn); },
       whenReady: () => Promise.resolve(),
       getAppMetrics: () => [],
@@ -449,6 +463,25 @@ test('dashboard IPC channels refuse renderers other than the main window', async
   assert.equal((await harness.invoke('client:get-state')).config.gameUrl, 'https://pokeidle.io/app');
 });
 
+test('dashboard auto-potion preference is validated and scoped per account', async () => {
+  await assert.rejects(
+    async () => harness.invoke('client:set-auto-potion', { slotId: 'main', enabled: 'true' }),
+    /must be a boolean/,
+  );
+  await assert.rejects(
+    async () => harness.invoke('client:set-auto-potion', { slotId: 'unknown', enabled: true }),
+    /Unknown account slot/,
+  );
+  assert.deepEqual(
+    await harness.invoke('client:set-auto-potion', { slotId: 'main', enabled: true }),
+    { status: 'ok', enabled: true },
+  );
+  assert.deepEqual(
+    await harness.invoke('client:set-auto-potion', { slotId: 'main', enabled: false }),
+    { status: 'ok', enabled: false },
+  );
+});
+
 test('capture dispatch releases stale reservations and advances on either battle event format', async (t) => {
   const slotId = 'farm-3';
   const wc = await startSlot(slotId);
@@ -459,10 +492,16 @@ test('capture dispatch releases stale reservations and advances on either battle
   const throws = () => wc.sent.filter(message => message.channel === 'game:ball-throw').map(message => message.payload);
   sendPacket(wc, slotId, { t: 'campo.init', mobs: [1, 2, 3, 4, 5].map(s => ({ s, x: true, xr: s === 4 ? 10 : 30000 })) });
   assert.deepEqual(throws().map(request => request.slot), [1]);
+  const acceptThrow = (request) => harness.ipc.on.get('game:ball-throw-result')(
+    mainFrameEvent(wc),
+    { slotId, requestId: request.requestId, sent: true },
+  );
+  acceptThrow(throws()[0]);
   t.mock.timers.tick(20);
   sendPacket(wc, slotId, { t: 'campo', fora: [2], mobs: [{ s: 3, x: false }, { s: 6, x: true }] });
   sendPacket(wc, slotId, { t: 'batalha', ev: [{ k: 'bola', s: 1 }] });
   assert.deepEqual(throws().map(request => request.slot), [1, 5]);
+  acceptThrow(throws()[1]);
   sendPacket(wc, slotId, { t: 'batalha', ev: [{ t: 'bola', slot: 5 }] });
   assert.deepEqual(throws().map(request => request.slot), [1, 5, 6]);
   const rejected = throws().at(-1);
@@ -550,6 +589,68 @@ test('account sessions deny device and location permissions but keep game permis
   }
 });
 
+test('farm mute overrides persist and survive changes to the mute-farms default', async () => {
+  let state = await harness.invoke('client:get-state');
+  assert.equal(state.slots['farm-1'].muted, true);
+
+  state = await harness.invoke('client:slot-action', { slotId: 'farm-1', action: 'toggle-mute' });
+  assert.equal(state.slots['farm-1'].muted, false);
+  state = await harness.invoke('client:slot-action', { slotId: 'main', action: 'toggle-mute' });
+  assert.equal(state.slots.main.muted, true);
+
+  const configPath = path.join(harness.appPaths.get('userData'), 'client-config.json');
+  const saved = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.deepEqual(saved.mutedBySlot, { main: true, 'farm-1': false });
+
+  state = await harness.invoke('client:save-config', { muteFarmsByDefault: false });
+  assert.equal(state.slots.main.muted, true);
+  assert.equal(state.slots['farm-1'].muted, false);
+  assert.equal(state.slots['farm-2'].muted, false);
+  assert.equal(state.slots['farm-3'].muted, false);
+
+  state = await harness.invoke('client:reset-config');
+  assert.equal(state.slots.main.muted, false);
+  assert.equal(state.slots['farm-1'].muted, true);
+  assert.equal(state.slots['farm-2'].muted, true);
+  assert.equal(state.slots['farm-3'].muted, true);
+});
+
+test('numeric party ids and a string activeId stay matched in the dashboard list', async () => {
+  const wc = await startSlot('farm-2');
+  sendPacket(wc, 'farm-2', {
+    t: 'welcome',
+    hunts: [],
+    estado: {
+      ...PLAYER,
+      activeId: '15',
+      pokemons: [
+        { id: 15, slot: 0, level: 15, hp: 50, maxHp: 50, speciesId: 1 },
+        { id: 25, slot: 1, level: 12, hp: 40, maxHp: 40, speciesId: 4 },
+      ],
+    },
+  });
+
+  const list = await harness.invoke('client:get-pokemon-list', 'farm-2');
+  assert.equal(list.pokemonList.length, 2);
+  assert.deepEqual(list.pokemonList.filter((pokemon) => pokemon.active).map((pokemon) => pokemon.id), [15]);
+
+  sendPacket(wc, 'farm-2', {
+    t: 'estado',
+    estado: { activeId: '25', removedPokemonIds: ['15'] },
+  });
+  const updated = await harness.invoke('client:get-pokemon-list', 'farm-2');
+  assert.deepEqual(updated.pokemonList.map((pokemon) => pokemon.id), [25]);
+  assert.equal(updated.pokemonList[0].active, true);
+  await harness.invoke('client:slot-action', { slotId: 'farm-2', action: 'hibernate' });
+});
+
+test('Auto Capture reports the wrong game with an explicit disabled flag', async () => {
+  await harness.invoke('client:save-config', { gameUrl: 'https://example.com/' });
+  const result = await harness.invoke('client:set-auto-capture', { slotId: 'farm-1', enabled: true });
+  assert.deepEqual(result, { status: 'wrong-game', enabled: false });
+  await harness.invoke('client:save-config', { gameUrl: 'https://pokeidle.io/app' });
+});
+
 test('the dashboard window cannot be navigated away and opens links externally', async () => {
   await new Promise((resolve) => setImmediate(resolve));
   const shell = harness.windows[0].webContents;
@@ -591,4 +692,18 @@ test('a routine telemetry write finishing after quit cannot overwrite the final 
   const zones = JSON.parse(fs.readFileSync(file, 'utf8'))['farm-1'].zones;
   assert.equal(zones.first.layout, 'early');
   assert.equal(zones.last?.layout, 'final');
+});
+
+test('a second launch recreates the dashboard after the macOS window was closed', async () => {
+  await new Promise((resolve) => setImmediate(resolve));
+  const existing = harness.windows.findLast((window) => !window.isDestroyed());
+  assert.ok(existing);
+  existing.destroy();
+  assert.equal(existing.isDestroyed(), true);
+
+  harness.appEvents.get('second-instance')();
+  const recreated = harness.windows.at(-1);
+  assert.notEqual(recreated, existing);
+  assert.equal(recreated.isDestroyed(), false);
+  assert.equal(recreated.loadedFile, path.join(path.resolve(__dirname, '..', 'electron'), 'ui', 'index.html'));
 });

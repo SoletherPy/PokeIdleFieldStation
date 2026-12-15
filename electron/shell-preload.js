@@ -16,6 +16,10 @@ contextBridge.exposeInMainWorld('pokeidleClient', {
     'client:set-auto-switch-xp',
     { slotId, enabled },
   ),
+  setAutoPotion: (slotId, enabled) => ipcRenderer.invoke(
+    'client:set-auto-potion',
+    { slotId, enabled },
+  ),
   setAutoRedeemPass: (slotId, enabled) => ipcRenderer.invoke(
     'client:set-auto-redeem-pass',
     { slotId, enabled },

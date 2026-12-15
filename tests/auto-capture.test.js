@@ -11,6 +11,10 @@ const {
   updateAutoCaptureField,
   updateAutoCaptureBattle,
   collectAutoCaptureThrows,
+  findAutoCaptureThrowBySlot,
+  markAutoCaptureThrowSent,
+  reportAutoCaptureSendResult,
+  confirmAutoCaptureThrow,
   resolveAutoCaptureThrow,
 } = require('../electron/auto-capture');
 
@@ -61,7 +65,13 @@ function createCaptureState({
 
 function resolveAll(state, requests, sent = true) {
   for (const request of requests) {
-    resolveAutoCaptureThrow(state, request.requestId, sent);
+    if (sent) {
+      markAutoCaptureThrowSent(state, request.requestId);
+      reportAutoCaptureSendResult(state, request.requestId, true);
+      resolveAutoCaptureThrow(state, request.requestId, true);
+    } else {
+      resolveAutoCaptureThrow(state, request.requestId, false);
+    }
   }
 }
 
@@ -108,6 +118,107 @@ test('failed sends can retry, while successful sends are deduplicated until the 
   updateAutoCaptureField(state, { mobs: [{ s: 7, x: false }] });
   updateAutoCaptureField(state, { mobs: [{ s: 7, x: true, xr: 30000 }] });
   assert.equal(collectAutoCaptureThrows(state).length, 1);
+});
+
+test('an accepted socket write stays pending until the throw is confirmed', () => {
+  const state = createCaptureState({
+    bodies: [{ slot: 7 }],
+    balls: { 1: 2 },
+    selectedBallIds: [1],
+  });
+  const [request] = collectAutoCaptureThrows(state);
+  markAutoCaptureThrowSent(state, request.requestId);
+  assert.equal(reportAutoCaptureSendResult(state, request.requestId, true), true);
+  assert.equal(state.pending.has(request.requestId), true);
+  assert.equal(state.pending.get(request.requestId).accepted, true);
+  assert.equal(findAutoCaptureThrowBySlot(state, 7), request.requestId);
+  assert.equal(collectAutoCaptureThrows(state).length, 0);
+
+  const confirmed = updateAutoCapturePlayer(state, {
+    balls: { 1: 1 },
+    automation: { ballIds: [1] },
+  });
+  assert.deepEqual(confirmed, [request.requestId]);
+  assert.equal(state.pending.has(request.requestId), false);
+  assert.equal(state.processed.has('7:1'), true);
+  assert.equal(collectAutoCaptureThrows(state).length, 0);
+});
+
+test('an inventory decrease before socket acceptance is held until the socket accepts', () => {
+  const state = createCaptureState({
+    bodies: [{ slot: 7 }],
+    balls: { 1: 2 },
+    selectedBallIds: [1],
+  });
+  const [request] = collectAutoCaptureThrows(state);
+  markAutoCaptureThrowSent(state, request.requestId);
+
+  const early = updateAutoCapturePlayer(state, {
+    balls: { 1: 1 },
+    automation: { ballIds: [1] },
+  });
+  assert.deepEqual(early, []);
+  const pending = state.pending.get(request.requestId);
+  assert.equal(pending.accepted, false);
+  assert.equal(pending.confirmedEarly, true);
+  assert.equal(state.processed.has('7:1'), false);
+
+  assert.equal(reportAutoCaptureSendResult(state, request.requestId, true), true);
+  assert.equal(state.pending.has(request.requestId), false);
+  assert.equal(state.processed.has('7:1'), true);
+});
+
+test('a battle event before socket acceptance is held until the socket accepts', () => {
+  const state = createCaptureState({
+    bodies: [{ slot: 7 }],
+    balls: { 1: 2 },
+    selectedBallIds: [1],
+  });
+  const [request] = collectAutoCaptureThrows(state);
+  markAutoCaptureThrowSent(state, request.requestId);
+
+  assert.equal(confirmAutoCaptureThrow(state, request.requestId), false);
+  assert.equal(resolveAutoCaptureThrow(state, request.requestId, true), false);
+  assert.equal(state.pending.get(request.requestId).confirmedEarly, true);
+  assert.equal(state.processed.has('7:1'), false);
+
+  assert.equal(reportAutoCaptureSendResult(state, request.requestId, true), true);
+  assert.equal(state.processed.has('7:1'), true);
+  assert.equal(state.pending.has(request.requestId), false);
+});
+
+test('a rejected socket write drops a confirmation that arrived early', () => {
+  const state = createCaptureState({
+    bodies: [{ slot: 7 }],
+    balls: { 1: 1 },
+    selectedBallIds: [1],
+  });
+  const [request] = collectAutoCaptureThrows(state);
+  markAutoCaptureThrowSent(state, request.requestId);
+
+  assert.equal(confirmAutoCaptureThrow(state, request.requestId), false);
+  assert.equal(reportAutoCaptureSendResult(state, request.requestId, false), true);
+  assert.equal(state.pending.has(request.requestId), false);
+  assert.equal(state.processed.has('7:1'), false);
+  assert.equal(state.reservedBalls.get(1), 0);
+});
+
+test('a rejected socket write releases the reservation so the same corpse can retry', () => {
+  const state = createCaptureState({
+    bodies: [{ slot: 7 }],
+    balls: { 1: 1 },
+    selectedBallIds: [1],
+  });
+  const [request] = collectAutoCaptureThrows(state);
+  markAutoCaptureThrowSent(state, request.requestId);
+  assert.equal(reportAutoCaptureSendResult(state, request.requestId, false), true);
+  assert.equal(state.pending.has(request.requestId), false);
+  assert.equal(state.reservedBalls.get(1), 0);
+
+  const retry = collectAutoCaptureThrows(state);
+  assert.equal(retry.length, 1);
+  assert.equal(retry[0].slot, 7);
+  assert.notEqual(retry[0].requestId, request.requestId);
 });
 
 test('Auto Capture excludes tower bosses and ignores dead encounters after they expire', () => {

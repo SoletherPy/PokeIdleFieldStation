@@ -49,13 +49,13 @@ function createSessionSummary() {
       const kind = event.k ?? event.t;
       if (kind === 'morte' && event.quem === 'selvagem') {
         totals.defeats += 1;
-        totals.trainerXp += Number(event.xpTreinador ?? event.xp) || 0;
-        totals.pokemonXp += Number(event.xpPokemon ?? event.xp) || 0;
+        totals.trainerXp += Number(event.xpTreinador ?? event.xp ?? 0) || 0;
+        totals.pokemonXp += Number(event.xpPokemon ?? 0) || 0;
         totals.gold += Number(event.ouro) || 0;
         changed = true;
       } else if (kind === 'bossMorto') {
-        totals.trainerXp += Number(event.xpTreinador ?? event.xp) || 0;
-        totals.pokemonXp += Number(event.xpPokemon ?? event.xp) || 0;
+        totals.trainerXp += Number(event.xpTreinador ?? event.xp ?? 0) || 0;
+        totals.pokemonXp += Number(event.xpPokemon ?? 0) || 0;
         totals.gold += Number(event.valor) || 0;
         changed = true;
       } else if (kind === 'capturado') {

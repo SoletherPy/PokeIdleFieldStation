@@ -117,6 +117,23 @@ function createPlayerStateStore() {
     };
   }
 
+  function normalizeScalarFields(fields) {
+    if (fields && fields.activeId != null) {
+      return { ...fields, activeId: String(fields.activeId) };
+    }
+    return fields;
+  }
+
+  function buildPartyMap(members) {
+    const map = new Map();
+    for (const member of (members ?? [])) {
+      if (member && member.id !== undefined) {
+        map.set(String(member.id), member);
+      }
+    }
+    return map;
+  }
+
   function applyUpdate(frame) {
     if (!frame || typeof frame !== 'object') {
       return baseFields ? snapshot() : null;
@@ -134,12 +151,13 @@ function createPlayerStateStore() {
       dexMud,
       removedPokedexKeys,
       dexFora,
-      ...scalarFields
+      ...rawScalarFields
     } = frame;
+    const scalarFields = normalizeScalarFields(rawScalarFields);
 
     if (full || cheio || !baseFields) {
       baseFields = { ...scalarFields };
-      partyById = new Map((fullParty ?? []).map((member) => [member.id, member]));
+      partyById = buildPartyMap(fullParty);
       partyDirty = true;
       return snapshot();
     }
@@ -147,19 +165,20 @@ function createPlayerStateStore() {
     Object.assign(baseFields, scalarFields);
 
     if (Array.isArray(fullParty)) {
-      partyById = new Map(fullParty.map((member) => [member.id, member]));
+      partyById = buildPartyMap(fullParty);
       partyDirty = true;
     }
     for (const updated of (updatedPokemons ?? pkMud ?? [])) {
       if (updated && updated.id !== undefined) {
-        if (partyById.get(updated.id) !== updated) {
-          partyById.set(updated.id, updated);
+        const id = String(updated.id);
+        if (partyById.get(id) !== updated) {
+          partyById.set(id, updated);
           partyDirty = true;
         }
       }
     }
     for (const removedId of (removedPokemonIds ?? pkFora ?? [])) {
-      if (partyById.delete(removedId)) partyDirty = true;
+      if (partyById.delete(String(removedId))) partyDirty = true;
     }
 
     const pokedexAdditions = updatedPokedex ?? dexMud;

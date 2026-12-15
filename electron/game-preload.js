@@ -375,9 +375,17 @@ let catalogSyncInFlight = false;
 let catalogRetryCount = 0;
 let catalogRetryTimer = null;
 
+function catalogRetryDelayMs() {
+  if (catalogRetryCount <= 1) return 2000;
+  if (catalogRetryCount === 2) return 4000;
+  if (catalogRetryCount === 3) return 8000;
+  return 30_000;
+}
+
 async function ensureCatalogSynced() {
   if (catalogSyncInFlight || !shouldObserveCurrentOrigin()) return;
   clearTimeout(catalogRetryTimer);
+  catalogRetryTimer = null;
   catalogSyncInFlight = true;
   let synced = false;
   try {
@@ -414,11 +422,13 @@ async function ensureCatalogSynced() {
     // Will retry below or on next welcome packet if page wasn't ready yet.
   } finally {
     catalogSyncInFlight = false;
-    if (!synced && catalogRetryCount < 3) {
+    if (!synced) {
+      // Keep retrying with a capped backoff until both catalogs are stored or the page
+      // unloads. The extractor may run before assets/creatures.json is served.
       catalogRetryCount += 1;
       catalogRetryTimer = setTimeout(() => {
         ensureCatalogSynced();
-      }, 2000 * catalogRetryCount);
+      }, catalogRetryDelayMs());
     }
   }
 }
@@ -457,6 +467,7 @@ function handleBridgeMessage(data) {
     rawPayload: data.rawPayload,
   });
   if (data.packetType === 'welcome') {
+    catalogRetryCount = 0;
     ensureCatalogSynced();
   }
 }
@@ -522,6 +533,20 @@ if (shouldObserveCurrentOrigin()) {
     webFrame.executeJavaScript(policy.script, true).catch((error) => {
       console.warn(`[Performance] Failed to apply the profile policy for ${slotId}:`, error);
     });
+  });
+
+  // The main process asks for a fresh extraction when Route Scout or Auto Restock reports a
+  // missing catalog. Reset the backoff so the request runs immediately.
+  ipcRenderer.on('game:request-catalog', () => {
+    if (!shouldObserveCurrentOrigin()) return;
+    catalogRetryCount = 0;
+    ensureCatalogSynced();
+  });
+
+  window.addEventListener('DOMContentLoaded', () => {
+    if (!shouldObserveCurrentOrigin()) return;
+    catalogRetryCount = 0;
+    ensureCatalogSynced();
   });
 
   registerGameCommand(

@@ -55,6 +55,20 @@ test('session summary withholds net profit when observed expenses cannot be pric
   assert.equal(snapshot.spendComplete, false);
   assert.equal(snapshot.netProfit, null);
   assert.equal(snapshot.rates.trainerXp, 1200);
+  assert.equal(snapshot.pokemonXp, 0);
+  assert.equal(snapshot.rates.pokemonXp, 0);
+});
+
+test('generic xp credits only the trainer for wild and boss defeats', () => {
+  const summary = createSessionSummary();
+  summary.start(0);
+  summary.recordEvents([
+    { k: 'morte', quem: 'selvagem', xp: 20 },
+    { k: 'bossMorto', xp: 30 },
+  ]);
+  const snapshot = summary.snapshot(60_000);
+  assert.equal(snapshot.trainerXp, 50);
+  assert.equal(snapshot.pokemonXp, 0);
 });
 
 test('battle events using the t discriminator contribute to the same session totals', () => {

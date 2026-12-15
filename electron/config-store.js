@@ -48,6 +48,7 @@ function defaultClientConfig() {
     lowRamMode: true,
     farmFpsCap: 15,
     muteFarmsByDefault: true,
+    mutedBySlot: {},
     accounts: ACCOUNT_SLOTS.map((slot) => ({ ...slot })),
     windowBounds: { width: 1440, height: 900 },
   };
@@ -95,12 +96,23 @@ function normalizeClientConfig(raw = {}, legacyRaw = null) {
     windowBounds.y = Math.round(Number(boundsSource.y));
   }
 
+  const rawMutedBySlot = source.mutedBySlot && typeof source.mutedBySlot === 'object'
+    ? source.mutedBySlot
+    : {};
+  const mutedBySlot = {};
+  for (const slot of ACCOUNT_SLOTS) {
+    if (typeof rawMutedBySlot[slot.id] === 'boolean') {
+      mutedBySlot[slot.id] = rawMutedBySlot[slot.id];
+    }
+  }
+
   return {
     gameUrl,
     autoStartAll: typeof source.autoStartAll === 'boolean' ? source.autoStartAll : defaults.autoStartAll,
     lowRamMode: typeof source.lowRamMode === 'boolean' ? source.lowRamMode : defaults.lowRamMode,
     farmFpsCap: clampInt(source.farmFpsCap, 5, 60, defaults.farmFpsCap),
     muteFarmsByDefault: typeof source.muteFarmsByDefault === 'boolean' ? source.muteFarmsByDefault : defaults.muteFarmsByDefault,
+    mutedBySlot,
     accounts,
     windowBounds,
   };

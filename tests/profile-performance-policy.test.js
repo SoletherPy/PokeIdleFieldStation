@@ -80,6 +80,48 @@ test('performance policy preserves an account’s explicit Optimized and Ultra p
   assert.equal(storage.getItem('pifm:previous-ultra-setting'), null);
 });
 
+test('an asynchronous Ultra click is not repeated once the stored value catches up', () => {
+  const storage = createPageStorage({ 'cfg-ultra': '0' });
+  const timers = [];
+  let clicks = 0;
+  const toggle = {
+    click() {
+      clicks += 1;
+      // The game writes localStorage after the click handler returns.
+    },
+  };
+  const settingsHost = {
+    onclick() {},
+    querySelector(selector) { return selector === '#cfg-ultra' ? toggle : null; },
+  };
+  const document = {
+    getElementById(id) {
+      if (id === 'cfg-corpo') return settingsHost;
+      if (id === 'modal') return { classList: { contains: () => true } };
+      return null;
+    },
+  };
+
+  vm.runInNewContext(buildProfilePerformancePolicyScript({ lowRamMode: true, ultraSaver: true }), {
+    globalThis: {},
+    window: {},
+    localStorage: storage,
+    document,
+    console: { warn() {} },
+    setTimeout(callback, delay) {
+      timers.push({ callback, delay });
+      return timers.length;
+    },
+  });
+
+  assert.equal(clicks, 1);
+  assert.equal(timers.length, 1);
+  storage.setItem('cfg-ultra', '1');
+  timers.shift().callback();
+  assert.equal(clicks, 1);
+  assert.equal(timers.length, 0);
+});
+
 test('a delayed Ultra attempt cannot override a newer visible-profile policy', () => {
   const storage = createPageStorage({ 'cfg-ultra': '0' });
   const timers = [];

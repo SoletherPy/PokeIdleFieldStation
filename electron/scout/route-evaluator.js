@@ -508,7 +508,7 @@ function simulateZonePerformance(zone, partner, partnerMoves, matchupLookup, con
     looktype: iconSpecies?.looktype ?? null,
     level: zoneLevel,
     region: resolveZoneRegion(zone),
-    accessible: (context.player?.level ?? Infinity) >= zoneLevel,
+    accessible: (Number.isFinite(Number(context.player?.level)) ? Number(context.player.level) : 0) >= zoneLevel,
     cadenceOrigin: layoutTiming.cadenceOrigin,
     layoutName: layoutTiming.layoutName,
     signatureMove: signatureMove ? { name: signatureMove.name, type: signatureMove.type } : null,
@@ -734,7 +734,7 @@ function evaluateRoutes(partner, rawContext = {}, preferences = {}) {
     ? preferences.capture
     : resolveCaptureConfiguration(context.player, context.worldRules, context.allZones, timestamp);
 
-  const autoPotion = preferences.autoPotion !== false;
+  const autoPotion = preferences.autoPotion === true;
   const accessibleOnly = preferences.accessibleOnly !== false;
   const rankingMode = normalizeRankingMode(preferences.rankingMode);
 
@@ -780,8 +780,11 @@ function evaluateRoutes(partner, rawContext = {}, preferences = {}) {
 
   const evaluatedRoutes = [];
   let evaluatedZoneCount = 0;
+  const trainerLevel = Number.isFinite(Number(context.player?.level))
+    ? Number(context.player.level)
+    : 0;
   for (const zone of (context.zones ?? [])) {
-    if (accessibleOnly && !((context.player?.level ?? Infinity) >= readZoneLevel(zone))) {
+    if (accessibleOnly && !(trainerLevel >= readZoneLevel(zone))) {
       // Locked zones are discarded below when accessibleOnly is set, so skip their (most
       // expensive, high-HP) combat simulation and only keep the zone count accurate.
       if (zoneHasSimulatableSpawns(zone, context.speciesCatalog)) evaluatedZoneCount += 1;
@@ -857,6 +860,7 @@ function evaluateRoutes(partner, rawContext = {}, preferences = {}) {
     underdogShield,
     bounties,
     bestiary,
+    autoPotion,
     hasAoeDisc: Boolean(preparedPartner.tmAoe),
     capture: capture && {
       ball: capture.ball,
@@ -897,7 +901,9 @@ function evaluateSingleBountySlot(
   const rankingMode = normalizeRankingMode(preferences.rankingMode);
   const metricField = RANKING_METRICS[rankingMode] ?? 'partnerXpPerHour';
   const allZones = context.allZones;
-  const trainerLevel = context.player?.level ?? Infinity;
+  const trainerLevel = Number.isFinite(Number(context.player?.level))
+    ? Number(context.player.level)
+    : 0;
   const accessibleZones = allZones.filter((zone) => readZoneLevel(zone) <= trainerLevel);
   const siblingEffects = activeEffects.filter((effect) => effect.slotIndex !== slotIndex);
 

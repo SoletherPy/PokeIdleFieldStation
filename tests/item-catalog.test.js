@@ -61,6 +61,48 @@ test('item catalog extractor reads /assets/items.json and keeps only heal and re
   assert.equal(result.items[0].icon, undefined, 'only the fields automation needs are sent');
 });
 
+test('catalog sync retries with a capped backoff until both catalogs are stored', async () => {
+  const start = preloadSource.indexOf('let catalogSyncInFlight');
+  const end = preloadSource.indexOf('\nconst RESULT_CHANNEL_BY_PACKET_TYPE', start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+
+  const delays = [];
+  let catalogReady = false;
+  const context = {
+    ipcRenderer: {
+      invoke: async () => ({
+        species: !catalogReady,
+        items: !catalogReady,
+      }),
+      send() {},
+    },
+    webFrame: { executeJavaScript: async () => ({}) },
+    shouldObserveCurrentOrigin: () => true,
+    buildCatalogExtractorScript: () => '',
+    buildItemCatalogExtractorScript: () => '',
+    setTimeout: (callback, delay) => {
+      delays.push(delay);
+      return delays.length;
+    },
+    clearTimeout() {},
+  };
+  vm.runInNewContext(
+    `${preloadSource.slice(start, end)}\nglobalThis.runCatalogSync = ensureCatalogSynced;`,
+    context,
+  );
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await context.runCatalogSync();
+  }
+  assert.deepEqual(delays, [2000, 4000, 8000, 30_000, 30_000]);
+
+  catalogReady = true;
+  const scheduled = delays.length;
+  await context.runCatalogSync();
+  assert.equal(delays.length, scheduled, 'a successful sync stops scheduling retries');
+});
+
 test('slot item catalogs merge the base catalog with welcome items, welcome winning by id', () => {
   const sharedItemCatalog = { revision: 1, items: BASE_ITEMS.slice(0, 3) };
   const { sandbox } = runMainFunction(
@@ -126,11 +168,13 @@ test('refreshing a slot catalog reconciles session spending', () => {
 
 function loadApplyAutoRestock(worldRules) {
   const warnings = [];
+  const catalogRequests = [];
   const { fn } = runMainFunction('function applyAutoRestock(', '\nfunction handleAutomationPacketResult(', {
     planAutoRestock: () => ({ orders: [], automationPacket: { t: 'auto.set' }, pokemon: null, revive: null }),
     isOfficialPokeIdleUrl: () => true,
     clearAutoRestockTimer: () => {},
     dispatchNextAutoRestockPacket: () => {},
+    requestCatalogExtraction: (runtime) => catalogRequests.push(runtime),
     console: { warn: (message) => warnings.push(message) },
   });
   const runtime = {
@@ -146,16 +190,22 @@ function loadApplyAutoRestock(worldRules) {
     status: 'running',
     sessionSummary: { snapshot: () => ({}) },
   };
-  return { apply: () => fn('farm-1', runtime), runtime, warnings };
+  return {
+    apply: () => fn('farm-1', runtime),
+    runtime,
+    warnings,
+    catalogRequests,
+  };
 }
 
-test('Auto Restock waits for the base item catalog instead of reporting a missing Revive', () => {
+test('Auto Restock waits for the base item catalog and asks the view to extract it again', () => {
   const harness = loadApplyAutoRestock({ itemCatalog: [], ballCatalog: [], baseItemCatalogLoaded: false });
   assert.equal(harness.apply().status, 'queued');
   assert.equal(harness.warnings.length, 0);
+  assert.equal(harness.catalogRequests.length, 1);
 });
 
-test('Auto Restock reports a genuinely missing Revive only once', () => {
+test('Auto Restock reports a genuinely missing Revive only once and requests a catalog refresh', () => {
   const harness = loadApplyAutoRestock({ itemCatalog: [], ballCatalog: [], baseItemCatalogLoaded: true });
   for (let i = 0; i < 5; i += 1) {
     harness.runtime.autoRestock.lastAttemptSignature = null;
@@ -163,4 +213,5 @@ test('Auto Restock reports a genuinely missing Revive only once', () => {
     assert.equal(harness.apply().status, 'missing-basic-revive');
   }
   assert.equal(harness.warnings.length, 1);
+  assert.equal(harness.catalogRequests.length, 5);
 });
