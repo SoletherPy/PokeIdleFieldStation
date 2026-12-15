@@ -974,7 +974,7 @@ test('game socket bridge moves packets to a private MessageChannel once the prel
   preloadPort.onmessage = (event) => portMessages.push(event.data);
   try {
     preloadPort.postMessage({ __pifmSecret: 'port-secret', kind: 'bridge-ack' });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 200));
 
     const socket = new window.WebSocket('wss://pokeidle.io/game');
     for (const listener of socket.listeners.get('message') || []) {

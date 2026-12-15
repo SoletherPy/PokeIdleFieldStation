@@ -17,7 +17,6 @@ const LEVELS = ['log', 'info', 'warn', 'error'];
  */
 function createFileLogger(logDir, { fileName = 'main.log', maxBytes = DEFAULT_MAX_BYTES } = {}) {
   const filePath = path.join(logDir, fileName);
-  let stream = null;
   let bytes = 0;
   let capped = false;
 
@@ -35,16 +34,12 @@ function createFileLogger(logDir, { fileName = 'main.log', maxBytes = DEFAULT_MA
     } catch {
       bytes = 0;
     }
-    stream = fs.createWriteStream(filePath, { flags: 'a' });
-    stream.on('error', () => {
-      stream = null;
-    });
   } catch {
-    stream = null;
+    return { filePath, write() {}, close() {} };
   }
 
   function write(level, args) {
-    if (!stream || capped) return;
+    if (capped) return;
     let line;
     try {
       line = `${new Date().toISOString()} [${level}] ${util.format(...args)}\n`;
@@ -54,19 +49,22 @@ function createFileLogger(logDir, { fileName = 'main.log', maxBytes = DEFAULT_MA
     bytes += Buffer.byteLength(line);
     if (bytes > maxBytes * 2) {
       capped = true;
-      stream.write(`${new Date().toISOString()} [warn] Log size limit reached; further messages are not saved this session.\n`);
+      try {
+        fs.appendFileSync(filePath, `${new Date().toISOString()} [warn] Log size limit reached; further messages are not saved this session.\n`);
+      } catch {
+        // Logging must never take the app down.
+      }
       return;
     }
-    stream.write(line);
+    try {
+      fs.appendFileSync(filePath, line);
+    } catch {
+      // Logging must never take the app down.
+    }
   }
 
   function close() {
-    try {
-      stream?.end();
-    } catch {
-      // Ignore.
-    }
-    stream = null;
+    // Writes are synchronous, so all data is flushed before close returns.
   }
 
   return { filePath, write, close };

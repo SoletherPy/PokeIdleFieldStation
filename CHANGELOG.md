@@ -2,7 +2,7 @@
 
 All notable changes to PokeIdle Field Station are documented in this file.
 
-## [Unreleased]
+## [0.2.2] - 2026-12-15
 
 ### Changed
 
@@ -11,6 +11,10 @@ All notable changes to PokeIdle Field Station are documented in this file.
 
 ### Fixed
 
+- Route Scout combat simulation and field telemetry now handle cooldowns, gaps, stalls, wave boundaries and partner changes consistently.
+- Auto Capture reserves, confirmation ordering and stale-battle recovery now advance safely across supported battle event formats.
+- Auto Switch XP detects accepted route changes that have no effect and retries or waits before giving up.
+- Dashboard auto-potion preferences now reach account automation, and session summary, hunt and capture spending stay consistent as catalog data arrives.
 - `launch_client.sh` had Windows (CRLF) line endings, so it failed immediately on Linux and macOS (`env: 'sh\r'` / `set: invalid option`). It now uses LF, enforced by a new `.gitattributes`.
 - Linux AppImage and macOS artifact names contained spaces (`${productName}`); GitHub renames such assets, so `latest-linux.yml` pointed to a file that did not exist and AppImage auto-updates could not download. Release artifacts use space-free names matching their update metadata.
 - A crashed or failed account view stayed attached as a blank native view that covered its own "Reload" placeholder; it is now detached so the placeholder and its button are visible.

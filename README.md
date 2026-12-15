@@ -4,7 +4,7 @@
 
 Field Station is the new interface for PokeIdle Farm Manager. The Electron desktop client embeds four isolated sessions (**Main**, **Farm 1**, **Farm 2**, and **Farm 3**) inside one native window using separate persistent Chromium storage partitions, and includes the built-in passive **Route Scout**.
 
-Current version: **0.2.1**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current version: **0.2.2**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Highlights
 
