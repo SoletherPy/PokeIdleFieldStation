@@ -121,23 +121,65 @@ function applySpeedIvFlatReduction(intervalMs, speedIv) {
   return Math.max(BATTLE_CONSTANTS.minFlatCooldownMs, reduced);
 }
 
+function readEquippedMoveName(move) {
+  if (typeof move === 'string') return move.trim();
+  if (move && typeof move === 'object') {
+    const name = move.name ?? move.nome ?? move.move ?? move.id;
+    return name == null ? '' : String(name).trim();
+  }
+  return '';
+}
+
+function resolveEquippedMoves(partner, speciesAttacks) {
+  const rawEquipped = [partner?.attacks, partner?.moves, partner?.golpes]
+    .find((list) => Array.isArray(list) && list.length > 0);
+  if (!rawEquipped) {
+    return null;
+  }
+
+  const byName = new Map();
+  for (const attack of speciesAttacks) {
+    const key = readEquippedMoveName(attack).toLowerCase();
+    if (key && !byName.has(key)) byName.set(key, attack);
+  }
+
+  const resolved = [];
+  for (const equipped of rawEquipped) {
+    const name = readEquippedMoveName(equipped);
+    const fromCatalog = byName.get(name.toLowerCase());
+    if (fromCatalog) {
+      resolved.push(fromCatalog);
+    } else if (equipped && typeof equipped === 'object' && Number(equipped.power) > 0) {
+      // A move the compact species catalog does not know (for example a game-injected
+      // special move) still has to be simulated from the partner's own entry.
+      resolved.push({ ...equipped, name: name || equipped.name });
+    }
+  }
+  return resolved;
+}
+
 function buildPartnerMoveSet(partner, species) {
   const partnerLevel = partner?.level ?? 1;
   const speedIv = partner?.ivs?.speed;
+  const speciesAttacks = Array.isArray(species?.attacks) ? species.attacks : [];
+  // PokeIdle only lets a partner use its equipped moves. The species list is the learnset,
+  // used only when the partner snapshot carries no equipped move list at all.
+  const equippedMoves = resolveEquippedMoves(partner, speciesAttacks);
+  const moves = equippedMoves ?? speciesAttacks.filter(
+    (move) => (move.learnLevel ?? 1) <= partnerLevel,
+  );
 
-  return (species?.attacks ?? [])
-    .filter((move) => (move.learnLevel ?? 1) <= partnerLevel)
-    .map((move) => {
-      const baseCd = Number(move.cooldownMs) > 0
-        ? Number(move.cooldownMs)
-        : deriveCooldownFromPowerMs(move.power);
+  return moves.map((move) => {
+    const baseCd = Number(move.cooldownMs) > 0
+      ? Number(move.cooldownMs)
+      : deriveCooldownFromPowerMs(move.power);
 
-      return {
-        ...move,
-        type: move.type ? String(move.type).toUpperCase() : 'NORMAL',
-        cooldownMs: applySpeedDiscountToCooldown(baseCd, species.baseSpeed, speedIv),
-      };
-    });
+    return {
+      ...move,
+      type: move.type ? String(move.type).toUpperCase() : 'NORMAL',
+      cooldownMs: applySpeedDiscountToCooldown(baseCd, species.baseSpeed, speedIv),
+    };
+  });
 }
 
 function calculateHitDamage(level, movePower, attackStat, defenseStat, hasStab, effectiveness) {

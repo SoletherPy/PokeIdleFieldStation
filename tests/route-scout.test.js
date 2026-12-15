@@ -104,6 +104,23 @@ test('Route Scout ranks accessible zones and returns combat and reward metrics',
   assert.ok(report.routes[0].clearsPerHour > 0);
 });
 
+test('a missing trainer level locks every route instead of unlocking them', () => {
+  const { context, partner } = createRouteFixture();
+  context.player = { ...context.player, level: undefined };
+
+  const unfiltered = evaluateRoutes(partner, context, { accessibleOnly: false });
+  assert.equal(unfiltered.routes[0].accessible, false);
+
+  const accessible = evaluateRoutes(partner, context, { accessibleOnly: true });
+  assert.equal(accessible.routes.length, 0);
+});
+
+test('Route Scout defaults auto-potion off and reports when it is modeled', () => {
+  const { context, partner } = createRouteFixture();
+  assert.equal(evaluateRoutes(partner, context).autoPotion, false);
+  assert.equal(evaluateRoutes(partner, context, { autoPotion: true }).autoPotion, true);
+});
+
 test('Route Scout uses /hunt map pace and capture-tier data', () => {
   const timing = resolveZoneLayoutTiming({ slug: 'caterpie' }, huntTimingData);
   assert.equal(timing.layoutName, 'heracross');
@@ -278,6 +295,41 @@ test('field telemetry restores sanitized zone layouts, waves, and measured pace'
   assert.equal(telemetry.getZoneWaveCount('viridian_grove').count, 5);
   assert.equal(telemetry.getObservedClearsPerHour('viridian_grove', 'charizard-1'), 10);
   assert.equal(telemetry.toJSON().zones.viridian_grove.wave.extraSpawns, 1);
+});
+
+test('field telemetry reopens the same route visit after a mid-route partner change', () => {
+  const telemetry = createFieldTelemetry();
+  telemetry.setActivePartner('charizard-1', 0, 0);
+  telemetry.enterZone({ slug: 'grove', mobs: [{ s: 1 }] }, 0);
+  telemetry.recordFieldTick({ mobs: [{ s: 1, x: true }] }, 0, 600_000);
+
+  telemetry.setActivePartner('venusaur-2', 0, 600_000);
+  telemetry.recordFieldTick({ mobs: [{ s: 1, x: false }] }, 0, 600_001);
+  telemetry.recordFieldTick({ mobs: [{ s: 1, x: true }] }, 0, 900_000);
+  telemetry.finalizeVisit(0, 1_200_000);
+
+  assert.equal(telemetry.getObservedClearsPerHour('grove', 'charizard-1'), 6);
+  assert.equal(telemetry.getObservedClearsPerHour('grove', 'venusaur-2'), 6);
+});
+
+test('field telemetry starts a new wave window after a successful commit', () => {
+  const telemetry = createFieldTelemetry();
+  telemetry.enterZone({ slug: 'grove', mobs: [] }, 0);
+  const tick = (x, at) => telemetry.recordFieldTick({ mobs: [{ s: 1, x }] }, 0, at);
+  for (const [at, x] of [
+    [0, false], [10, true], [20, false],
+    [3000, true], [5000, false],
+    [5010, true], [5020, false],
+    [8000, true], [10000, false],
+    [10010, true], [10020, false],
+  ]) {
+    tick(x, at);
+  }
+  tick(true, 600_000);
+  assert.equal(telemetry.getZoneWaveCount('grove').recordedAt, 600_000);
+
+  tick(false, 600_001);
+  assert.equal(telemetry.getZoneWaveCount('grove').recordedAt, 600_000);
 });
 
 test('telemetry serializes and restores partner IDs that coincide with object method names', () => {

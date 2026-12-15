@@ -62,8 +62,9 @@ test('main-process caches bounty extra-spawn calculations until zone or bounty s
   assert.equal(spawnCalls, 4);
 });
 
-test('bounty cache checks automation identity before rebuilding its signature', () => {
+test('bounty cache detects in-place automation mutations while reusing the spawn walk', () => {
   let stringifyCalls = 0;
+  let resolveCalls = 0;
   const testJson = {
     ...JSON,
     stringify(...args) {
@@ -77,7 +78,10 @@ test('bounty cache checks automation identity before rebuilding its signature', 
     {
       JSON: testJson,
       resolveCycleDateKey: () => 'cycle-day',
-      resolveActiveBountyEffects: () => [{}],
+      resolveActiveBountyEffects: () => {
+        resolveCalls += 1;
+        return [{}];
+      },
       bountyExtraSpawnCount: () => 1,
     },
   );
@@ -91,11 +95,63 @@ test('bounty cache checks automation identity before rebuilding its signature', 
   assert.equal(computeExtraSpawns(runtime), 1);
   const firstSignatureCalls = stringifyCalls;
   assert.equal(computeExtraSpawns(runtime), 1);
-  assert.equal(stringifyCalls, firstSignatureCalls);
-
-  runtime.player.automation = { bounties: { slots: [{ activeSpeciesId: 2 }] } };
-  assert.equal(computeExtraSpawns(runtime), 1);
   assert.equal(stringifyCalls, firstSignatureCalls + 1);
+  assert.equal(resolveCalls, 1);
+
+  // A later estado can mutate the same automation object in place; the serialized board
+  // must invalidate the cache even though the object identity is unchanged.
+  runtime.player.automation.bounties.slots[0].activeSpeciesId = 2;
+  assert.equal(computeExtraSpawns(runtime), 1);
+  assert.equal(stringifyCalls, firstSignatureCalls + 2);
+  assert.equal(resolveCalls, 2);
+});
+
+test('Auto Restock owns and clears its follow-up timer', () => {
+  const start = mainSource.indexOf('function clearAutoRestockTimer(');
+  const end = mainSource.indexOf('\nfunction applyAutoRestock(', start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+  let nextTimerId = 0;
+  const timers = new Map();
+  const cleared = [];
+  const sandbox = {
+    setTimeout(run, delay) {
+      const id = ++nextTimerId;
+      timers.set(id, { run, delay });
+      return id;
+    },
+    clearTimeout(id) {
+      cleared.push(id);
+      timers.delete(id);
+    },
+    sendAutomationPacket: () => 1,
+    applyAutoRestock: () => {},
+  };
+  vm.runInNewContext(
+    `${mainSource.slice(start, end)}\n` +
+    'globalThis.testClear = clearAutoRestockTimer;\n' +
+    'globalThis.testDispatch = dispatchNextAutoRestockPacket;',
+    sandbox,
+  );
+  const state = {
+    pending: { index: 1, packets: [{}], requestId: null, signature: 'sig-1' },
+    retryTimer: null,
+    followUpTimer: null,
+    lastAttemptSignature: null,
+  };
+  sandbox.testDispatch('main', { autoRestock: state });
+
+  assert.equal(state.pending, null);
+  assert.equal(state.lastAttemptSignature, 'sig-1');
+  assert.equal(timers.get(state.retryTimer).delay, 15 * 60_000);
+  assert.equal(timers.get(state.followUpTimer).delay, 300);
+
+  const retryTimer = state.retryTimer;
+  const followUpTimer = state.followUpTimer;
+  sandbox.testClear(state);
+  assert.equal(state.retryTimer, null);
+  assert.equal(state.followUpTimer, null);
+  assert.deepEqual(cleared, [retryTimer, followUpTimer]);
 });
 
 test('game packet decoder parses raw WebSocket payloads once and keeps object payloads compatible', () => {
@@ -215,6 +271,7 @@ test('Auto Heal activates the first party slot at the Center and retries the cac
         return { ready: true, report: { routes: [] } };
       },
       resolveBestXpRoute: () => ({ slug: 'best-xp-route' }),
+      resolveAutoPotionPreference: () => false,
       clearAutoHealResume: (runtime) => {
         runtime.autoHeal.resumePending = false;
       },
@@ -303,6 +360,7 @@ test('Auto Restock reuses Scout route results for 60 seconds and invalidates on 
       sharedCatalog: sandbox.sharedCatalog,
       evaluateSlotScout: sandbox.evaluateSlotScout,
       resolveBestXpRoute: sandbox.resolveBestXpRoute,
+      resolveAutoPotionPreference: () => false,
     },
   );
   const runtime = {

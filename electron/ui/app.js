@@ -27,6 +27,7 @@
     'autoCapture',
     'autoHeal',
     'autoSwitchXp',
+    'autoPotion',
     'refillPotions',
     'refillPokeballs',
     'refillRevives',
@@ -254,14 +255,19 @@
 
   function formatTtk(seconds) {
     const s = Number(seconds);
-    if (!Number.isFinite(s) || s < 1) return '<1 s';
+    if (!Number.isFinite(s) || s < 1) return t('time.underOneSecond');
     if (s < 60) {
-      return `${getNumberFormat('fixed1', {
-        minimumFractionDigits: 1,
-        maximumFractionDigits: 1,
-      }).format(s)} s`;
+      return t('time.seconds', {
+        value: getNumberFormat('fixed1', {
+          minimumFractionDigits: 1,
+          maximumFractionDigits: 1,
+        }).format(s),
+      });
     }
-    return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+    return t('time.minutesSeconds', {
+      minutes: formatInt(Math.floor(s / 60)),
+      seconds: formatInt(Math.round(s % 60)),
+    });
   }
 
   function formatElapsed(ms) {
@@ -298,9 +304,9 @@
     const rate = Number(perHour);
     if (!(rate > 0)) return '—';
     const hours = 1 / rate;
-    if (hours < 1) return `${formatInt(Math.max(1, hours * 60))} min`;
-    if (hours < 100) return `${formatInt(hours)} h`;
-    return `${formatInt(hours / 24)} d`;
+    if (hours < 1) return t('time.minutesShort', { value: formatInt(Math.max(1, hours * 60)) });
+    if (hours < 100) return t('time.hoursShort', { value: formatInt(hours) });
+    return t('time.daysShort', { value: formatInt(hours / 24) });
   }
 
   function regionDisplayName(regionId) {
@@ -1109,6 +1115,21 @@
     return true;
   }
 
+  async function restoreAutoPotionSettings() {
+    const enabledSlots = ACCOUNT_IDS.filter((slotId) => automationUi.accounts[slotId].autoPotion === true);
+    const outcomes = await Promise.all(enabledSlots.map(async (slotId) => {
+      try {
+        return { slotId, result: await client.setAutoPotion(slotId, true) };
+      } catch (error) {
+        return { slotId, error };
+      }
+    }));
+    const failedRequest = outcomes.find((outcome) => outcome.error);
+    if (failedRequest) {
+      showToast(failedRequest.error?.message || t('error.requestFailed'), true);
+    }
+  }
+
   async function restoreAutoHealSettings() {
     const enabledSlots = ACCOUNT_IDS.filter((slotId) => automationUi.accounts[slotId].autoHeal);
     const outcomes = await Promise.all(enabledSlots.map(async (slotId) => {
@@ -1323,6 +1344,7 @@
     if (!appState) return '';
     const slot = appState.slots?.[scoutUi.slotId];
     return JSON.stringify([currentLocale, scoutUi.slotId, scoutUi.pokemonId, scoutUi.mode, scoutUi.unlockedOnly, scoutUi.region,
+      automationUi.accounts[scoutUi.slotId]?.autoPotion === true,
       appState.catalogLoaded, slot?.status, slot?.connected, slot?.trainerLevel, slot?.activePokemon?.id,
       slot?.activePokemon?.level, slot?.currentZone, slot?.pokemonListRevision]);
   }
@@ -1498,6 +1520,7 @@
     if (report.gymPodium) badges.push(`<span class="scout-mod-chip gold">${escapeHtml(t('scout.badgeGym', { place: report.gymPodium.rank, pct: report.gymPodium.bonusPct }))}</span>`);
     if (report.demoralized) badges.push(`<span class="scout-mod-chip warning">${escapeHtml(t('scout.badgeDemoralized'))}</span>`);
     if (report.hasAoeDisc) badges.push(`<span class="scout-mod-chip">${escapeHtml(t('scout.badgeAoe'))}</span>`);
+    if (report.autoPotion) badges.push(`<span class="scout-mod-chip">${escapeHtml(t('scout.badgeAutoPotion'))}</span>`);
     if (report.xpMultipliers) badges.push(`<span class="scout-mod-chip">${escapeHtml(t('scout.badgeXpSplit', { pk: Number(report.xpMultipliers.partner || 1).toFixed(2), tr: Number(report.xpMultipliers.trainer || 1).toFixed(2) }))}</span>`);
     badgesEl.hidden = badges.length === 0;
     badgesEl.innerHTML = badges.join('');
@@ -1552,7 +1575,7 @@
       <strong>${escapeHtml(metricText)}</strong><div class="scout-featured-sub">${escapeHtml(t('scout.clearsRate', { val: formatSmallNumber(top.clearsPerHour) }))} · ${escapeHtml(t('scout.partnerXpRate', { val: formatCompact(top.partnerXpPerHour) }))}</div></article>
       <div class="scout-route-list">${routeCards}</div>
       ${remaining > 0 ? `<button class="scout-show-more" id="scout-show-more" type="button">${escapeHtml(t('scout.showMore', { count: formatInt(remaining) }))}</button>` : ''}
-      <p class="scout-footer-note">${escapeHtml(t('scout.footerSummary', { shown: formatInt(shown.length), total: formatInt(routes.length), ms: formatInt(report.computeTimeMs), level: formatInt(response.trainerLevel || 0) }))}<br>${escapeHtml(report.hasAoeDisc ? t('scout.footerAoeNote') : t('scout.footerStandardNote'))}</p>`;
+      <p class="scout-footer-note">${escapeHtml(t('scout.footerSummary', { shown: formatInt(shown.length), total: formatInt(routes.length), ms: formatInt(report.computeTimeMs), level: formatInt(response.trainerLevel || 0) }))}<br>${escapeHtml(report.hasAoeDisc ? t('scout.footerAoeNote') : (report.autoPotion ? t('scout.footerPotionNote') : t('scout.footerStandardNote')))}</p>`;
   }
 
   function renderBountyBoard(response) {
@@ -1636,6 +1659,7 @@
       const response = await client.evaluateScout({
         slotId: scoutUi.slotId, partnerId: scoutUi.pokemonId || undefined,
         rankingMode: ['xp', 'gold', 'shiny', 'shards'].includes(scoutUi.mode) ? scoutUi.mode : 'xp',
+        autoPotion: automationUi.accounts[scoutUi.slotId]?.autoPotion === true,
         accessibleOnly: scoutUi.unlockedOnly, region: scoutUi.mode === 'bounties' ? '' : scoutUi.region,
         // The Bounty Board roughly doubles the cost; only compute it when it is shown.
         includeBountyBoard: scoutUi.mode === 'bounties',
@@ -1926,6 +1950,12 @@
       }
       automationUi.accounts[automationUi.slotId][key] = input.checked;
       persistAutomationPreferences();
+      if (key === 'autoPotion') {
+        void client.setAutoPotion(automationUi.slotId, input.checked).catch((error) => {
+          showToast(error?.message || t('error.requestFailed'), true);
+        });
+        scheduleScoutRefresh(true);
+      }
     });
 
     // Route Scout partner selection and route accessibility filter
@@ -2165,6 +2195,9 @@
       const initialState = await client.getState();
       applyIncomingState(initialState);
       scheduleViewportBoundsSync(true);
+      await restoreAutoPotionSettings().catch((error) => {
+        showToast(error?.message || t('error.requestFailed'), true);
+      });
       void restoreAutoHealSettings().catch((error) => {
         showToast(error?.message || t('error.requestFailed'), true);
       });

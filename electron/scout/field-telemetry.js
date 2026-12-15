@@ -162,7 +162,7 @@ function createFieldTelemetry(initialSnapshot = null) {
 
     const observedCount = estimateSpawnWaveCount(allBursts);
     if (observedCount == null) {
-      return;
+      return false;
     }
 
     const clampedExtras = Number.isFinite(Number(extraSpawns))
@@ -170,7 +170,7 @@ function createFieldTelemetry(initialSnapshot = null) {
       : 0;
     const baseWaveCount = observedCount - clampedExtras;
     if (baseWaveCount <= 0) {
-      return;
+      return false;
     }
 
     const record = ensureZoneRecord(visit.slug);
@@ -181,6 +181,7 @@ function createFieldTelemetry(initialSnapshot = null) {
       layout: visit.layout ?? null,
       recordedAt: timestamp,
     };
+    return true;
   }
 
   function finalizeVisit(extraSpawns = 0, timestamp = Date.now()) {
@@ -208,9 +209,26 @@ function createFieldTelemetry(initialSnapshot = null) {
 
   function setActivePartner(partnerOrId, extraSpawns = 0, timestamp = Date.now()) {
     const nextKey = toPartnerKey(partnerOrId);
-    if (nextKey !== activePartnerKey) {
-      finalizeVisit(extraSpawns, timestamp);
-      activePartnerKey = nextKey;
+    if (nextKey === activePartnerKey) {
+      return;
+    }
+
+    const previousVisit = activeVisit;
+    finalizeVisit(extraSpawns, timestamp);
+    activePartnerKey = nextKey;
+
+    if (previousVisit?.slug) {
+      activeVisit = {
+        slug: previousVisit.slug,
+        layout: previousVisit.layout,
+        partnerKey: activePartnerKey,
+        enteredAt: timestamp,
+        clears: 0,
+        slotStates: new Map(previousVisit.slotStates),
+        burstHistory: [],
+        pendingBurst: 0,
+        lastSpawnAt: null,
+      };
     }
   }
 
@@ -280,7 +298,12 @@ function createFieldTelemetry(initialSnapshot = null) {
     }
 
     if (timestamp - activeVisit.enteredAt >= LIVE_WAVE_FLUSH_MS) {
-      commitVisitWave(activeVisit, extraSpawns, timestamp);
+      if (commitVisitWave(activeVisit, extraSpawns, timestamp)) {
+        activeVisit.enteredAt = timestamp;
+        activeVisit.burstHistory = [];
+        activeVisit.pendingBurst = 0;
+        activeVisit.lastSpawnAt = null;
+      }
     }
   }
 

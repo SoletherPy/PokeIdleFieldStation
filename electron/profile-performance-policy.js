@@ -55,12 +55,24 @@ function buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }) {
           onComplete(true);
           return;
         }
-      }
-
-      if (attempt < 20) {
+        if (attempt < 20) {
+          // The game may persist the toggle asynchronously; wait before deciding
+          // whether a retry is needed so one attempt never clicks twice.
+          setTimeout(() => {
+            if ((Number(globalThis[POLICY_REVISION_KEY]) || 0) !== policyRevision) return;
+            if (readUltra() === target) {
+              onComplete(true);
+              return;
+            }
+            setUltra(target, onComplete, attempt + 1);
+          }, 250);
+          return;
+        }
+      } else if (attempt < 20) {
         setTimeout(() => setUltra(target, onComplete, attempt + 1), 250);
         return;
       }
+
       console.warn('[Performance] Could not apply the Ultra Battery Saver preference.');
       onComplete(false);
     }

@@ -23,14 +23,15 @@ const {
 
 const mainSource = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.js'), 'utf8');
 
-function runMainFunction(startMarker, endMarker, globals = {}) {
+function runMainFunction(startMarker, endMarker, globals = {}, exportName = null) {
   const start = mainSource.indexOf(startMarker);
   const end = mainSource.indexOf(endMarker, start);
   assert.notEqual(start, -1, `Missing main-process function: ${startMarker}`);
   assert.notEqual(end, -1, `Missing end marker: ${endMarker}`);
   const sandbox = { ...globals };
+  const name = exportName || startMarker.slice('function '.length).split('(')[0];
   vm.runInNewContext(
-    `${mainSource.slice(start, end)}\nglobalThis.testFunction = ${startMarker.slice('function '.length).split('(')[0]};`,
+    `${mainSource.slice(start, end)}\nglobalThis.testFunction = ${name};`,
     sandbox,
   );
   return { sandbox, fn: sandbox.testFunction };
@@ -307,6 +308,11 @@ test('Auto Switch XP separates route-changing inputs from routine level and best
     pokemons: [{ ...player.pokemons[0], attacks: [{ name: 'Thunderbolt' }] }],
   }, 'catalog-1', 3);
   assert.notEqual(newMoves.major, base.major);
+  const movesFallback = buildAutoSwitchXpSignatures({
+    ...player,
+    pokemons: [{ ...player.pokemons[0], attacks: [], moves: [{ name: 'Spark' }] }],
+  }, 'catalog-1', 3);
+  assert.equal(movesFallback.major, base.major);
   assert.notEqual(buildAutoSwitchXpSignatures(player, 'catalog-2', 3).major, base.major);
   assert.notEqual(buildAutoSwitchXpSignatures({ ...player, activeId: 8 }, 'catalog-1', 3).major, base.major);
 });
@@ -315,6 +321,7 @@ function loadApplyAutoSwitchXp(overrides = {}) {
   const sent = [];
   const scoutCalls = [];
   const retries = [];
+  const confirmations = [];
   let signatures = { major: 'major-1', minor: 'minor-1' };
   let now = 1_000_000;
   const deferred = [];
@@ -350,6 +357,17 @@ function loadApplyAutoSwitchXp(overrides = {}) {
         },
       });
     },
+    scheduleAutoSwitchXpConfirmationTimeout: (slotId, runtime, requestId) => {
+      confirmations.push({
+        requestId,
+        run() {
+          if (runtime.autoSwitchXp.pendingRequestId !== requestId) return;
+          runtime.autoSwitchXp.pendingSlug = null;
+          runtime.autoSwitchXp.pendingRequestId = null;
+          applyFunction(slotId, runtime);
+        },
+      });
+    },
     evaluateSlotScout: (params) => {
       scoutCalls.push(params);
       return { ready: true, report: { routes: [] } };
@@ -358,7 +376,12 @@ function loadApplyAutoSwitchXp(overrides = {}) {
     console: { error() {}, warn() {} },
     ...overrides,
   };
-  const { fn } = runMainFunction('function applyAutoSwitchXp(', '\nfunction clearAutoHealHealRetry(', globals);
+  const { fn } = runMainFunction(
+    'function resolveAutoPotionPreference(',
+    '\nfunction clearAutoHealHealRetry(',
+    globals,
+    'applyAutoSwitchXp',
+  );
   applyFunction = fn;
   const runtime = {
     status: 'running',
@@ -371,7 +394,7 @@ function loadApplyAutoSwitchXp(overrides = {}) {
       },
     },
     welcome: {},
-    player: { huntSlug: 'old-route' },
+    player: { level: 40, huntSlug: 'old-route' },
     autoHeal: { enabled: false },
     autoSwitchXp: {
       enabled: true,
@@ -400,14 +423,102 @@ function loadApplyAutoSwitchXp(overrides = {}) {
       const retry = retries.shift();
       retry?.run();
     },
+    runConfirmation() {
+      const confirmation = confirmations.shift();
+      confirmation?.run();
+    },
+    confirmationCount: () => confirmations.length,
   };
 }
+
+test('Scout auto-potion is opt-in and requires a heal item in stock', () => {
+  const runtime = {
+    status: 'running',
+    welcome: { zones: [], worldRules: { itemCatalog: [{ id: 10, category: 'heal' }] } },
+    player: { level: 20, activeId: 15, items: {}, pokemons: [{ id: 15, level: 20 }] },
+    telemetry: {},
+  };
+  const { fn: prepare } = runMainFunction(
+    'function requestCatalogExtraction(',
+    '\n// Synchronous path used by automation',
+    {
+      ACCOUNT_IDS: ['main', 'farm-1'],
+      activeSlot: 'main',
+      slots: new Map([['main', runtime]]),
+      sharedCatalog: { version: 'v1', speciesMap: new Map([[1, {}]]) },
+      ELEMENT_TYPES: ['FIRE'],
+    },
+    'prepareSlotScout',
+  );
+
+  assert.equal(prepare({ slotId: 'main', partnerId: '15' }).request.preferences.autoPotion, false);
+  assert.equal(prepare({ slotId: 'main', autoPotion: true }).request.preferences.autoPotion, false);
+  assert.equal(prepare({ slotId: 'main', autoPotion: 'true' }).request.preferences.autoPotion, false);
+
+  runtime.player.items = { 10: 1 };
+  const withStock = prepare({ slotId: 'main', autoPotion: true });
+  assert.equal(withStock.request.preferences.autoPotion, true);
+  assert.equal(withStock.request.partner.id, 15);
+});
+
+test('the dashboard auto-potion override feeds automation while unset follows the game', () => {
+  const forced = loadApplyAutoSwitchXp();
+  forced.runtime.player.automation = { autoPotion: false };
+  forced.runtime.autoPotionPreference = true;
+  assert.equal(forced.apply().status, 'sent');
+  assert.equal(forced.scoutCalls[0].autoPotion, true);
+
+  const followed = loadApplyAutoSwitchXp();
+  followed.runtime.player.automation = { autoPotion: true };
+  followed.runtime.autoPotionPreference = false;
+  assert.equal(followed.apply().status, 'sent');
+  assert.equal(followed.scoutCalls[0].autoPotion, true);
+
+  const off = loadApplyAutoSwitchXp();
+  off.runtime.player.automation = { autoPotion: false };
+  assert.equal(off.apply().status, 'sent');
+  assert.equal(off.scoutCalls[0].autoPotion, false);
+});
+
+test('Scout asks the game view to re-extract a missing species catalog', () => {
+  const sent = [];
+  const runtime = {
+    status: 'running',
+    welcome: { zones: [], worldRules: {} },
+    player: { level: 20, activeId: 15, pokemons: [{ id: 15, level: 20 }] },
+    telemetry: {},
+    view: {
+      webContents: {
+        isDestroyed: () => false,
+        send: (channel) => sent.push(channel),
+      },
+    },
+  };
+  const { fn: prepare } = runMainFunction(
+    'function requestCatalogExtraction(',
+    '\n// Synchronous path used by automation',
+    {
+      ACCOUNT_IDS: ['main'],
+      activeSlot: 'main',
+      slots: new Map([['main', runtime]]),
+      sharedCatalog: { version: 'v1', speciesMap: new Map() },
+      ELEMENT_TYPES: [],
+    },
+    'prepareSlotScout',
+  );
+
+  const result = prepare({ slotId: 'main' });
+  assert.equal(result.ready, false);
+  assert.equal(result.reason, 'catalog-loading');
+  assert.deepEqual(sent, ['game:request-catalog']);
+});
 
 test('Auto Switch XP runs Route Scout once per input change instead of on every packet', () => {
   const harness = loadApplyAutoSwitchXp();
   assert.equal(harness.apply().status, 'sent');
   assert.equal(harness.scoutCalls.length, 1);
   assert.equal(harness.scoutCalls[0].includeBountyBoard, false);
+  assert.equal(harness.scoutCalls[0].autoPotion, false);
   assert.equal(harness.sent[0].payload.slug, 'best-route');
 
   // Battle/state packets with unchanged inputs never re-run the simulation.
@@ -463,17 +574,203 @@ test('Auto Switch XP waits for hunt locks and bounds rejected-send retries', () 
 
   const retries = loadApplyAutoSwitchXp();
   assert.equal(retries.apply().status, 'sent');
-  retries.runRetry();
-  retries.runRetry();
+  assert.equal(retries.confirmationCount(), 1);
+
+  // A socket-accepted send stays pending: repeated packets must not resend the same hunt.
+  for (let i = 0; i < 20; i += 1) {
+    assert.equal(retries.apply().status, 'pending');
+  }
+  assert.equal(retries.sent.length, 1);
+
+  // Only the lost-result timeout may retry, and the attempt cap still applies.
+  retries.runConfirmation();
+  assert.equal(retries.sent.length, 2);
+  retries.runConfirmation();
   assert.equal(retries.sent.length, 3);
-  retries.runRetry();
+  retries.runConfirmation();
   assert.equal(retries.sent.length, 3);
   assert.equal(retries.nextRetryDelay(), 60_000);
-  for (let i = 0; i < 20; i += 1) retries.apply();
-  assert.equal(retries.sent.length, 3);
+
   retries.advance(60_000);
   retries.runRetry();
   assert.equal(retries.sent.length, 4);
+});
+
+test('Auto Switch XP waits for a trainer level before evaluating or sending', () => {
+  const harness = loadApplyAutoSwitchXp();
+  harness.runtime.player.level = undefined;
+  assert.equal(harness.apply().status, 'queued');
+  assert.equal(harness.scoutCalls.length, 0);
+  assert.equal(harness.sent.length, 0);
+
+  harness.runtime.player.level = 40;
+  assert.equal(harness.apply().status, 'sent');
+});
+
+test('Auto Switch XP waits for the field zone to follow an accepted hunt change', () => {
+  const harness = loadApplyAutoSwitchXp();
+  harness.runtime.player.huntSlug = 'best-route';
+  harness.runtime.currentZone = 'Pokemon Center';
+  assert.equal(harness.apply().status, 'pending');
+  assert.equal(harness.sent.length, 0);
+
+  harness.runtime.currentZone = 'best-route';
+  assert.equal(harness.apply().status, 'already-best');
+});
+
+test('Auto Switch XP keeps an accepted hunt result pending and retries only a rejection', () => {
+  const cleared = [];
+  const retries = [];
+  const acceptedTimeouts = [];
+  const { fn: handleResult } = runMainFunction(
+    'function handleAutoSwitchXpHuntSelectResult(',
+    '\nfunction ensureAutoSwitchXpReevaluation(',
+    {
+      AUTO_SWITCH_XP_RETRY_MS: 1000,
+      clearTimeout: (timer) => cleared.push(timer),
+      scheduleAutoSwitchXpRetry: (...args) => retries.push(args),
+      scheduleAutoSwitchXpAcceptedTimeout: (...args) => acceptedTimeouts.push(args),
+      console: { warn() {} },
+    },
+  );
+  const runtime = {
+    autoSwitchXp: { pendingSlug: 'best-route', pendingRequestId: 7, retryTimer: 'timer-1' },
+  };
+
+  assert.equal(handleResult('main', runtime, { requestId: 6, sent: true }), false);
+  assert.equal(runtime.autoSwitchXp.pendingRequestId, 7);
+  assert.equal(runtime.autoSwitchXp.retryTimer, 'timer-1');
+
+  assert.equal(handleResult('main', runtime, { requestId: 7, sent: true }), true);
+  assert.equal(runtime.autoSwitchXp.pendingRequestId, 7);
+  assert.equal(runtime.autoSwitchXp.retryTimer, null);
+  assert.deepEqual(cleared, ['timer-1']);
+  assert.deepEqual(acceptedTimeouts, [['main', runtime, 7]]);
+
+  assert.equal(handleResult('main', runtime, { requestId: 7, sent: false }), true);
+  assert.equal(runtime.autoSwitchXp.pendingRequestId, null);
+  assert.equal(retries.length, 1);
+  assert.equal(retries[0][2], 1000);
+});
+
+test('Auto Switch XP recovers when an accepted hunt switch never changes the route', () => {
+  const timers = [];
+  const applied = [];
+  const warnings = [];
+  const { fn: scheduleAccepted } = runMainFunction(
+    'function scheduleAutoSwitchXpAcceptedTimeout(',
+    '\nfunction handleAutoSwitchXpHuntSelectResult(',
+    {
+      AUTO_SWITCH_XP_ACCEPTED_TIMEOUT_MS: 15_000,
+      setTimeout: (run, delay) => {
+        const timer = { run, delay, unref() {} };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimeout: () => {},
+      applyAutoSwitchXp: (slotId, runtime) => applied.push([slotId, runtime]),
+      console: { warn: (message) => warnings.push(message) },
+    },
+  );
+
+  const runtime = {
+    player: { huntSlug: 'old-route' },
+    autoSwitchXp: {
+      bestSlug: 'best-route',
+      pendingSlug: 'best-route',
+      pendingRequestId: 7,
+      retryTimer: null,
+    },
+  };
+  scheduleAccepted('main', runtime, 7);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 15_000);
+
+  timers[0].run();
+  assert.equal(runtime.autoSwitchXp.pendingRequestId, null);
+  assert.equal(runtime.autoSwitchXp.pendingSlug, null);
+  assert.equal(applied.length, 1);
+  assert.equal(warnings.length, 1);
+
+  const arrived = {
+    player: { huntSlug: 'best-route' },
+    autoSwitchXp: {
+      bestSlug: 'best-route',
+      pendingSlug: 'best-route',
+      pendingRequestId: 9,
+      retryTimer: null,
+    },
+  };
+  scheduleAccepted('main', arrived, 9);
+  timers[1].run();
+  assert.equal(arrived.autoSwitchXp.pendingRequestId, null);
+  assert.equal(applied.length, 1);
+});
+
+test('Auto Redeem Pass waits minutes for an accepted claim and retries only a lost result', () => {
+  const timers = [];
+  const warnings = [];
+  const reports = [];
+  let nextTimerId = 0;
+  const start = mainSource.indexOf('function clearAutoBattlePassTimer(');
+  const end = mainSource.indexOf('\nfunction scheduleAutoRestockRetry(', start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+  const sandbox = {
+    AUTO_BATTLE_PASS_CONFIRM_TIMEOUT_MS: 300_000,
+    AUTO_BATTLE_PASS_POLL_MS: 60_000,
+    setTimeout: (run, delay) => {
+      const id = ++nextTimerId;
+      timers.push({ id, run, delay });
+      return { id, unref() {} };
+    },
+    clearTimeout: () => {},
+    reportAutoBattlePassCompletion: () => false,
+    reportAutoBattlePassSendResult: (state, requestId, sent) => {
+      reports.push([requestId, sent]);
+      if (!sent) state.pending = null;
+      return true;
+    },
+    chooseAutoBattlePassRedeemAction: () => null,
+    sendAutomationPacket: () => 1,
+    isOfficialPokeIdleUrl: () => true,
+    console: { warn: (message) => warnings.push(message) },
+  };
+  vm.runInNewContext(
+    `${mainSource.slice(start, end)}\nglobalThis.testApplyBattlePass = applyAutoBattlePass;`,
+    sandbox,
+  );
+  const applyBattlePass = sandbox.testApplyBattlePass;
+  const runtime = {
+    status: 'running',
+    player: {},
+    welcome: {},
+    automationRequests: new Map([['external-1', { owner: 'auto-battle-pass' }]]),
+    view: {
+      webContents: {
+        isDestroyed: () => false,
+        getURL: () => 'https://pokeidle.io/app',
+      },
+    },
+    autoBattlePass: {
+      enabled: true,
+      pending: { requestId: 11, sent: true, day: 321, track: 'free' },
+      pendingExternalRequestId: null,
+      retryTimer: null,
+    },
+  };
+
+  assert.equal(applyBattlePass('main', runtime).status, 'pending');
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 300_000);
+  assert.equal(runtime.autoBattlePass.pending.requestId, 11);
+
+  timers.shift().run();
+  assert.deepEqual(reports, [[11, false]]);
+  assert.equal(runtime.autoBattlePass.pending, null);
+  assert.equal(warnings.some((message) => message.includes('day 321 free')), true);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 2000);
 });
 
 test('resetting a game session clears pending automation and the session summary', () => {

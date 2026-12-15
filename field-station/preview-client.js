@@ -87,6 +87,7 @@ function createPreviewClient() {
     async saveConfig(partial) { config = { ...config, ...partial }; return emit(); },
     async resetConfig() { config = structuredClone(defaults); return emit(); },
     setAutoCapture: preference, setAutoHeal: preference, setAutoRedeemPass: preference,
+    setAutoPotion: preference,
     setAutoSwitchXp: async (_id, enabled) => ({ status: enabled ? 'already-best' : 'disabled', enabled }),
     setAutoRestock: async (_id, _kind, enabled) => preference(_id, enabled),
     setAutoRestockOptions: async (_id, options) => preference(_id, Object.values(options).some(Boolean)),

@@ -31,6 +31,15 @@ function getHuntSwitchLockDelayMs(player, now = Date.now()) {
   return Math.max(0, ...deadlines.map((deadline) => deadline - now));
 }
 
+// Match combat-sim: the first non-empty equipped list wins, so an empty `attacks`
+// array cannot hide the actual moves in `moves` / `golpes`.
+function resolveEquippedMoveList(active) {
+  const candidates = [active?.attacks, active?.moves, active?.golpes];
+  return candidates.find((list) => Array.isArray(list) && list.length > 0)
+    ?? candidates.find((list) => Array.isArray(list))
+    ?? null;
+}
+
 function buildAutoSwitchXpSignature(player, catalogVersion, currentZone, pokedexRevision = 0) {
   if (!player) return '';
 
@@ -50,7 +59,7 @@ function buildAutoSwitchXpSignature(player, catalogVersion, currentZone, pokedex
       level: active.level,
       stats: active.stats,
       types: active.types ?? active.tipos,
-      moves: active.attacks ?? active.moves ?? active.golpes,
+      moves: resolveEquippedMoveList(active),
       tmAoe: active.tmAoe,
       demoralized: active.demoralized ?? active.desmoralizado,
     },
@@ -97,7 +106,7 @@ function buildAutoSwitchXpSignatures(player, catalogVersion, pokedexRevision = 0
       id: active.id,
       speciesId: active.speciesId,
       types: active.types ?? active.tipos,
-      moves: active.attacks ?? active.moves ?? active.golpes,
+      moves: resolveEquippedMoveList(active),
       tmAoe: active.tmAoe,
       demoralized: active.demoralized ?? active.desmoralizado,
     },

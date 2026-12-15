@@ -35,13 +35,16 @@ function updateAutoCapturePlayer(state, player, ballCatalog) {
     ...Object.keys(state.inventorySnapshot),
     ...Object.keys(nextInventory),
   ]);
+  const consumedByBall = new Map();
   for (const ballId of ballIds) {
     const previous = Number(state.inventorySnapshot[ballId]) || 0;
     const next = Number(nextInventory[ballId]) || 0;
     const consumed = Math.max(0, previous - next);
     if (consumed > 0) {
-      const reserved = Number(state.reservedBalls.get(Number(ballId))) || 0;
-      state.reservedBalls.set(Number(ballId), Math.max(0, reserved - consumed));
+      const id = Number(ballId);
+      consumedByBall.set(id, consumed);
+      const reserved = Number(state.reservedBalls.get(id)) || 0;
+      state.reservedBalls.set(id, Math.max(0, reserved - consumed));
     }
   }
   state.inventorySnapshot = { ...nextInventory };
@@ -49,6 +52,26 @@ function updateAutoCapturePlayer(state, player, ballCatalog) {
   if (Array.isArray(ballCatalog) && ballCatalog.length) {
     state.ballCatalog = ballCatalog;
   }
+
+  // A ball leaving the inventory confirms a throw that was already accepted by the
+  // socket. The reservation was released above, so confirmation must not release it again.
+  // A confirmation that races ahead of the socket result is held and applied only if the
+  // socket then reports acceptance.
+  const confirmedRequestIds = [];
+  for (const [requestId, pending] of state.pending) {
+    const remaining = consumedByBall.get(pending.ballId) ?? 0;
+    if (remaining <= 0) continue;
+    if (!pending.sent) continue;
+    if (!pending.accepted) {
+      pending.confirmedEarly = true;
+      continue;
+    }
+    if (resolveAutoCaptureThrow(state, requestId, true)) {
+      confirmedRequestIds.push(requestId);
+      consumedByBall.set(pending.ballId, remaining - 1);
+    }
+  }
+  return confirmedRequestIds;
 }
 
 function updateAutoCaptureField(state, packet, { reset = false, now = Date.now() } = {}) {
@@ -169,7 +192,14 @@ function collectAutoCaptureThrows(state, now = Date.now()) {
 
     const ballId = Number(ball.id);
     const requestId = ++state.nextRequestId;
-    state.pending.set(requestId, { identity, ballId });
+    state.pending.set(requestId, {
+      identity,
+      ballId,
+      slot: mob.slot,
+      sent: false,
+      accepted: false,
+      confirmedEarly: false,
+    });
     state.pendingEncounters.add(identity);
     state.reservedBalls.set(ballId, (Number(state.reservedBalls.get(ballId)) || 0) + 1);
     available[ballId] -= 1;
@@ -184,9 +214,63 @@ function isAutoCaptureThrowCurrent(state, request, now) {
     state.pending.get(request.requestId)?.identity === `${mob.slot}:${mob.encounterId}`;
 }
 
+function findAutoCaptureThrowBySlot(state, slot) {
+  const normalized = Number(slot);
+  if (!Number.isSafeInteger(normalized)) return null;
+  for (const [requestId, pending] of state.pending) {
+    // This finds the queued throw so a confirmation can be recorded. Settlement still goes
+    // through confirmAutoCaptureThrow, which requires the socket to have accepted it.
+    if (pending.sent && pending.slot === normalized) return requestId;
+  }
+  return null;
+}
+
+function markAutoCaptureThrowSent(state, requestId) {
+  const pending = state.pending.get(requestId);
+  if (!pending) return false;
+  pending.sent = true;
+  return true;
+}
+
+// The preload reports whether the socket accepted the packet. Acceptance is not proof that
+// the game threw the ball: keep the encounter pending until a battle event or the inventory
+// count confirms the throw.
+function reportAutoCaptureSendResult(state, requestId, sent) {
+  const pending = state.pending.get(requestId);
+  if (!pending) return false;
+  if (sent) {
+    pending.accepted = true;
+    if (pending.confirmedEarly) {
+      pending.confirmedEarly = false;
+      return resolveAutoCaptureThrow(state, requestId, true);
+    }
+    return true;
+  }
+  return resolveAutoCaptureThrow(state, requestId, false);
+}
+
+function confirmAutoCaptureThrow(state, requestId) {
+  const pending = state.pending.get(requestId);
+  if (!pending?.sent) return false;
+  if (!pending.accepted) {
+    // The game event/inventory delta arrived before the socket result. Hold it until the
+    // preload confirms that the socket accepted the packet; a rejection drops it.
+    pending.confirmedEarly = true;
+    return false;
+  }
+  return resolveAutoCaptureThrow(state, requestId, true);
+}
+
 function resolveAutoCaptureThrow(state, requestId, sent) {
   const pending = state.pending.get(requestId);
   if (!pending) return false;
+  // Confirmation is only meaningful after the socket accepted the packet. Recording an
+  // early confirmation lets a delayed acceptance settle it without treating a rejected
+  // write as a finished throw.
+  if (sent && !pending.accepted) {
+    pending.confirmedEarly = true;
+    return false;
+  }
   state.pending.delete(requestId);
   state.pendingEncounters.delete(pending.identity);
 
@@ -208,5 +292,9 @@ module.exports = {
   updateAutoCaptureBattle,
   collectAutoCaptureThrows,
   isAutoCaptureThrowCurrent,
+  findAutoCaptureThrowBySlot,
+  markAutoCaptureThrowSent,
+  reportAutoCaptureSendResult,
+  confirmAutoCaptureThrow,
   resolveAutoCaptureThrow,
 };
