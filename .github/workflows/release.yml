@@ -25,7 +25,7 @@ jobs:
           - platform: linux
             os: ubuntu-latest
           - platform: mac
-            os: macos-latest
+            os: macos-15-intel
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:

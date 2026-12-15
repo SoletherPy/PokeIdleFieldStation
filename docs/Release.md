@@ -9,7 +9,7 @@ Push a tag matching the `version` in `package.json` (for example, `v0.2.0`) to b
 
 The workflow builds each platform on its native GitHub Actions runner and publishes the release only after all platform builds pass.
 
-The build jobs have a 120-minute execution timeout. This applies after a runner starts; hosted-runner queue delays are controlled by GitHub. If a tag-triggered run is cancelled before a runner starts, manually run **Desktop Releases** from the default branch and enter the existing version tag in the `release_tag` field.
+The macOS build uses the `macos-15-intel` runner and packages both x64 and arm64 targets. Build jobs have a 120-minute execution timeout, which applies after a runner starts; hosted-runner queue delays are controlled by GitHub. If a tag-triggered run is cancelled before a runner starts, manually run **Desktop Releases** from the default branch and enter the existing version tag in the `release_tag` field.
 
 macOS packages are unsigned and not notarized, so macOS may require users to allow the app in Privacy & Security. The packaged app does not check for or install macOS updates. Do not configure unused Apple signing secrets; a Developer ID Application certificate and notarization credentials are required before enabling signed releases and automatic updates on macOS.
 
