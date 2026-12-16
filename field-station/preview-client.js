@@ -147,7 +147,6 @@ function createPreviewClient() {
       return { status: next ? 'enabled' : 'disabled', enabled: next };
     },
     setAutoRedeemPass: async (_id, enabled) => ({ status: enabled ? 'idle' : 'disabled', enabled: Boolean(enabled) }),
-    setAutoPotion: async (_id, enabled) => ({ status: 'sent', enabled: Boolean(enabled) }),
     setAutoSwitchXp: async (_id, enabled) => ({ status: enabled ? 'already-best' : 'disabled', enabled }),
     setAutoRestock: async (_id, _kind, enabled) => ({ status: enabled ? 'planned' : 'disabled', enabled: Boolean(enabled) }),
     setAutoRestockOptions: async (_id, options) => ({ status: Object.values(options || {}).some(Boolean) ? 'planned' : 'disabled', options }),

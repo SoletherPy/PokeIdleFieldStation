@@ -416,23 +416,27 @@ test('dashboard IPC channels refuse renderers other than the main window', async
   assert.equal((await harness.invoke('client:get-state')).config.gameUrl, 'https://pokeidle.io/app');
 });
 
-test('dashboard auto-potion preference is validated and scoped per account', async () => {
-  await assert.rejects(
-    async () => harness.invoke('client:set-auto-potion', { slotId: 'main', enabled: 'true' }),
-    /must be a boolean/,
-  );
-  await assert.rejects(
-    async () => harness.invoke('client:set-auto-potion', { slotId: 'unknown', enabled: true }),
-    /Unknown account slot/,
-  );
-  assert.deepEqual(
-    await harness.invoke('client:set-auto-potion', { slotId: 'main', enabled: true }),
-    { status: 'ok', enabled: true },
-  );
-  assert.deepEqual(
-    await harness.invoke('client:set-auto-potion', { slotId: 'main', enabled: false }),
-    { status: 'ok', enabled: false },
-  );
+test('public slot state reports effectiveAutoPotion from the game setting and heal-item stock', async (t) => {
+  assert.equal(harness.ipc.handle.has('client:set-auto-potion'), false);
+
+  const slotId = 'farm-3';
+  const wc = await startSlot(slotId);
+  t.after(() => harness.invoke('client:slot-action', { slotId, action: 'hibernate' }));
+  const POTION = { id: 10, category: 'heal' };
+
+  sendPacket(wc, slotId, {
+    t: 'welcome',
+    hunts: [],
+    itensNossos: [POTION],
+    estado: { ...PLAYER, items: { 10: 3 }, automation: { autoPotion: false } },
+  });
+  assert.equal((await sessionOf(slotId)).effectiveAutoPotion, false);
+
+  sendPacket(wc, slotId, { t: 'estado', state: { automation: { autoPotion: true }, items: {} } });
+  assert.equal((await sessionOf(slotId)).effectiveAutoPotion, false);
+
+  sendPacket(wc, slotId, { t: 'estado', state: { automation: { autoPotion: true }, items: { 10: 3 } } });
+  assert.equal((await sessionOf(slotId)).effectiveAutoPotion, true);
 });
 
 test('capture dispatch keeps several throws in flight, settles vanished bodies and retries rejected throws', async (t) => {

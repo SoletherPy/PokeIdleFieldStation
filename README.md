@@ -4,13 +4,13 @@
 
 Field Station is the interface for PokeIdle Farm Manager. The Electron desktop client embeds four isolated sessions (**Main**, **Farm 1**, **Farm 2**, and **Farm 3**) inside one native window using separate persistent Chromium storage partitions, and includes the built-in passive **Route Scout** plus opt-in per-account automation and **Stream Farm**.
 
-Current version: **0.3.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current version: **0.3.1**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Highlights
 
 - Four fixed account slots: Main, Farm 1, Farm 2, and Farm 3 with 100% isolated cookies, storage, and logins
 - Single-window embedded Electron desktop client with instant tabs, **2x2 Grid** mode, per-slot **Hibernate** (0 MB renderer RAM when idle), a configurable Farm FPS cap in Low-RAM Grid mode, and a live RAM monitor. Low-RAM mode defaults the game's Optimized setting on when unset; hidden or minimized profiles temporarily use Ultra Battery Saver and restore their previous preference when shown again.
-- Built-in passive **Route Scout** (route rewards, combat estimates, Shiny and Shard rates, and Bounty Board comparisons) plus optional per-account **Auto Switch XP**, **Auto Capture**, **Auto Potion**, **Auto Restock**, and **Auto Redeem Pass** controls
+- Built-in passive **Route Scout** (route rewards, combat estimates, Shiny and Shard rates, and Bounty Board comparisons) plus optional per-account **Auto Switch XP**, **Auto Capture**, **Auto Restock**, and **Auto Redeem Pass** controls
 - **Stream Farm**: watches the official PokeIdle Twitch and Kick channels in hidden, muted players at the lowest quality (160p), collects Twitch bonus chests and redeems channel points for the in-game XP, Capture and Shiny bonuses you choose
 - Active account sessions automatically maintain at least one basic Revive, buying one when the stock is empty
 - Shared Chromium process for all four account sessions

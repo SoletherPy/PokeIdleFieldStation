@@ -384,7 +384,7 @@ test(
       assert.equal(report.bountyCandidate, 'Venusaur');
       assert.equal(report.automationVisible, true);
       assert.equal(report.automationActive, true);
-      assert.equal(report.automationOptionCount, 10);
+      assert.equal(report.automationOptionCount, 9);
       assert.equal(report.automationAccountCount, 4);
       assert.equal(report.accountPreferencesIsolated, true);
       assert.deepEqual(report.rendererErrors, []);

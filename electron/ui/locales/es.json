@@ -17,8 +17,6 @@
   "automation.accountLabel": "Configurar cuenta",
   "automation.autoCapture": "Captura automática",
   "automation.autoCaptureHint": "Lanza una Poké Ball disponible a cada Pokémon salvaje derribado mientras está en el suelo, varios a la vez y primero los que están por desaparecer. Un cuerpo que sigue en el suelo tras un lanzamiento sin confirmar se vuelve a intentar.",
-  "automation.autoPotion": "Forzar modelo de autopoción",
-  "automation.autoPotionHint": "Cuando está marcado, el Explorador de Rutas y la automatización asumen que la autopoción del juego mantiene vivo al compañero. Requiere una poción en inventario; de lo contrario, la automatización sigue la configuración del juego.",
   "automation.autoRedeemPass": "Canjear pase automáticamente",
   "automation.autoRedeemPassHint": "Canjea la recompensa gratuita del día y la premium cuando el pase de pago esté activo.",
   "automation.autoSwitchXp": "Seguir la mejor ruta de farmeo de XP",

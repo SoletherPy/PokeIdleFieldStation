@@ -17,8 +17,6 @@
   "automation.accountLabel": "Configure account",
   "automation.autoCapture": "Auto Capture",
   "automation.autoCaptureHint": "Throws one available Poké Ball at every downed wild Pokémon while it lies on the ground, several at once and the ones about to vanish first. A body still on the ground after an unconfirmed throw is tried again.",
-  "automation.autoPotion": "Force auto-potion model",
-  "automation.autoPotionHint": "When checked, Route Scout and automation assume the game's auto-potion keeps the partner alive. Requires a healing item in stock; automation otherwise follows the game's own setting.",
   "automation.autoRedeemPass": "Auto Redeem Pass",
   "automation.autoRedeemPassHint": "Claim today's free reward and the premium reward when the paid pass is active.",
   "automation.autoSwitchXp": "Follow best XP farming route",

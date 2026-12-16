@@ -17,8 +17,6 @@
   "automation.accountLabel": "Configurar conta",
   "automation.autoCapture": "Captura automática",
   "automation.autoCaptureHint": "Arremessa uma Poké Ball disponível em cada Pokémon selvagem derrubado enquanto ele está no chão, vários de uma vez e primeiro os que estão para sumir. Um corpo que continua no chão depois de um arremesso não confirmado é tentado de novo.",
-  "automation.autoPotion": "Forçar modelo de poção automática",
-  "automation.autoPotionHint": "Quando marcado, o Explorador de Rotas e a automação assumem que a poção automática do jogo mantém o parceiro vivo. Requer um item de cura no inventário; caso contrário, a automação segue a configuração do jogo.",
   "automation.autoRedeemPass": "Resgatar passe automaticamente",
   "automation.autoRedeemPassHint": "Resgata a recompensa grátis do dia e a premium quando o passe pago estiver ativo.",
   "automation.autoSwitchXp": "Seguir a melhor rota de farm de XP",

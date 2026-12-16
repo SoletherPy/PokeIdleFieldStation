@@ -4,6 +4,20 @@ All notable changes to PokeIdle Field Station are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-16
+
+### Changed
+
+- **Route Scout** now automatically follows each account's live in-game auto-potion setting and healing-item stock—matching **Auto Switch XP** and **Auto Restock**—and refreshes automatically when either changes.
+
+### Removed
+
+- Removed the manual **Force auto-potion model** checkbox from the Automation tab (and its `client:set-auto-potion` IPC handler). **Refill potions** under Supplies continues to buy potions and configure the game's auto-potion automatically.
+
+### Fixed
+
+- Fixed Stream Farm delay timer `unref` handling on Node 22.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

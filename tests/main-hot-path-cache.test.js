@@ -265,6 +265,7 @@ test('Auto Restock reuses Scout route results for 60 seconds and invalidates on 
       resolveBestXpRoute: (report) => report.routes[0] ?? null,
     },
   );
+  let effectiveAutoPotion = false;
   const { fn: getRoute } = runMainFunction(
     'function getAutoRestockRoute(',
     '\nfunction applyAutoRestock(',
@@ -273,7 +274,7 @@ test('Auto Restock reuses Scout route results for 60 seconds and invalidates on 
       sharedCatalog: sandbox.sharedCatalog,
       evaluateSlotScout: sandbox.evaluateSlotScout,
       resolveBestXpRoute: sandbox.resolveBestXpRoute,
-      resolveAutoPotionPreference: () => false,
+      resolveEffectiveAutoPotion: () => effectiveAutoPotion,
     },
   );
   const runtime = {
@@ -294,9 +295,12 @@ test('Auto Restock reuses Scout route results for 60 seconds and invalidates on 
   runtime.currentZone = 'route-b';
   assert.equal(getRoute('main', runtime, 62_000), expectedRoute);
   assert.equal(scoutCalls, 3);
+  effectiveAutoPotion = true;
+  assert.equal(getRoute('main', runtime, 62_500), expectedRoute);
+  assert.equal(scoutCalls, 4);
   invalidateCache(runtime);
   assert.equal(getRoute('main', runtime, 63_000), expectedRoute);
-  assert.equal(scoutCalls, 4);
+  assert.equal(scoutCalls, 5);
 });
 
 test('Auto Restock maintains the basic Revive even when every option is disabled', () => {

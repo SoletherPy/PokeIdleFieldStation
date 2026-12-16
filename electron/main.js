@@ -439,7 +439,6 @@ function createInitialSlotRuntime(slotId, config, initialTelemetry = null) {
     currentZone: null,
     serverClockOffsetMs: 0,
     sceneState: { tag: null, min: 0 },
-    autoPotionPreference: false,
     autoCapture: createAutoCaptureState(),
     autoCaptureQueue: [],
     autoCaptureDispatchTimer: null,
@@ -660,6 +659,7 @@ function buildPublicState() {
       pokemonListRevision: runtime.pokemonListRevision,
       currentZone: runtime.currentZone,
       recovering: Boolean(runtime.recovery?.timer),
+      effectiveAutoPotion: resolveEffectiveAutoPotion(runtime),
       autoCapture: runtime.autoCapture.enabled ? autoCaptureStatsSnapshot(runtime.autoCapture) : null,
     };
   }
@@ -1045,7 +1045,7 @@ function getAutoSwitchXpSignatures(runtime) {
   // runtime.player is replaced on every state packet, but battle packets leave it intact;
   // only rebuild the JSON signatures when the snapshot (or its inputs) actually changed.
   const state = runtime.autoSwitchXp;
-  const effectiveAutoPotion = resolveAutoPotionPreference(runtime) && hasHealItemInStock(runtime);
+  const effectiveAutoPotion = resolveEffectiveAutoPotion(runtime);
   const cache = state.signatureCache;
   if (
     cache &&
@@ -1168,13 +1168,6 @@ function isAtPokemonCenter(player) {
   return Boolean(player?.noCentro && !player?.casa?.dentro);
 }
 
-function resolveAutoPotionPreference(runtime) {
-  // The dashboard switch is an explicit opt-in for the optimistic potion model. When it is
-  // off, automation follows the game's own auto-potion setting instead of assuming potions.
-  if (runtime?.autoPotionPreference === true) return true;
-  return runtime?.player?.automation?.autoPotion === true;
-}
-
 function slotServerNow(runtime, localNow = Date.now()) {
   const offset = Number(runtime?.serverClockOffsetMs);
   return Number.isFinite(offset) ? localNow - offset : localNow;
@@ -1232,7 +1225,6 @@ function applyAutoSwitchXp(slotId, runtime) {
   if (needsEvaluation) {
     const scout = evaluateSlotScout({
       slotId,
-      autoPotion: resolveAutoPotionPreference(runtime),
       rankingMode: 'xp',
       accessibleOnly: true,
       includeBountyBoard: false,
@@ -1624,6 +1616,7 @@ function getAutoRestockRoute(slotId, runtime, now = Date.now()) {
     runtime.player?.activeId,
     runtime.player?.level,
     runtime.autoSwitchXp?.pokedexRevision,
+    resolveEffectiveAutoPotion(runtime),
   ]);
   if (
     state.scoutRouteUpdatedAt !== null &&
@@ -1636,7 +1629,6 @@ function getAutoRestockRoute(slotId, runtime, now = Date.now()) {
 
   const scout = evaluateSlotScout({
     slotId,
-    autoPotion: resolveAutoPotionPreference(runtime),
     rankingMode: 'xp',
     accessibleOnly: true,
     includeBountyBoard: false,
@@ -2392,6 +2384,10 @@ function hasHealItemInStock(runtime) {
   });
 }
 
+function resolveEffectiveAutoPotion(runtime) {
+  return runtime?.player?.automation?.autoPotion === true && hasHealItemInStock(runtime);
+}
+
 function prepareSlotScout(params = {}) {
   const slotId = ACCOUNT_IDS.includes(params.slotId) ? params.slotId : activeSlot;
   const runtime = slots.get(slotId);
@@ -2442,9 +2438,9 @@ function prepareSlotScout(params = {}) {
         fieldTelemetry: runtime.telemetry,
       },
       preferences: {
-        // Default off: only model infinite potion healing when the caller asked for it and
-        // the player actually has a healing item in stock.
-        autoPotion: params.autoPotion === true && hasHealItemInStock(runtime),
+        // Model potion healing only when the game's own auto-potion is enabled and the
+        // player actually has a healing item in stock.
+        autoPotion: resolveEffectiveAutoPotion(runtime),
         rankingMode: ['xp', 'gold', 'shiny', 'shards'].includes(params.rankingMode)
           ? params.rankingMode
           : 'xp',
@@ -2732,23 +2728,6 @@ function registerIpcHandlers() {
 
     dispatchAutoCaptureThrows(slotId, runtime);
     return { status: 'enabled', enabled: true };
-  });
-  handleShellIpc('client:set-auto-potion', (_event, { slotId, enabled } = {}) => {
-    if (!ACCOUNT_IDS.includes(slotId)) {
-      throw new Error(`Unknown account slot: ${slotId}`);
-    }
-    if (typeof enabled !== 'boolean') {
-      throw new TypeError('Auto-potion model state must be a boolean');
-    }
-
-    const runtime = slots.get(slotId);
-    runtime.autoPotionPreference = enabled;
-    invalidateAutoRestockScoutCache(runtime);
-    runtime.autoSwitchXp.scoutSignature = null;
-    runtime.autoSwitchXp.minorSignature = null;
-    runtime.autoSwitchXp.signatureCache = null;
-    if (runtime.autoSwitchXp.enabled) applyAutoSwitchXp(slotId, runtime);
-    return { status: 'ok', enabled };
   });
   handleShellIpc('client:set-auto-switch-xp', (_event, { slotId, enabled } = {}) => {
     if (!ACCOUNT_IDS.includes(slotId)) {
@@ -3283,7 +3262,7 @@ async function runSmokeVerification() {
           ptSettingsLabel === 'Configurações' &&
           automationVisible &&
           automationActive &&
-          automationOptionCount === 10 &&
+          automationOptionCount === 9 &&
           automationAccountCount === 4 &&
           accountPreferencesIsolated &&
           settingsVisible &&

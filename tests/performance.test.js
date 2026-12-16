@@ -376,7 +376,7 @@ function loadApplyAutoSwitchXp(overrides = {}) {
     ...overrides,
   };
   const { fn } = runMainFunction(
-    'function resolveAutoPotionPreference(',
+    'function slotServerNow(',
     '\nfunction clearAutoBattlePassTimer(',
     globals,
     'applyAutoSwitchXp',
@@ -429,11 +429,17 @@ function loadApplyAutoSwitchXp(overrides = {}) {
   };
 }
 
-test('Scout auto-potion is opt-in and requires a heal item in stock', () => {
+test('Scout auto-potion follows the game setting and requires a heal item in stock', () => {
   const runtime = {
     status: 'running',
     welcome: { zones: [], worldRules: { itemCatalog: [{ id: 10, category: 'heal' }] } },
-    player: { level: 20, activeId: 15, items: {}, pokemons: [{ id: 15, level: 20 }] },
+    player: {
+      level: 20,
+      activeId: 15,
+      items: {},
+      automation: { autoPotion: false },
+      pokemons: [{ id: 15, level: 20 }],
+    },
     telemetry: {},
   };
   const { fn: prepare } = runMainFunction(
@@ -449,33 +455,25 @@ test('Scout auto-potion is opt-in and requires a heal item in stock', () => {
     'prepareSlotScout',
   );
 
+  // Off in game, no stock (even if a caller tries to pass autoPotion).
   assert.equal(prepare({ slotId: 'main', partnerId: '15' }).request.preferences.autoPotion, false);
   assert.equal(prepare({ slotId: 'main', autoPotion: true }).request.preferences.autoPotion, false);
-  assert.equal(prepare({ slotId: 'main', autoPotion: 'true' }).request.preferences.autoPotion, false);
 
+  // Off in game, with stock: still false.
   runtime.player.items = { 10: 1 };
-  const withStock = prepare({ slotId: 'main', autoPotion: true });
+  assert.equal(prepare({ slotId: 'main', partnerId: '15' }).request.preferences.autoPotion, false);
+  assert.equal(prepare({ slotId: 'main', autoPotion: true }).request.preferences.autoPotion, false);
+
+  // On in game, no stock: false.
+  runtime.player.items = {};
+  runtime.player.automation = { autoPotion: true };
+  assert.equal(prepare({ slotId: 'main', partnerId: '15' }).request.preferences.autoPotion, false);
+
+  // On in game, with stock: true.
+  runtime.player.items = { 10: 1 };
+  const withStock = prepare({ slotId: 'main', partnerId: '15' });
   assert.equal(withStock.request.preferences.autoPotion, true);
   assert.equal(withStock.request.partner.id, 15);
-});
-
-test('the dashboard auto-potion override feeds automation while unset follows the game', () => {
-  const forced = loadApplyAutoSwitchXp();
-  forced.runtime.player.automation = { autoPotion: false };
-  forced.runtime.autoPotionPreference = true;
-  assert.equal(forced.apply().status, 'sent');
-  assert.equal(forced.scoutCalls[0].autoPotion, true);
-
-  const followed = loadApplyAutoSwitchXp();
-  followed.runtime.player.automation = { autoPotion: true };
-  followed.runtime.autoPotionPreference = false;
-  assert.equal(followed.apply().status, 'sent');
-  assert.equal(followed.scoutCalls[0].autoPotion, true);
-
-  const off = loadApplyAutoSwitchXp();
-  off.runtime.player.automation = { autoPotion: false };
-  assert.equal(off.apply().status, 'sent');
-  assert.equal(off.scoutCalls[0].autoPotion, false);
 });
 
 test('Scout asks the game view to re-extract a missing species catalog', () => {
@@ -516,7 +514,6 @@ test('Auto Switch XP runs Route Scout once per input change instead of on every 
   assert.equal(harness.apply().status, 'sent');
   assert.equal(harness.scoutCalls.length, 1);
   assert.equal(harness.scoutCalls[0].includeBountyBoard, false);
-  assert.equal(harness.scoutCalls[0].autoPotion, false);
   assert.equal(harness.sent[0].payload.slug, 'best-route');
 
   // Battle/state packets with unchanged inputs never re-run the simulation.

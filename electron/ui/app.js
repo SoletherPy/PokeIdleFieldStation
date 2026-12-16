@@ -26,7 +26,6 @@
   const AUTOMATION_OPTION_KEYS = [
     'autoCapture',
     'autoSwitchXp',
-    'autoPotion',
     'refillPotions',
     'refillPokeballs',
     'refillRevives',
@@ -1275,21 +1274,6 @@
     return true;
   }
 
-  async function restoreAutoPotionSettings() {
-    const enabledSlots = ACCOUNT_IDS.filter((slotId) => automationUi.accounts[slotId].autoPotion === true);
-    const outcomes = await Promise.all(enabledSlots.map(async (slotId) => {
-      try {
-        return { slotId, result: await client.setAutoPotion(slotId, true) };
-      } catch (error) {
-        return { slotId, error };
-      }
-    }));
-    const failedRequest = outcomes.find((outcome) => outcome.error);
-    if (failedRequest) {
-      showToast(failedRequest.error?.message || t('error.requestFailed'), true);
-    }
-  }
-
   async function restoreAutoCaptureSettings() {
     const enabledSlots = ACCOUNT_IDS.filter((slotId) => automationUi.accounts[slotId].autoCapture);
     const outcomes = await Promise.all(enabledSlots.map(async (slotId) => {
@@ -1490,7 +1474,7 @@
     if (!appState) return '';
     const slot = appState.slots?.[scoutUi.slotId];
     return JSON.stringify([currentLocale, scoutUi.slotId, scoutUi.pokemonId, scoutUi.mode, scoutUi.unlockedOnly, scoutUi.region,
-      automationUi.accounts[scoutUi.slotId]?.autoPotion === true,
+      slot?.effectiveAutoPotion === true,
       appState.catalogLoaded, slot?.status, slot?.connected, slot?.trainerLevel, slot?.activePokemon?.id,
       slot?.activePokemon?.level, slot?.currentZone, slot?.pokemonListRevision]);
   }
@@ -1805,7 +1789,6 @@
       const response = await client.evaluateScout({
         slotId: scoutUi.slotId, partnerId: scoutUi.pokemonId || undefined,
         rankingMode: ['xp', 'gold', 'shiny', 'shards'].includes(scoutUi.mode) ? scoutUi.mode : 'xp',
-        autoPotion: automationUi.accounts[scoutUi.slotId]?.autoPotion === true,
         accessibleOnly: scoutUi.unlockedOnly, region: scoutUi.mode === 'bounties' ? '' : scoutUi.region,
         // The Bounty Board roughly doubles the cost; only compute it when it is shown.
         includeBountyBoard: scoutUi.mode === 'bounties',
@@ -2624,23 +2607,6 @@
         void handleAutoRestockToggle(automationUi.slotId, key, input, input.checked);
         return;
       }
-      if (key === 'autoPotion') {
-        const slotId = automationUi.slotId;
-        const nextChecked = input.checked;
-        automationUi.accounts[slotId][key] = nextChecked;
-        persistAutomationPreferences();
-        void client.setAutoPotion(slotId, nextChecked)
-          .then(() => {
-            scheduleScoutRefresh(true);
-          })
-          .catch((error) => {
-            automationUi.accounts[slotId][key] = !nextChecked;
-            persistAutomationPreferences();
-            input.checked = !nextChecked;
-            showToast(error?.message || t('error.requestFailed'), true);
-          });
-        return;
-      }
       automationUi.accounts[automationUi.slotId][key] = input.checked;
       persistAutomationPreferences();
     });
@@ -2919,9 +2885,6 @@
       const initialState = await client.getState();
       applyIncomingState(initialState);
       scheduleViewportBoundsSync(true);
-      await restoreAutoPotionSettings().catch((error) => {
-        showToast(error?.message || t('error.requestFailed'), true);
-      });
       void restoreAutoCaptureSettings().catch((error) => {
         showToast(error?.message || t('error.requestFailed'), true);
       });
