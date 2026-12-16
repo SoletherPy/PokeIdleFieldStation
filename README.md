@@ -1,16 +1,17 @@
 # PokeIdle Field Station
 
-[![CI](https://github.com/SoletherPy/PokeIdleFarmManager/actions/workflows/ci.yml/badge.svg)](https://github.com/SoletherPy/PokeIdleFarmManager/actions/workflows/ci.yml)
+[![CI](https://github.com/SoletherPy/PokeIdleFieldStation/actions/workflows/ci.yml/badge.svg)](https://github.com/SoletherPy/PokeIdleFieldStation/actions/workflows/ci.yml)
 
-Field Station is the new interface for PokeIdle Farm Manager. The Electron desktop client embeds four isolated sessions (**Main**, **Farm 1**, **Farm 2**, and **Farm 3**) inside one native window using separate persistent Chromium storage partitions, and includes the built-in passive **Route Scout**.
+Field Station is the interface for PokeIdle Farm Manager. The Electron desktop client embeds four isolated sessions (**Main**, **Farm 1**, **Farm 2**, and **Farm 3**) inside one native window using separate persistent Chromium storage partitions, and includes the built-in passive **Route Scout** plus opt-in per-account automation and **Stream Farm**.
 
-Current version: **0.2.2**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current version: **0.3.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Highlights
 
 - Four fixed account slots: Main, Farm 1, Farm 2, and Farm 3 with 100% isolated cookies, storage, and logins
-- Single-window embedded Electron desktop client with instant tabs, **2x2 Grid** mode, per-slot **Hibernate** (0 MB renderer RAM when idle), a configurable Farm FPS cap in Low-RAM Grid mode, and a live RAM monitor. Low-RAM mode defaults the game's Optimized setting on when unset; hidden profiles temporarily use Ultra Battery Saver and restore their previous preference when shown again.
-- Built-in passive **Route Scout** (route rewards, combat estimates, Shiny and Shard rates, and Bounty Board comparisons) — local calculations, zero gameplay automation
+- Single-window embedded Electron desktop client with instant tabs, **2x2 Grid** mode, per-slot **Hibernate** (0 MB renderer RAM when idle), a configurable Farm FPS cap in Low-RAM Grid mode, and a live RAM monitor. Low-RAM mode defaults the game's Optimized setting on when unset; hidden or minimized profiles temporarily use Ultra Battery Saver and restore their previous preference when shown again.
+- Built-in passive **Route Scout** (route rewards, combat estimates, Shiny and Shard rates, and Bounty Board comparisons) plus optional per-account **Auto Switch XP**, **Auto Capture**, **Auto Potion**, **Auto Restock**, and **Auto Redeem Pass** controls
+- **Stream Farm**: watches the official PokeIdle Twitch and Kick channels in hidden, muted players at the lowest quality (160p), collects Twitch bonus chests and redeems channel points for the in-game XP, Capture and Shiny bonuses you choose
 - Active account sessions automatically maintain at least one basic Revive, buying one when the stock is empty
 - Shared Chromium process for all four account sessions
 - Windows, macOS, and Linux support
@@ -33,24 +34,24 @@ The dashboard brings session controls, memory usage and account summaries into o
 
 ### Windows installer
 
-Download the latest Windows setup executable from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFarmManager/releases) and run it. The installer creates Start Menu and desktop shortcuts; updates are handled by the app itself. The first installer will be available with the next tagged release.
+Download the latest Windows setup executable from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases) and run it. The installer creates Start Menu and desktop shortcuts; updates are handled by the app itself.
 The installer is currently unsigned, so Windows may show a SmartScreen warning.
 
 ### macOS
 
-Download the `.dmg` for Intel (`x64`) or Apple Silicon (`arm64`) from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFarmManager/releases), open it, and move the app to Applications. These builds are unsigned; macOS may require you to allow the app in Privacy & Security. Updates must be downloaded and installed manually.
+Download the `.dmg` for Intel (`x64`) or Apple Silicon (`arm64`) from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases), open it, and move the app to Applications. These builds are unsigned; macOS may require you to allow the app in Privacy & Security. Updates must be downloaded and installed manually.
 
 ### Linux
 
-Download the x64 `.AppImage` from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFarmManager/releases), make it executable, then run it. The AppImage checks for updates automatically.
+Download the x64 `.AppImage` from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases), make it executable, then run it. The AppImage checks for updates automatically.
 
 ### Run from source
 
 For development, clone the source repository:
 
 ```bash
-git clone https://github.com/SoletherPy/PokeIdleFarmManager.git
-cd PokeIdleFarmManager
+git clone https://github.com/SoletherPy/PokeIdleFieldStation.git
+cd PokeIdleFieldStation
 ```
 
 ```bash
@@ -62,9 +63,22 @@ Running `npm start` opens Field Station with your existing Farm Manager logins, 
 
 With the desktop client open, you can use the following controls.
 
-- Switch instantly between **Dashboard**, **Main**, **Farm 1–3**, **2×2 Grid**, **Automation**, and **Settings**.
+- Switch instantly between **Dashboard**, **Main**, **Farm 1–3**, **2×2 Grid**, **Automation**, **Stream Farm**, and **Settings**.
 - Click **Hibernate** on any idle slot (or **Hibernate Farms**) to unload its renderer and free RAM while preserving its saved login on disk.
 - Click **Route Scout** to open its dockable route rankings and Bounty Board for any active account.
+
+## Stream Farm
+
+PokeIdle rewards viewers of its official Twitch and Kick channels: channel points can be redeemed on those channels for hours of +XP, Capture and Shiny bonus. The **Stream Farm** page does this for every account:
+
+1. Link the account's Twitch or Kick account in the game (Twitch/Kick Bonus panel). Linking inside Field Station also signs that account's partition in to Twitch/Kick.
+2. Turn on the platform for the account on the Stream Farm page (or in Automation). The farm opens a hidden, muted player on a live official channel with the PokeIdle rewards enabled.
+3. If a player shows **Signed out**, click **Show stream**, sign in, then go back; the farm reloads the player.
+4. Choose the redemption options: bonus priority, keep active or stack hours, a reserve, and how many channels to watch at once (all live partner channels by default).
+
+The farm follows the game's list of live partner channels: a player opens for every channel that goes live with the PokeIdle rewards, and closes or moves to another channel when one goes offline (also detected from the stream page itself). New players open three at a time. The **Farm stream limit** (default 12, across all accounts and platforms) caps memory use and is shared fairly between accounts; Twitch is reported to credit watch points for only two channels at a time per account.
+
+The players are forced to the smallest rendition (160p) by rewriting the stream's master playlist, run in a compact `960x540` viewport with idle frame throttling and blocked third-party tracker requests, and reuse disk/media cache caps. Each stream typically uses about 180–250 MB of memory; the dashboard and Stream Farm views show the total. The farm only presses the buttons a viewer would press (start watching, bonus chest, rewards panel) and never reads cookies or tokens. Watching through automation may be against Twitch's or Kick's terms; use it at your own risk.
 
 ## Automatic updates
 
@@ -98,10 +112,10 @@ Do not remove the application's data folder if you want to retain account sessio
 
 ## Help and community
 
-- Report bugs or propose features through [GitHub Issues](https://github.com/SoletherPy/PokeIdleFarmManager/issues). Do not post passwords, cookies, session data, or personal data.
+- Report bugs or propose features through [GitHub Issues](https://github.com/SoletherPy/PokeIdleFieldStation/issues). Do not post passwords, cookies, session data, or personal data.
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 - Help translate the project through [LOCALIZATION.md](LOCALIZATION.md). Brazilian Portuguese (`pt-BR`), Spanish (`es`), and additional locales are welcome.
-- Browse the setup and safety pages in the [project Wiki](https://github.com/SoletherPy/PokeIdleFarmManager/wiki); source Markdown is kept in [wiki/](wiki/).
+- Browse the setup and safety pages in the [project Wiki](https://github.com/SoletherPy/PokeIdleFieldStation/wiki); source Markdown is kept in [wiki/](wiki/).
 - Report security concerns privately as described in [SECURITY.md](SECURITY.md).
 
 ## Development

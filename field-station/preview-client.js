@@ -13,8 +13,10 @@ function createPreviewClient() {
   let config = structuredClone(defaults);
   let viewMode = 'dashboard';
   let activeSlot = 'main';
+  let viewer = null;
   const slots = Object.fromEntries(ids.map((id, i) => [id, {
     id, status: 'hibernated', muted: i !== 0, connected: false, pokemonListRevision: 0,
+    autoCapture: { enabled: false, status: 'disabled', stats: { thrown: 0, captured: 0 } },
   }]));
   const sampleRoutes = [
     { title: 'Heather Ridge', region: 'kanto', level: 18, partnerXpPerHour: 4100, coinsPerHour: 760, shiniesPerHour: 0.03, shardsPerHour: 0.2 },
@@ -25,9 +27,12 @@ function createPreviewClient() {
   function state() {
     const bySlot = Object.fromEntries(ids.map((id, i) => [id, slots[id].connected ? 114 + 8 * i : 0]));
     const sharedMB = 72;
+    const sf = streamFarmState();
+    const streamsMB = sf.watching * 145;
     return structuredClone({
       version: 'preview', dataDirectory: '—', viewMode, activeSlot, config, slots, catalogLoaded: true,
-      memory: { sharedMB, bySlot, totalMB: Object.values(bySlot).reduce((sum, n) => sum + n, sharedMB) },
+      memory: { sharedMB, bySlot, streamsMB, totalMB: Object.values(bySlot).reduce((sum, n) => sum + n, sharedMB) + streamsMB },
+      streamFarm: sf,
     });
   }
   function emit() {
@@ -51,7 +56,55 @@ function createPreviewClient() {
       } : null,
     });
   }
-  const preference = async (_id, enabled) => ({ status: enabled ? 'enabled' : 'disabled', enabled });
+  // Stream farm fixture: Main watches a Twitch channel, everything else is off.
+  const streamPrefs = () => ({
+    enabled: false, autoRedeem: true, bonuses: ['xp', 'captura', 'shiny'], redeemMode: 'keep-active',
+    topUpMinutes: 10, maxStackHours: 6, reservePoints: 0, saveForPriority: true, preferredChannels: [], maxStreams: 0,
+  });
+  const streamFarm = { hideChat: true, maxTotalStreams: 12, prefs: Object.fromEntries(ids.map(id => [id, { twitch: streamPrefs(), kick: streamPrefs() }])) };
+  streamFarm.prefs.main.twitch.enabled = true;
+  function streamFarmState() {
+    const now = Date.now();
+    const rewards = [{ type: 'xp', cost: 1000 }, { type: 'captura', cost: 1500 }, { type: 'shiny', cost: 3000 }];
+    const accounts = Object.fromEntries(ids.map(id => [id, Object.fromEntries(['twitch', 'kick'].map(platform => {
+      const prefs = streamFarm.prefs[id][platform];
+      const linked = id === 'main' || (id === 'farm-1' && platform === 'kick');
+      const watching = prefs.enabled && linked && slots[id].connected;
+      return [platform, {
+        prefs, status: !prefs.enabled ? 'disabled' : !slots[id].connected ? 'waiting-game' : linked ? 'watching' : 'not-linked',
+        gameConnected: slots[id].connected, available: true, linked, login: linked ? `${partners[ids.indexOf(id)].toLowerCase()}_tv` : null,
+        pct: 25, minutes: 60, rewards, bonusUntil: { xp: watching ? now + 42 * 60_000 : 0, captura: 0, shiny: 0 },
+        liveChannels: linked ? [
+          { login: 'meadowcast', name: 'MeadowCast', viewers: 412, watched: watching },
+          { login: 'tidepooltv', name: 'TidepoolTV', viewers: 133, watched: watching },
+          { login: 'emberfield', name: 'Emberfield', viewers: 58, watched: false },
+        ] : [],
+        channelCount: 6, limited: watching, wanted: watching ? 3 : 0,
+        streams: watching ? [{
+          id: 1, login: 'meadowcast', name: 'MeadowCast', status: 'watching', playing: true, quality: { width: 284, height: 160 },
+          loggedIn: true, balance: 2140, earned: 380, chests: 3, watchingSince: now - 64 * 60_000,
+          affordable: { xp: 2, captura: 1, shiny: 0 },
+        }, {
+          id: 2, login: 'tidepooltv', name: 'TidepoolTV', status: 'watching', playing: true, quality: { width: 284, height: 160 },
+          loggedIn: true, balance: 640, earned: 220, chests: 2, watchingSince: now - 38 * 60_000,
+          affordable: { xp: 0, captura: 0, shiny: 0 },
+        }] : [],
+        pending: null, busy: false, blockedUntil: null, lastFailure: null, redemptions: [],
+        totals: { earned: watching ? 380 : 0, chests: watching ? 3 : 0, redemptions: watching ? 1 : 0, watchMs: watching ? 64 * 60_000 : 0 },
+        knownBalances: [],
+      }];
+    }))]));
+    const watching = Object.values(accounts).reduce((sum, a) => sum + a.twitch.streams.length + a.kick.streams.length, 0);
+    const enabledCount = Object.values(streamFarm.prefs).reduce((sum, p) => sum + (p.twitch.enabled ? 1 : 0) + (p.kick.enabled ? 1 : 0), 0);
+    return {
+      hideChat: streamFarm.hideChat, maxTotalStreams: streamFarm.maxTotalStreams, openStreams: watching, watching, enabledCount, viewer: viewer ? { ...viewer } : null, accounts,
+      log: watching ? [
+        { at: now - 5 * 60_000, slotId: 'main', platform: 'twitch', level: 'info', code: 'chest', params: { channel: 'MeadowCast' } },
+        { at: now - 40 * 60_000, slotId: 'main', platform: 'twitch', level: 'info', code: 'redeemed', params: { type: 'xp', channel: 'MeadowCast', cost: 1000 } },
+        { at: now - 64 * 60_000, slotId: 'main', platform: 'twitch', level: 'info', code: 'watch-start', params: { channel: 'MeadowCast' } },
+      ] : [],
+    };
+  }
   return {
     async getLocales() {
       const load = async code => {
@@ -67,6 +120,7 @@ function createPreviewClient() {
     onStateChanged(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     async setViewMode(mode) {
       viewMode = mode;
+      if (mode !== 'stream') viewer = null;
       if (ids.includes(mode)) {
         activeSlot = mode;
         setRunning(mode, true);
@@ -86,11 +140,51 @@ function createPreviewClient() {
     async hibernateFarmSlots() { ids.slice(1).forEach(id => setRunning(id, false)); return emit(); },
     async saveConfig(partial) { config = { ...config, ...partial }; return emit(); },
     async resetConfig() { config = structuredClone(defaults); return emit(); },
-    setAutoCapture: preference, setAutoHeal: preference, setAutoRedeemPass: preference,
-    setAutoPotion: preference,
+    setAutoCapture: async (id, enabled) => {
+      const next = Boolean(enabled);
+      slots[id].autoCapture = { ...(slots[id].autoCapture || {}), enabled: next, status: next ? 'enabled' : 'disabled' };
+      emit();
+      return { status: next ? 'enabled' : 'disabled', enabled: next };
+    },
+    setAutoRedeemPass: async (_id, enabled) => ({ status: enabled ? 'idle' : 'disabled', enabled: Boolean(enabled) }),
+    setAutoPotion: async (_id, enabled) => ({ status: 'sent', enabled: Boolean(enabled) }),
     setAutoSwitchXp: async (_id, enabled) => ({ status: enabled ? 'already-best' : 'disabled', enabled }),
-    setAutoRestock: async (_id, _kind, enabled) => preference(_id, enabled),
-    setAutoRestockOptions: async (_id, options) => preference(_id, Object.values(options).some(Boolean)),
+    setAutoRestock: async (_id, _kind, enabled) => ({ status: enabled ? 'planned' : 'disabled', enabled: Boolean(enabled) }),
+    setAutoRestockOptions: async (_id, options) => ({ status: Object.values(options || {}).some(Boolean) ? 'planned' : 'disabled', options }),
+    openPath: async () => true,
+    async setStreamFarmOptions(id, platform, options) {
+      Object.assign(streamFarm.prefs[id][platform], options);
+      emit();
+      return { status: 'ok', options: streamFarm.prefs[id][platform] };
+    },
+    async setStreamFarmGlobal(options) {
+      if (typeof options?.hideChat === 'boolean') streamFarm.hideChat = options.hideChat;
+      if (options?.maxTotalStreams !== undefined) streamFarm.maxTotalStreams = Number(options.maxTotalStreams);
+      emit();
+      return { status: 'ok' };
+    },
+    redeemStreamBonus: async () => ({ status: 'sent' }),
+    reloadStreamFarm: async () => ({ status: 'ok' }),
+    async openStreamViewer(slotId, platform, streamIndex = 0) {
+      const idx = Number(streamIndex) || 0;
+      const stream = streamFarmState().accounts[slotId]?.[platform]?.streams?.[idx] || {};
+      const login = stream.login || 'meadowcast';
+      viewer = {
+        slotId,
+        platform,
+        index: idx,
+        login,
+        name: stream.name || login,
+        url: platform === 'kick' ? `https://kick.com/${login}` : `https://www.twitch.tv/${login}`,
+      };
+      viewMode = 'stream';
+      return emit();
+    },
+    async closeStreamViewer() {
+      viewer = null;
+      if (viewMode === 'stream') viewMode = 'streams';
+      return emit();
+    },
     async getPokemonList(id) {
       const slot = slots[id];
       return {

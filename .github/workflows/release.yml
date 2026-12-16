@@ -41,7 +41,18 @@ jobs:
         env:
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: node -e "const expected = 'v' + require('./package.json').version; if (process.env.RELEASE_TAG !== expected) { console.error('Expected tag ' + expected); process.exit(1); }"
-      - run: npm test
+      - name: Run unit tests on non-Linux
+        if: matrix.platform != 'linux'
+        run: npm test
+      - name: Run UI verification tests on non-Linux
+        if: matrix.platform != 'linux'
+        run: npm run test:ui
+      - name: Run unit tests on Linux
+        if: matrix.platform == 'linux'
+        run: xvfb-run -a npm test
+      - name: Run UI verification tests on Linux
+        if: matrix.platform == 'linux'
+        run: xvfb-run -a npm run test:ui
       - name: Build Windows or Linux packages
         if: matrix.platform != 'mac'
         run: npm run dist:${{ matrix.platform }}

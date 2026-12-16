@@ -1,0 +1,1526 @@
+'use strict';
+
+// Twitch / Kick stream farm. For every account with a linked Twitch or Kick account it watches
+// the official PokeIdle channels in hidden, muted, offscreen browser windows at the lowest
+// quality the stream offers, collects the Twitch bonus chest, and redeems channel points for
+// the PokeIdle bonuses the player picked. Account sessions are reused, so a Twitch/Kick login
+// made while linking the account in-game carries over.
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { MASTER_PLAYLIST_URL_PATTERNS, rewriteMasterPlaylist } = require('./hls');
+const {
+  PLATFORMS,
+  BONUS_TYPES,
+  BONUS_KEYWORDS,
+  channelUrl,
+  cleanLogin,
+  sameChannelSlug,
+  readPlatformInfo,
+  normalizePlatformPreferences,
+  normalizeStreamFarmConfig,
+  eligibleChannels,
+  pickChannels,
+  planRedemption,
+  affordableRedemptions,
+} = require('./planner');
+const { buildProbeScript, buildLocateScript } = require('./page-scripts');
+
+const TICK_MS = 20_000;
+const MAX_NEW_STREAMS_PER_TICK = 3;
+const STAGGER_DELAY_MS = 6_000;
+const SYNC_DEBOUNCE_MS = 2_000;
+const SAVE_DEBOUNCE_MS = 15_000;
+const ISOLATED_WORLD_ID = 1207;
+const STREAM_VIEWPORT = Object.freeze({ width: 960, height: 540 });
+const OFFLINE_COOLDOWN_MS = 10 * 60_000;
+const STALL_GRACE_MS = 75_000;
+const RELOAD_MIN_INTERVAL_MS = 4 * 60_000;
+const PENDING_TIMEOUT_MS = 2 * 60_000;
+const INFO_MAX_AGE_MS = 30 * 60_000;
+const MAX_BACKOFF_MS = 60 * 60_000;
+const LOG_LIMIT = 80;
+const MAX_STORED_BALANCES = 100;
+const STATE_FILE = 'stream-farm-state.json';
+const STREAM_BLOCKED_URLS = Object.freeze([
+  '*://*.ext-twitch.tv/*',
+  '*://*.imasdk.googleapis.com/*',
+  '*://static-cdn.jtvnw.net/emoticons/*',
+  '*://static-cdn.jtvnw.net/badges/*',
+  '*://static-cdn.jtvnw.net/previews-ttv/*',
+]);
+
+const PLATFORM_HOSTS = Object.freeze({
+  twitch: ['twitch.tv', 'ttvnw.net', 'twitchcdn.net', 'twitchsvc.net', 'jtvnw.net'],
+  kick: ['kick.com'],
+});
+// Sign-in providers the platforms hand off to.
+const AUTH_HOSTS = Object.freeze([
+  'accounts.google.com',
+  'google.com',
+  'gstatic.com',
+  'googleusercontent.com',
+  'appleid.apple.com',
+  'apple.com',
+  'challenges.cloudflare.com',
+]);
+const LOGIN_URLS = Object.freeze({
+  twitch: 'https://www.twitch.tv/login',
+  kick: 'https://kick.com/',
+});
+
+function hostMatches(host, domains) {
+  return domains.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+function isAllowedStreamUrl(urlString, platform) {
+  try {
+    const url = new URL(urlString);
+    if (url.protocol === 'about:') return true;
+    if (url.protocol !== 'https:') return false;
+    const host = url.hostname.toLowerCase();
+    return hostMatches(host, PLATFORM_HOSTS[platform] || []) || hostMatches(host, AUTH_HOSTS);
+  } catch {
+    return false;
+  }
+}
+
+function createStreamFarm({
+  BrowserWindow,
+  WebContentsView,
+  accountIds,
+  prepareSession,
+  getPlayer,
+  getConfig,
+  updateConfig,
+  isAllowed = () => true,
+  isSlotHibernated = () => false,
+  onChange = () => {},
+  openExternal = () => {},
+  dataDir,
+  logger = console,
+  now = () => Date.now(),
+}) {
+  const watchers = new Map();
+  const log = [];
+  let tickTimer = null;
+  let syncTimer = null;
+  let syncDueAt = 0;
+  let saveTimer = null;
+  let asyncSaveInFlight = false;
+  let asyncSaveQueued = false;
+  let disposed = false;
+  let paused = false;
+  let publicStateRevision = 1;
+  let cachedPublicStateRevision = -1;
+  let cachedPublicState = null;
+  let cachedNextExpiryAt = 0;
+  const cachedPlayerRefs = new Map();
+  const gameSignatures = new Map();
+  let nextStreamId = 1;
+  let viewer = null;
+  const statePath = dataDir ? path.join(dataDir, STATE_FILE) : null;
+  const store = loadStore();
+
+  function markDirty() {
+    publicStateRevision += 1;
+  }
+
+  // ---- Persistence ---------------------------------------------------------------------------
+  function loadStore() {
+    const empty = { balances: {}, totals: {} };
+    if (!statePath) return empty;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      return {
+        balances: parsed && typeof parsed.balances === 'object' && parsed.balances ? parsed.balances : {},
+        totals: parsed && typeof parsed.totals === 'object' && parsed.totals ? parsed.totals : {},
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  async function flushStoreAsync() {
+    if (!statePath || disposed) return;
+    if (asyncSaveInFlight) {
+      asyncSaveQueued = true;
+      return;
+    }
+    asyncSaveInFlight = true;
+    try {
+      const payload = `${JSON.stringify(store)}\n`;
+      await fs.promises.mkdir(path.dirname(statePath), { recursive: true });
+      const tmp = `${statePath}.tmp`;
+      await fs.promises.writeFile(tmp, payload, 'utf8');
+      if (!disposed) await fs.promises.rename(tmp, statePath);
+    } catch (error) {
+      logger.warn?.('[Stream Farm] Could not save the farm state:', error);
+    } finally {
+      asyncSaveInFlight = false;
+      if (asyncSaveQueued && !disposed) {
+        asyncSaveQueued = false;
+        void flushStoreAsync();
+      }
+    }
+  }
+
+  function scheduleSave() {
+    if (!statePath || saveTimer || disposed) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      void flushStoreAsync();
+    }, SAVE_DEBOUNCE_MS);
+    saveTimer.unref?.();
+  }
+
+  function flushStore() {
+    if (!statePath) return;
+    asyncSaveQueued = false;
+    try {
+      fs.mkdirSync(path.dirname(statePath), { recursive: true });
+      const tmp = `${statePath}.tmp`;
+      fs.writeFileSync(tmp, `${JSON.stringify(store)}\n`, 'utf8');
+      fs.renameSync(tmp, statePath);
+    } catch (error) {
+      logger.warn?.('[Stream Farm] Could not save the farm state:', error);
+    }
+  }
+
+  function balancesFor(slotId, platform) {
+    store.balances[slotId] ??= {};
+    store.balances[slotId][platform] ??= {};
+    return store.balances[slotId][platform];
+  }
+
+  function recordStoredBalance(slotId, platform, login, balance, at) {
+    const map = balancesFor(slotId, platform);
+    map[login] = { balance, at };
+    const entries = Object.entries(map);
+    if (entries.length > MAX_STORED_BALANCES) {
+      entries.sort((left, right) => (left[1]?.at || 0) - (right[1]?.at || 0));
+      for (let i = 0; i < entries.length - MAX_STORED_BALANCES; i += 1) {
+        delete map[entries[i][0]];
+      }
+    }
+  }
+
+  function totalsFor(slotId, platform) {
+    store.totals[slotId] ??= {};
+    store.totals[slotId][platform] ??= { earned: 0, chests: 0, redemptions: 0, watchMs: 0 };
+    return store.totals[slotId][platform];
+  }
+
+  // ---- Activity log ----------------------------------------------------------------------------
+  function addLog(slotId, platform, level, code, params = {}) {
+    log.unshift({ at: now(), slotId, platform, level, code, params });
+    if (log.length > LOG_LIMIT) log.length = LOG_LIMIT;
+    markDirty();
+    if (level === 'warn') logger.warn?.(`[Stream Farm] ${slotId}/${platform}: ${code}`, params);
+    else logger.info?.(`[Stream Farm] ${slotId}/${platform}: ${code}`, params);
+  }
+
+  function emitChange() {
+    markDirty();
+    if (!disposed) onChange();
+  }
+
+  // ---- Watchers & preferences -------------------------------------------------------------------
+  function preferencesFor(slotId, platform) {
+    const config = normalizeStreamFarmConfig(getConfig(), accountIds);
+    return config.accounts[slotId][platform];
+  }
+
+  function watcherFor(slotId, platform) {
+    const key = `${slotId}:${platform}`;
+    let watcher = watchers.get(key);
+    if (!watcher) {
+      watcher = {
+        key,
+        slotId,
+        platform,
+        status: 'disabled',
+        info: null,
+        infoAt: 0,
+        streams: [],
+        pending: null,
+        busy: false,
+        blockedUntil: 0,
+        failures: 0,
+        lastFailure: null,
+        offlineUntil: {},
+        localBonusUntil: {},
+        redemptions: [],
+      };
+      watchers.set(key, watcher);
+    }
+    return watcher;
+  }
+
+  // ---- Stream windows ---------------------------------------------------------------------------
+  function isAlive(stream) {
+    return Boolean(stream?.win && !stream.win.isDestroyed() && !stream.wc.isDestroyed());
+  }
+
+  function ensureStreamPainting(stream) {
+    if (!isAlive(stream) || !stream.paintingStopped) return;
+    stream.paintingStopped = false;
+    try {
+      stream.wc.startPainting?.();
+      stream.wc.invalidate?.();
+    } catch {}
+  }
+
+  function pauseStreamPainting(stream) {
+    if (!isAlive(stream) || stream.keepPainting || stream.paintingStopped) return;
+    stream.paintingStopped = true;
+    try {
+      stream.wc.stopPainting?.();
+    } catch {}
+  }
+
+  function trustedClick(stream, point) {
+    const webContents = stream?.wc || stream;
+    if (!webContents || webContents.isDestroyed() || !point) return;
+    if (stream?.wc) ensureStreamPainting(stream);
+    const { x, y } = point;
+    webContents.sendInputEvent({ type: 'mouseMove', x, y });
+    webContents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+    webContents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+  }
+
+  function pressEscape(stream) {
+    const webContents = stream?.wc || stream;
+    if (!webContents || webContents.isDestroyed()) return;
+    if (stream?.wc) ensureStreamPainting(stream);
+    webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  }
+
+  function guardNavigation(webContents, platform, { interactive = false, partition = null } = {}) {
+    webContents.setWindowOpenHandler(({ url }) => {
+      if (interactive && (!url || url === 'about:blank' || isAllowedStreamUrl(url, platform))) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 540,
+            height: 700,
+            autoHideMenuBar: true,
+            webPreferences: {
+              partition,
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+            },
+          },
+        };
+      }
+      if (interactive && /^https?:\/\//i.test(url) && !isAllowedStreamUrl(url, platform)) openExternal(url);
+      return { action: 'deny' };
+    });
+    const checkNav = (event, url) => {
+      const targetUrl = typeof url === 'string' ? url : event?.url;
+      if (!targetUrl || isAllowedStreamUrl(targetUrl, platform)) return;
+      event.preventDefault();
+      if (interactive && /^https?:\/\//i.test(targetUrl)) openExternal(targetUrl);
+    };
+    webContents.on('will-navigate', checkNav);
+    webContents.on('will-redirect', checkNav);
+  }
+
+  // Forces the lowest rendition: the player's master playlist is rewritten before the page
+  // sees it, so neither the player's ABR logic nor a saved quality can pick anything larger.
+  function attachQualityGuard(stream) {
+    const dbg = stream.wc.debugger;
+    try {
+      if (!dbg.isAttached()) dbg.attach('1.3');
+    } catch (error) {
+      stream.qualityGuard = false;
+      addLog(stream.slotId, stream.platform, 'warn', 'quality-guard-unavailable', { error: error.message });
+      return;
+    }
+    const send = async (method, params, sid) => {
+      try {
+        if (!stream.wc.isDestroyed() && dbg.isAttached()) {
+          return await dbg.sendCommand(method, params, sid);
+        }
+      } catch {}
+      return null;
+    };
+    dbg.on('detach', () => {
+      stream.qualityGuard = false;
+    });
+    dbg.on('message', async (_event, method, params, sessionId) => {
+      if (method !== 'Fetch.requestPaused') return;
+      const { requestId, responseStatusCode, responseHeaders } = params;
+      if (sessionId) {
+        await send('Fetch.continueRequest', { requestId }, sessionId);
+        return;
+      }
+      const reqUrl = params.request?.url || '';
+      const headerValue = (name) => {
+        const found = (responseHeaders || []).find((h) => String(h?.name || '').toLowerCase() === name);
+        return found ? String(found.value || '') : '';
+      };
+      const contentType = headerValue('content-type').toLowerCase();
+      const contentLength = Number(headerValue('content-length')) || 0;
+      const looksLikePlaylist = /\.m3u8(\?|$)/i.test(reqUrl) || /mpegurl|text\/plain/i.test(contentType);
+      const isBinarySegment = /\.(ts|m4s|mp4|aac|cmfv|cmfa)(\?|$)/i.test(reqUrl) || /^video\/|^audio\/|octet-stream/i.test(contentType);
+      try {
+        if (responseStatusCode && responseStatusCode < 300 && looksLikePlaylist && !isBinarySegment && contentLength <= 262_144) {
+          const body = await send('Fetch.getResponseBody', { requestId });
+          if (body && typeof body.body === 'string') {
+            const text = body.base64Encoded ? Buffer.from(body.body, 'base64').toString('utf8') : body.body;
+            const rewritten = rewriteMasterPlaylist(text, reqUrl);
+            if (rewritten) {
+              stream.rendition = rewritten.chosen;
+              stream.rewrites += 1;
+              await send('Fetch.fulfillRequest', {
+                requestId,
+                responseCode: responseStatusCode,
+                responseHeaders: (responseHeaders || []).filter((header) => !/^content-(length|encoding)$/i.test(header.name)),
+                body: Buffer.from(rewritten.text, 'utf8').toString('base64'),
+              });
+              return;
+            }
+          }
+        }
+      } catch {
+        // Fall through and let the original response reach the player.
+      }
+      await send('Fetch.continueRequest', { requestId });
+    });
+    Promise.resolve(send('Network.enable')).then(() => (
+      send('Network.setBlockedURLs', { urls: STREAM_BLOCKED_URLS })
+    )).catch(() => {});
+    Promise.resolve(dbg.sendCommand('Fetch.enable', {
+      patterns: MASTER_PLAYLIST_URL_PATTERNS.map((urlPattern) => ({ urlPattern, requestStage: 'Response' })),
+    })).then(() => {
+      stream.qualityGuard = true;
+    }).catch((error) => {
+      stream.qualityGuard = false;
+      addLog(stream.slotId, stream.platform, 'warn', 'quality-guard-unavailable', { error: error.message });
+    });
+  }
+
+  function createStream(watcher, index, channel) {
+    const partition = prepareSession(watcher.slotId);
+    const win = new BrowserWindow({
+      show: false,
+      skipTaskbar: true,
+      width: STREAM_VIEWPORT.width,
+      height: STREAM_VIEWPORT.height,
+      title: `Stream farm · ${watcher.platform}`,
+      webPreferences: {
+        partition,
+        offscreen: true,
+        backgroundThrottling: false,
+        autoplayPolicy: 'no-user-gesture-required',
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        spellcheck: false,
+      },
+    });
+    const stream = {
+      id: nextStreamId++,
+      slotId: watcher.slotId,
+      platform: watcher.platform,
+      index,
+      login: channel.login,
+      name: channel.name || channel.login,
+      win,
+      wc: win.webContents,
+      status: 'loading',
+      loadedAt: now(),
+      watchStartedAt: now(),
+      lastReloadAt: now(),
+      lastTime: null,
+      lastProgressAt: 0,
+      playing: false,
+      rendition: null,
+      quality: null,
+      loggedIn: null,
+      balance: null,
+      balanceAt: 0,
+      earned: 0,
+      chests: 0,
+      stallStrikes: 0,
+      offlineStrikes: 0,
+      raidStrikes: 0,
+      lastChestClickAt: 0,
+      lastProbeAt: 0,
+      paintingStopped: false,
+      keepPainting: false,
+      qualityGuard: false,
+      rewrites: 0,
+      probing: false,
+      lastError: null,
+    };
+    const { wc } = stream;
+    // Painting is the expensive part of a hidden page; one frame per second while loading,
+    // then pause offscreen painting once playback is confirmed.
+    wc.setFrameRate(1);
+    wc.setAudioMuted(true);
+    wc.setImageAnimationPolicy?.('noAnimation');
+    guardNavigation(wc, watcher.platform, { interactive: false });
+    attachQualityGuard(stream);
+    wc.on('dom-ready', () => {
+      if (watcher.platform !== 'twitch' || wc.isDestroyed()) return;
+      // Backup for the playlist rewrite (e.g. while DevTools hold the debugger): Twitch's
+      // own saved quality preference.
+      wc.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{
+        code: 'try{localStorage.setItem("video-quality",JSON.stringify({default:"160p30"}))}catch(e){}',
+      }]).catch(() => {});
+    });
+    wc.on('render-process-gone', (_event, details) => {
+      stream.status = 'crashed';
+      stream.lastError = details?.reason || 'crashed';
+      addLog(stream.slotId, stream.platform, 'warn', 'stream-crashed', { channel: stream.name, reason: stream.lastError });
+      scheduleSync(5_000);
+    });
+    wc.on('did-fail-load', (_event, errorCode, errorDescription, _url, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) return;
+      stream.status = 'error';
+      stream.lastError = errorDescription || String(errorCode);
+    });
+    win.on('closed', () => {
+      stream.win = null;
+    });
+    wc.loadURL(channelUrl(watcher.platform, channel.login)).catch(() => {});
+    addLog(watcher.slotId, watcher.platform, 'info', 'watch-start', { channel: stream.name });
+    return stream;
+  }
+
+  function retargetStream(stream, channel) {
+    accrueWatchTime(stream);
+    ensureStreamPainting(stream);
+    stream.login = channel.login;
+    stream.name = channel.name || channel.login;
+    stream.status = 'loading';
+    stream.loadedAt = now();
+    stream.watchStartedAt = now();
+    stream.lastReloadAt = now();
+    stream.lastTime = null;
+    stream.lastProgressAt = 0;
+    stream.playing = false;
+    stream.balance = null;
+    stream.balanceAt = 0;
+    stream.stallStrikes = 0;
+    stream.offlineStrikes = 0;
+    stream.raidStrikes = 0;
+    stream.lastChestClickAt = 0;
+    stream.lastError = null;
+    if (isAlive(stream)) stream.wc.loadURL(channelUrl(stream.platform, channel.login)).catch(() => {});
+    addLog(stream.slotId, stream.platform, 'info', 'watch-switch', { channel: stream.name });
+  }
+
+  // Watch time is added while the player is seen progressing (and up to the moment it stops).
+  function accrueWatchTime(stream) {
+    if (!stream.playing || !stream.accruedAt) {
+      stream.accruedAt = null;
+      return;
+    }
+    const t = now();
+    totalsFor(stream.slotId, stream.platform).watchMs += Math.max(0, Math.min(t - stream.accruedAt, TICK_MS * 3));
+    stream.accruedAt = t;
+    scheduleSave();
+  }
+
+  function destroyStream(stream) {
+    accrueWatchTime(stream);
+    if (stream.win && !stream.win.isDestroyed()) {
+      try {
+        stream.wc.debugger.removeAllListeners?.();
+        if (stream.wc.debugger.isAttached()) stream.wc.debugger.detach();
+      } catch {}
+      try {
+        stream.wc.removeAllListeners?.();
+      } catch {}
+      stream.win.destroy();
+    }
+    stream.win = null;
+  }
+
+  function destroyStreams(watcher) {
+    if (!watcher.streams.length) return;
+    for (const stream of watcher.streams) destroyStream(stream);
+    watcher.streams = [];
+  }
+
+  function reloadStream(stream, reason) {
+    if (!isAlive(stream)) return;
+    ensureStreamPainting(stream);
+    stream.lastReloadAt = now();
+    stream.loadedAt = now();
+    stream.lastTime = null;
+    stream.lastProgressAt = 0;
+    stream.playing = false;
+    stream.raidStrikes = 0;
+    stream.status = 'loading';
+    stream.wc.loadURL(channelUrl(stream.platform, stream.login)).catch(() => {});
+    addLog(stream.slotId, stream.platform, 'info', 'stream-reload', { channel: stream.name, reason });
+  }
+
+  // ---- Reconciling desired channels --------------------------------------------------------------
+  function currentInfo(watcher) {
+    const player = getPlayer(watcher.slotId);
+    if (player) {
+      watcher.info = readPlatformInfo(player, watcher.platform);
+      watcher.infoAt = now();
+    }
+    if (watcher.info && now() - watcher.infoAt < INFO_MAX_AGE_MS) return watcher.info;
+    return null;
+  }
+
+  // Works out what a watcher wants this tick. Watchers that cannot farm close their players;
+  // the others report how many live partner channels they could watch.
+  function prepareWatcher(watcher) {
+    const prefs = preferencesFor(watcher.slotId, watcher.platform);
+    if (paused) {
+      destroyStreams(watcher);
+      watcher.status = prefs.enabled ? 'paused' : 'disabled';
+      return { watcher, prefs: { ...prefs, enabled: false }, active: false, keep: 0 };
+    }
+    if (!prefs.enabled || !isAllowed()) {
+      destroyStreams(watcher);
+      watcher.status = prefs.enabled ? 'wrong-game' : 'disabled';
+      return { watcher, prefs, active: false, keep: 0 };
+    }
+    if (isSlotHibernated(watcher.slotId)) {
+      destroyStreams(watcher);
+      watcher.status = 'waiting-game';
+      return { watcher, prefs, active: false, keep: 0 };
+    }
+    const info = currentInfo(watcher);
+    if (!info) {
+      // Without fresh game data the current players keep farming; closed/crashed players or
+      // channels the page itself reported offline are removed.
+      const t0 = now();
+      for (const stream of [...watcher.streams]) {
+        if (!isAlive(stream) || stream.status === 'crashed' || (watcher.offlineUntil[stream.login] || 0) > t0) {
+          if ((watcher.offlineUntil[stream.login] || 0) > t0) {
+            addLog(watcher.slotId, watcher.platform, 'info', 'watch-stop', { channel: stream.name, reason: 'offline' });
+          }
+          destroyStream(stream);
+          watcher.streams.splice(watcher.streams.indexOf(stream), 1);
+        }
+      }
+      watcher.status = watcher.streams.length ? watcher.status : 'waiting-game';
+      return { watcher, prefs, active: false, keep: watcher.streams.length };
+    }
+    if (!info.available || !info.linked) {
+      destroyStreams(watcher);
+      watcher.status = info.available ? 'not-linked' : 'unavailable';
+      return { watcher, prefs, active: false, keep: 0 };
+    }
+    const t = now();
+    for (const [login, until] of Object.entries(watcher.offlineUntil)) {
+      if (until <= t) delete watcher.offlineUntil[login];
+    }
+    const eligible = eligibleChannels(info, { offlineUntil: watcher.offlineUntil, now: t, platform: watcher.platform });
+    const cap = prefs.maxStreams > 0 ? prefs.maxStreams : Infinity;
+    return { watcher, prefs, info, active: true, keep: 0, wanted: Math.min(cap, eligible.length) };
+  }
+
+  // Shares the farm-wide stream limit fairly: one channel per watcher per round, so every
+  // account and platform gets players before any single one takes them all.
+  function allocateStreams(plans, budget) {
+    const allocation = new Map(plans.map((plan) => [plan, 0]));
+    let remaining = budget;
+    let progress = true;
+    while (remaining > 0 && progress) {
+      progress = false;
+      for (const plan of plans) {
+        if (remaining <= 0) break;
+        if (allocation.get(plan) < plan.wanted) {
+          allocation.set(plan, allocation.get(plan) + 1);
+          remaining -= 1;
+          progress = true;
+        }
+      }
+    }
+    return allocation;
+  }
+
+  function applyWatcher(plan, count, ctx) {
+    const { watcher, info } = plan;
+    if (watcher.busy) return;
+    const t = now();
+    watcher.wanted = plan.wanted;
+    watcher.limited = count < plan.wanted;
+    const balances = Object.fromEntries(Object.entries(balancesFor(watcher.slotId, watcher.platform))
+      .map(([login, entry]) => [login, Number(entry?.balance) || 0]));
+    const desired = pickChannels(info, {
+      count,
+      current: watcher.streams.map((stream) => stream.login),
+      preferred: plan.prefs.preferredChannels,
+      balances,
+      offlineUntil: watcher.offlineUntil,
+      now: t,
+      platform: watcher.platform,
+    });
+    const liveLogins = new Set(eligibleChannels(info, { offlineUntil: watcher.offlineUntil, now: t, platform: watcher.platform }).map((channel) => channel.login));
+    const stopReason = (stream) => (liveLogins.has(stream.login) ? 'limit' : 'offline');
+    if (!desired.length) {
+      for (const stream of watcher.streams) {
+        addLog(watcher.slotId, watcher.platform, 'info', 'watch-stop', { channel: stream.name, reason: stopReason(stream) });
+      }
+      if (watcher.streams.length && !plan.wanted) addLog(watcher.slotId, watcher.platform, 'info', 'no-live');
+      destroyStreams(watcher);
+      watcher.status = plan.wanted ? 'limited' : 'no-live';
+      return;
+    }
+
+    const byLogin = new Map(info.channels.map((channel) => [channel.login, channel]));
+    const kept = [];
+    const free = [];
+    for (const stream of watcher.streams) {
+      if (
+        desired.includes(stream.login) &&
+        !kept.some((other) => other.login === stream.login) &&
+        isAlive(stream) &&
+        stream.status !== 'crashed'
+      ) {
+        kept.push(stream);
+      } else {
+        free.push(stream);
+      }
+    }
+    for (const login of desired) {
+      if (kept.some((stream) => stream.login === login)) continue;
+      const channel = byLogin.get(login) || { login, name: login };
+      const reusable = free.find((stream) => isAlive(stream) && stream.status !== 'crashed');
+      if (reusable) {
+        free.splice(free.indexOf(reusable), 1);
+        addLog(watcher.slotId, watcher.platform, 'info', 'watch-stop', { channel: reusable.name, reason: stopReason(reusable) });
+        retargetStream(reusable, channel);
+        kept.push(reusable);
+      } else if (ctx.newStreamsLeft > 0) {
+        // Opening many players at once spikes CPU and memory; the rest follow in a moment.
+        ctx.newStreamsLeft -= 1;
+        kept.push(createStream(watcher, kept.length, channel));
+      } else {
+        ctx.deferred = true;
+      }
+    }
+    for (const stream of free) {
+      addLog(watcher.slotId, watcher.platform, 'info', 'watch-stop', { channel: stream.name, reason: stopReason(stream) });
+      destroyStream(stream);
+    }
+    watcher.streams = kept.map((stream, index) => Object.assign(stream, { index }));
+    for (const stream of watcher.streams) {
+      const channel = byLogin.get(stream.login);
+      if (channel) stream.name = channel.name || stream.login;
+    }
+    if (!watcher.streams.some((stream) => stream.status === 'watching')) watcher.status = 'loading';
+  }
+
+  // Reconciles every watcher with the live partner channels the game lists.
+  function reconcileAll(config) {
+    const plans = [];
+    for (const slotId of accountIds) {
+      for (const platform of PLATFORMS) plans.push(prepareWatcher(watcherFor(slotId, platform)));
+    }
+    const limit = config.maxTotalStreams > 0 ? config.maxTotalStreams : Infinity;
+    const budget = limit - plans.reduce((sum, plan) => sum + plan.keep, 0);
+    const active = plans.filter((plan) => plan.active);
+    const allocation = allocateStreams(active, Math.max(0, budget));
+    const ctx = { newStreamsLeft: MAX_NEW_STREAMS_PER_TICK, deferred: false };
+    for (const plan of active) applyWatcher(plan, allocation.get(plan), ctx);
+    if (ctx.deferred) scheduleSync(STAGGER_DELAY_MS);
+    return plans;
+  }
+
+  function matchesExpectedChannel(href, stream) {
+    if (!href) return true;
+    try {
+      const url = new URL(href);
+      const host = url.hostname.toLowerCase();
+      if (!hostMatches(host, PLATFORM_HOSTS[stream.platform] || [])) return true;
+      const segment = cleanLogin(url.pathname.split('/').filter(Boolean)[0] || '');
+      if (!segment || segment === 'login' || segment === 'directory') return true;
+      return sameChannelSlug(segment, stream.login, stream.platform);
+    } catch {
+      return true;
+    }
+  }
+
+  // ---- Probing --------------------------------------------------------------------------------
+  async function probeStream(stream, prefs, hideChat) {
+    if (!isAlive(stream) || stream.probing) return;
+    if (stream.status === 'error') {
+      const t = now();
+      if (t - stream.lastReloadAt >= RELOAD_MIN_INTERVAL_MS) {
+        reloadStream(stream, 'load-error');
+      }
+      return;
+    }
+    stream.probing = true;
+    try {
+      const result = await stream.wc.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{
+        code: buildProbeScript({ platform: stream.platform, hideChat, autoplay: true }),
+      }]);
+      if (!isAlive(stream) || !result || typeof result !== 'object') return;
+      applyProbe(stream, result);
+    } catch (error) {
+      stream.lastError = error?.message || String(error);
+    } finally {
+      stream.probing = false;
+    }
+  }
+
+  function applyProbe(stream, result) {
+    const t = now();
+    if (!matchesExpectedChannel(result.href, stream)) {
+      stream.playing = false;
+      stream.accruedAt = null;
+      stream.raidStrikes = (stream.raidStrikes || 0) + 1;
+      if (stream.raidStrikes >= 2) {
+        const watcher = watcherFor(stream.slotId, stream.platform);
+        watcher.offlineUntil[stream.login] = t + OFFLINE_COOLDOWN_MS;
+        addLog(stream.slotId, stream.platform, 'warn', 'channel-rested', { channel: stream.name });
+        stream.raidStrikes = 0;
+        scheduleSync(500);
+      } else {
+        reloadStream(stream, 'channel-changed');
+      }
+      return;
+    }
+    stream.raidStrikes = 0;
+
+    const video = result.video;
+    if (video) {
+      if (video.height > 0) stream.quality = { width: video.width, height: video.height };
+      if (stream.lastTime != null && video.currentTime > stream.lastTime + 0.5 && !video.paused) {
+        if (!stream.playing) {
+          stream.watchStartedAt = t;
+          stream.accruedAt = t;
+        }
+        stream.playing = true;
+        accrueWatchTime(stream);
+        stream.lastProgressAt = t;
+        stream.stallStrikes = 0;
+        stream.offlineStrikes = 0;
+      } else if (stream.playing && t - stream.lastProgressAt > 30_000) {
+        stream.playing = false;
+        stream.accruedAt = null;
+        if (stream.paintingStopped) {
+          stream.keepPainting = true;
+          ensureStreamPainting(stream);
+        }
+      }
+      stream.lastTime = video.currentTime;
+    }
+    if (typeof result.loggedIn === 'boolean') stream.loggedIn = result.loggedIn;
+
+    if (Number.isFinite(result.balance) && stream.loggedIn !== false) {
+      const prevBalance = stream.balance;
+      if (Number.isFinite(prevBalance) && result.balance > prevBalance) {
+        const gained = result.balance - prevBalance;
+        // A jump far above what watching pays is a page re-render or refund, not income.
+        if (gained <= 600) {
+          stream.earned += gained;
+          totalsFor(stream.slotId, stream.platform).earned += gained;
+        }
+      }
+      stream.balance = result.balance;
+      stream.balanceAt = t;
+      recordStoredBalance(stream.slotId, stream.platform, stream.login, result.balance, t);
+      if (result.balance !== prevBalance) scheduleSave();
+    }
+
+    for (const click of result.clicks || []) {
+      if (click.reason === 'chest' && t - (stream.lastChestClickAt || 0) < 15_000) continue;
+      trustedClick(stream, click);
+      if (click.reason === 'chest') {
+        stream.lastChestClickAt = t;
+        stream.chests += 1;
+        totalsFor(stream.slotId, stream.platform).chests += 1;
+        addLog(stream.slotId, stream.platform, 'info', 'chest', { channel: stream.name });
+        scheduleSave();
+      }
+    }
+
+    if (stream.loggedIn === false) {
+      stream.status = 'signed-out';
+    } else if (stream.playing) {
+      stream.status = 'watching';
+      if (!(result.clicks && result.clicks.length)) pauseStreamPainting(stream);
+    } else if (t - stream.loadedAt < STALL_GRACE_MS) {
+      stream.status = 'loading';
+    } else {
+      stream.status = 'stalled';
+    }
+
+    // Offline or stuck players: reload once, then rest the channel and let the planner pick
+    // another one.
+    const looksOffline = result.offlineSignal && !stream.playing;
+    if (looksOffline) stream.offlineStrikes += 1;
+    if (stream.status === 'stalled' && t - stream.lastReloadAt > RELOAD_MIN_INTERVAL_MS) {
+      stream.stallStrikes += 1;
+      if (stream.stallStrikes <= 1) reloadStream(stream, 'stalled');
+    }
+    if (stream.offlineStrikes >= 3 || stream.stallStrikes >= 2) {
+      const watcher = watcherFor(stream.slotId, stream.platform);
+      watcher.offlineUntil[stream.login] = t + OFFLINE_COOLDOWN_MS;
+      addLog(stream.slotId, stream.platform, 'warn', 'channel-rested', { channel: stream.name });
+      stream.offlineStrikes = 0;
+      stream.stallStrikes = 0;
+      scheduleSync(500);
+    }
+  }
+
+  function deriveStatus(watcher) {
+    const streams = watcher.streams;
+    if (!streams.length) return;
+    if (streams.some((stream) => stream.status === 'watching')) watcher.status = 'watching';
+    else if (streams.some((stream) => stream.status === 'signed-out')) watcher.status = 'signed-out';
+    else if (streams.some((stream) => stream.status === 'loading')) watcher.status = 'loading';
+    else watcher.status = 'stalled';
+  }
+
+  // ---- Redemption ------------------------------------------------------------------------------
+  const delay = (ms) => new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+
+  async function locate(stream, options) {
+    if (!isAlive(stream)) return { found: false, detail: 'stream-closed' };
+    try {
+      return await stream.wc.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{
+        code: buildLocateScript({ platform: stream.platform, ...options }),
+      }]) || { found: false, detail: 'no-result' };
+    } catch (error) {
+      return { found: false, detail: error?.message || 'script-error' };
+    }
+  }
+
+  async function retryLocate(stream, options, attempts, waitMs, retryWhile = () => true) {
+    let found = null;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      found = await locate(stream, options);
+      if (found.found || !retryWhile(found)) return found;
+      await delay(waitMs);
+    }
+    return found;
+  }
+
+  async function runRedeemSteps(stream, plan, onConfirmClick = null) {
+    const wasStopped = stream.paintingStopped;
+    ensureStreamPainting(stream);
+    if (wasStopped) await delay(80);
+    try {
+      const opener = await locate(stream, { mode: 'opener' });
+      if (!opener.found) return { ok: false, detail: opener.detail };
+      if (!opener.panelOpen) {
+        trustedClick(stream, opener.point);
+        await delay(1_200);
+      }
+      const reward = await retryLocate(
+        stream,
+        { mode: 'reward', type: plan.type, cost: plan.cost, keyword: BONUS_KEYWORDS[plan.type].source },
+        4,
+        800,
+        (found) => found.detail === 'rewards-loading' || found.detail === 'rewards-panel-missing',
+      );
+      if (!reward.found) {
+        pressEscape(stream);
+        return { ok: false, detail: reward.detail, items: reward.items };
+      }
+      trustedClick(stream, reward.point);
+      await delay(900);
+      const confirm = await retryLocate(stream, { mode: 'confirm' }, 4, 600, (found) => found.detail !== 'redeem-disabled');
+      if (!confirm.found) {
+        pressEscape(stream);
+        return { ok: false, detail: confirm.detail, title: reward.title };
+      }
+      onConfirmClick?.(reward.title);
+      trustedClick(stream, confirm.point);
+      await delay(2_000);
+      const result = await locate(stream, { mode: 'result' });
+      pressEscape(stream);
+      if (result.errorText) return { ok: false, detail: 'page-error', errorText: result.errorText, title: reward.title };
+      return { ok: true, title: reward.title };
+    } finally {
+      if (stream.playing) pauseStreamPainting(stream);
+    }
+  }
+
+  function recordSuccess(watcher, how, extra = {}) {
+    const pending = watcher.pending;
+    if (!pending) return;
+    const entry = { type: pending.type, channel: pending.channel, cost: pending.cost, at: now(), how, manual: pending.manual };
+    watcher.redemptions.unshift(entry);
+    watcher.redemptions.length = Math.min(watcher.redemptions.length, 10);
+    watcher.pending = null;
+    watcher.failures = 0;
+    watcher.lastFailure = null;
+    watcher.blockedUntil = 0;
+    // Until the game sends fresh state, assume the bonus got its time so it is not bought twice.
+    if (watcher.info?.bonusUntil) {
+      const minutes = watcher.info.minutes || 60;
+      const known = Number(watcher.info.bonusUntil[pending.type]) || 0;
+      const until = Number(extra.until) || (how === 'state' ? known : Math.max(now(), known) + minutes * 60_000);
+      watcher.localBonusUntil[pending.type] = { until, at: now() };
+    }
+    totalsFor(watcher.slotId, watcher.platform).redemptions += 1;
+    scheduleSave();
+    addLog(watcher.slotId, watcher.platform, 'info', 'redeemed', { type: pending.type, channel: pending.channel, cost: pending.cost, ...extra });
+    emitChange();
+  }
+
+  function recordFailure(watcher, detail, extra = {}) {
+    const pending = watcher.pending;
+    watcher.pending = null;
+    if (!extra.manual) {
+      watcher.failures += 1;
+      const backoff = Math.min(MAX_BACKOFF_MS, 5 * 60_000 * 2 ** Math.max(0, watcher.failures - 1));
+      watcher.blockedUntil = now() + backoff;
+      watcher.lastFailure = { detail, at: now(), ...extra };
+      addLog(watcher.slotId, watcher.platform, 'warn', 'redeem-failed', {
+        detail,
+        type: pending?.type ?? extra.type,
+        channel: pending?.channel ?? extra.channel,
+        retryMinutes: Math.round(backoff / 60_000),
+        ...(extra.items ? { items: extra.items.slice(0, 6).map((item) => `${item.title} (${item.cost})`).join(' | ') } : {}),
+        ...(extra.errorText ? { errorText: extra.errorText } : {}),
+      });
+    } else {
+      watcher.lastFailure = { detail, at: now(), ...extra };
+      addLog(watcher.slotId, watcher.platform, 'warn', 'redeem-failed', {
+        detail,
+        type: pending?.type ?? extra.type,
+        channel: pending?.channel ?? extra.channel,
+        retryMinutes: 0,
+        ...(extra.items ? { items: extra.items.slice(0, 6).map((item) => `${item.title} (${item.cost})`).join(' | ') } : {}),
+        ...(extra.errorText ? { errorText: extra.errorText } : {}),
+      });
+    }
+    emitChange();
+  }
+
+  async function executeRedemption(watcher, plan, { manual = false } = {}) {
+    const stream = watcher.streams.find((entry) => entry.login === plan.login && isAlive(entry));
+    if (!stream) return { status: 'no-stream' };
+    if (stream.wc.getURL && !matchesExpectedChannel(stream.wc.getURL(), stream)) {
+      reloadStream(stream, 'channel-changed');
+      return { status: 'failed', detail: 'channel-changed' };
+    }
+    watcher.busy = true;
+    const info = watcher.info;
+    const balanceBefore = stream.balance;
+    let pendingSet = false;
+    addLog(watcher.slotId, watcher.platform, 'info', 'redeem-start', { type: plan.type, channel: stream.name, cost: plan.cost, manual });
+    try {
+      const outcome = await runRedeemSteps(stream, plan, (title) => {
+        pendingSet = true;
+        watcher.pending = {
+          type: plan.type,
+          channel: stream.name,
+          login: stream.login,
+          cost: plan.cost,
+          title,
+          manual,
+          at: now(),
+          bonusBefore: Number(info?.bonusUntil?.[plan.type]) || 0,
+          balanceBefore,
+        };
+      });
+      if (!outcome.ok) {
+        if (!pendingSet || watcher.pending) {
+          recordFailure(watcher, outcome.detail, { ...outcome, type: plan.type, channel: stream.name, manual });
+          return { status: 'failed', detail: outcome.detail };
+        }
+        // Game event already settled watcher.pending during the post-click delay.
+        return { status: 'sent' };
+      }
+      if (!pendingSet) {
+        watcher.pending = {
+          type: plan.type,
+          channel: stream.name,
+          login: stream.login,
+          cost: plan.cost,
+          title: outcome.title,
+          manual,
+          at: now(),
+          bonusBefore: Number(info?.bonusUntil?.[plan.type]) || 0,
+          balanceBefore,
+        };
+      }
+      emitChange();
+      return { status: 'sent' };
+    } finally {
+      watcher.busy = false;
+    }
+  }
+
+  function checkPending(watcher) {
+    const pending = watcher.pending;
+    if (!pending) return;
+    const info = watcher.info;
+    if (info && (Number(info.bonusUntil?.[pending.type]) || 0) > pending.bonusBefore + 60_000) {
+      recordSuccess(watcher, 'state');
+      return;
+    }
+    if (now() - pending.at < PENDING_TIMEOUT_MS) return;
+    const stream = watcher.streams.find((entry) => entry.login === pending.login);
+    if (stream && Number.isFinite(pending.balanceBefore) && Number.isFinite(stream.balance) &&
+        stream.balance <= pending.balanceBefore - pending.cost * 0.9) {
+      recordSuccess(watcher, 'balance');
+      return;
+    }
+    recordFailure(watcher, 'unconfirmed');
+  }
+
+  async function maybeRedeem(watcher, prefs) {
+    if (watcher.busy) return;
+    checkPending(watcher);
+    if (watcher.pending || !watcher.info || !getPlayer(watcher.slotId)) return;
+    // Bonus timers the farm just bought count until the game state catches up or expires.
+    const t = now();
+    const bonusUntil = { ...watcher.info.bonusUntil };
+    for (const [type, local] of Object.entries(watcher.localBonusUntil)) {
+      if (local.until <= t || watcher.infoAt > local.at + 60_000) delete watcher.localBonusUntil[type];
+      else bonusUntil[type] = Math.max(Number(bonusUntil[type]) || 0, local.until);
+    }
+    const plan = planRedemption({ ...watcher.info, bonusUntil }, prefs, watcher.streams.map((stream) => ({
+      login: stream.login,
+      balance: stream.balance,
+      redeemable: stream.loggedIn !== false && stream.status !== 'loading' && stream.status !== 'error' && isAlive(stream),
+    })), { now: t, blockedUntil: watcher.blockedUntil });
+    if (plan) await executeRedemption(watcher, plan);
+  }
+
+  // ---- Main loop --------------------------------------------------------------------------------
+  let tickRunning = false;
+  let tickQueued = false;
+  async function tick() {
+    if (disposed) return;
+    if (tickRunning) {
+      tickQueued = true;
+      return;
+    }
+    tickRunning = true;
+    try {
+      const config = normalizeStreamFarmConfig(getConfig(), accountIds);
+      const plans = reconcileAll(config);
+      await Promise.all(plans.filter((plan) => plan.prefs.enabled).map(async ({ watcher, prefs }) => {
+        if (watcher.busy) return;
+        await Promise.all(watcher.streams.map((stream) => probeStream(stream, prefs, config.hideChat)));
+        deriveStatus(watcher);
+        await maybeRedeem(watcher, prefs);
+      }));
+    } catch (error) {
+      logger.warn?.('[Stream Farm] Tick failed:', error);
+    } finally {
+      tickRunning = false;
+      emitChange();
+      if (tickQueued && !disposed) {
+        tickQueued = false;
+        scheduleSync(500);
+      }
+    }
+  }
+
+  function scheduleSync(delayMs = SYNC_DEBOUNCE_MS) {
+    if (disposed) return;
+    const dueAt = now() + delayMs;
+    // Never push an already scheduled sync further away (game packets arrive constantly).
+    if (syncTimer && syncDueAt <= dueAt) return;
+    if (syncTimer) clearTimeout(syncTimer);
+    syncDueAt = dueAt;
+    syncTimer = setTimeout(() => {
+      syncTimer = null;
+      void tick();
+    }, delayMs);
+    syncTimer.unref?.();
+  }
+
+  function anyEnabled() {
+    const config = normalizeStreamFarmConfig(getConfig(), accountIds);
+    return accountIds.some((slotId) => PLATFORMS.some((platform) => config.accounts[slotId][platform].enabled));
+  }
+
+  function start() {
+    if (tickTimer || disposed) return;
+    tickTimer = setInterval(() => {
+      if (paused) return;
+      if (anyEnabled() || [...watchers.values()].some((watcher) => watcher.streams.length)) void tick();
+    }, TICK_MS);
+    tickTimer.unref?.();
+    scheduleSync(3_000);
+  }
+
+  // ---- Game hooks ---------------------------------------------------------------------------------
+  function handleGameEvents(slotId, events) {
+    if (!Array.isArray(events)) return;
+    for (const event of events) {
+      const kind = event?.k;
+      if (kind !== 'twitchBonus' && kind !== 'kickBonus' && kind !== 'twitchRecusa' && kind !== 'kickRecusa') continue;
+      const platform = kind.startsWith('kick') ? 'kick' : 'twitch';
+      const watcher = watcherFor(slotId, platform);
+      if (kind.endsWith('Bonus')) {
+        if (watcher.pending && (!event.tipo || event.tipo === watcher.pending.type)) {
+          recordSuccess(watcher, 'event', { until: Number(event.ate) || null });
+        } else {
+          addLog(slotId, platform, 'info', 'bonus-credited', { type: event.tipo, channel: event.canal || '' });
+          emitChange();
+        }
+      } else if (watcher.pending) {
+        if (event.motivo === 'proprioCanal' && watcher.pending.login) {
+          watcher.offlineUntil[watcher.pending.login] = now() + 24 * 3_600_000;
+        }
+        recordFailure(watcher, event.motivo || 'refused', { manual: watcher.pending.manual });
+      }
+    }
+  }
+
+  function platformStateSignature(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const oficiais = Array.isArray(raw.oficiais)
+      ? raw.oficiais.map((ch) => [ch?.login ?? ch?.slug ?? '', Boolean(ch?.aoVivo ?? ch?.live), Boolean(ch?.ativo ?? ch?.active)])
+      : null;
+    return [
+      Boolean(raw.vinculado),
+      raw.login ?? null,
+      raw.pct ?? 0,
+      raw.minutos ?? 0,
+      raw.recompensas ?? null,
+      raw.bonus ?? null,
+      raw.streamer ?? null,
+      oficiais,
+    ];
+  }
+
+  function handleGameState(slotId) {
+    const config = normalizeStreamFarmConfig(getConfig(), accountIds);
+    if (!PLATFORMS.some((platform) => config.accounts[slotId]?.[platform]?.enabled)) return;
+    const player = getPlayer(slotId);
+    // Only the stream-bonus part of the state matters (excluding volatile viewer counts).
+    let signature = '';
+    try {
+      signature = JSON.stringify([
+        platformStateSignature(player?.twitch),
+        platformStateSignature(player?.kick),
+      ]);
+    } catch {
+      signature = String(now());
+    }
+    if (gameSignatures.get(slotId) === signature) return;
+    gameSignatures.set(slotId, signature);
+    markDirty();
+    scheduleSync();
+  }
+
+  // ---- Commands ----------------------------------------------------------------------------------
+  function assertTarget(slotId, platform) {
+    if (!accountIds.includes(slotId)) throw new Error(`Unknown account slot: ${slotId}`);
+    if (!PLATFORMS.includes(platform)) throw new Error(`Unknown stream platform: ${platform}`);
+  }
+
+  function setOptions(slotId, platform, options = {}) {
+    assertTarget(slotId, platform);
+    const opts = options && typeof options === 'object' ? options : {};
+    if (opts.enabled === true && !isAllowed()) return { status: 'wrong-game' };
+    const config = normalizeStreamFarmConfig(getConfig(), accountIds);
+    const current = config.accounts[slotId][platform];
+    const next = normalizePlatformPreferences({ ...current, ...opts });
+    config.accounts[slotId][platform] = next;
+    updateConfig(config);
+    const watcher = watcherFor(slotId, platform);
+    if (next.enabled && !current.enabled) addLog(slotId, platform, 'info', 'farm-enabled');
+    if (!next.enabled && current.enabled) addLog(slotId, platform, 'info', 'farm-disabled');
+    if (opts.autoRedeem === true || opts.enabled === true) {
+      watcher.blockedUntil = 0;
+      watcher.failures = 0;
+    }
+    markDirty();
+    scheduleSync(150);
+    return { status: 'ok', options: next };
+  }
+
+  function setGlobalOptions(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const config = normalizeStreamFarmConfig(getConfig(), accountIds);
+    if (typeof opts.hideChat === 'boolean') config.hideChat = opts.hideChat;
+    if (opts.maxTotalStreams !== undefined) {
+      config.maxTotalStreams = normalizeStreamFarmConfig({ maxTotalStreams: opts.maxTotalStreams }, accountIds).maxTotalStreams;
+    }
+    updateConfig(config);
+    markDirty();
+    scheduleSync(150);
+    return { status: 'ok' };
+  }
+
+  async function redeemNow(slotId, platform, type) {
+    assertTarget(slotId, platform);
+    if (!BONUS_TYPES.includes(type)) throw new Error(`Unknown bonus: ${type}`);
+    const watcher = watcherFor(slotId, platform);
+    if (watcher.busy || watcher.pending) return { status: 'busy' };
+    const info = currentInfo(watcher);
+    const reward = info?.rewards.find((entry) => entry.type === type);
+    if (!reward) return { status: 'no-reward' };
+    const candidates = watcher.streams
+      .filter((stream) => isAlive(stream) && stream.status !== 'crashed' && stream.status !== 'error')
+      .sort((left, right) => (
+        Number(right.loggedIn !== false) - Number(left.loggedIn !== false) ||
+        (right.balance ?? -1) - (left.balance ?? -1)
+      ));
+    const stream = candidates[0];
+    if (!stream) return { status: 'no-stream' };
+    if (stream.loggedIn === false) return { status: 'signed-out' };
+    if (Number.isFinite(stream.balance) && stream.balance < reward.cost) return { status: 'not-enough', balance: stream.balance, cost: reward.cost };
+    const result = await executeRedemption(watcher, { type, login: stream.login, cost: reward.cost }, { manual: true });
+    emitChange();
+    return result;
+  }
+
+  function reloadStreams(slotId, platform) {
+    assertTarget(slotId, platform);
+    const watcher = watcherFor(slotId, platform);
+    watcher.offlineUntil = {};
+    for (const stream of watcher.streams) reloadStream(stream, 'manual');
+    markDirty();
+    scheduleSync(1_000);
+    return { status: 'ok' };
+  }
+
+  // ---- Interactive viewer (sign-in / manual check) -----------------------------------------------
+  function openViewer(slotId, platform) {
+    assertTarget(slotId, platform);
+    closeViewer({ reload: false });
+    const partition = prepareSession(slotId);
+    const view = new WebContentsView({
+      webPreferences: {
+        partition,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        spellcheck: false,
+        autoplayPolicy: 'no-user-gesture-required',
+      },
+    });
+    view.webContents.setAudioMuted(true);
+    guardNavigation(view.webContents, platform, { interactive: true, partition });
+    const watcher = watcherFor(slotId, platform);
+    const stream = watcher.streams.find((entry) => isAlive(entry));
+    const url = stream ? channelUrl(platform, stream.login) : LOGIN_URLS[platform];
+    view.webContents.loadURL(url).catch(() => {});
+    viewer = { slotId, platform, view };
+    markDirty();
+    return { status: 'ok', url };
+  }
+
+  function closeViewer({ reload = true } = {}) {
+    if (!viewer) return;
+    const { slotId, platform, view } = viewer;
+    viewer = null;
+    markDirty();
+    try {
+      if (!view.webContents.isDestroyed()) view.webContents.close();
+    } catch {}
+    // A sign-in made in the viewer reaches the hidden players after a reload.
+    if (reload) {
+      const watcher = watcherFor(slotId, platform);
+      for (const stream of watcher.streams) {
+        if (stream.loggedIn !== true) reloadStream(stream, 'viewer-closed');
+      }
+      scheduleSync(4_000);
+    }
+  }
+
+  function getViewer() {
+    if (!viewer || viewer.view.webContents.isDestroyed()) return null;
+    return viewer;
+  }
+
+  // ---- Public state ------------------------------------------------------------------------------
+  function streamSnapshot(stream, info, reservePoints = 0) {
+    const reward = (type) => info?.rewards.find((entry) => entry.type === type);
+    return {
+      id: stream.id,
+      login: stream.login,
+      name: stream.name,
+      url: channelUrl(stream.platform, stream.login),
+      status: stream.status,
+      playing: stream.playing,
+      quality: stream.quality,
+      rendition: stream.rendition,
+      qualityGuard: stream.qualityGuard,
+      loggedIn: stream.loggedIn,
+      balance: Number.isFinite(stream.balance) ? stream.balance : null,
+      balanceAt: stream.balanceAt || null,
+      earned: stream.earned,
+      chests: stream.chests,
+      watchingSince: stream.playing ? stream.watchStartedAt : null,
+      affordable: Object.fromEntries(BONUS_TYPES.map((type) => [
+        type,
+        affordableRedemptions(stream.balance, reward(type)?.cost ?? 0, reservePoints),
+      ])),
+      lastError: stream.lastError,
+    };
+  }
+
+  function getPublicState() {
+    const currentNow = now();
+    const playersMatch = accountIds.every((slotId) => cachedPlayerRefs.get(slotId) === getPlayer(slotId));
+    if (
+      cachedPublicState &&
+      cachedPublicStateRevision === publicStateRevision &&
+      playersMatch &&
+      !viewer &&
+      (!cachedNextExpiryAt || currentNow < cachedNextExpiryAt)
+    ) {
+      return cachedPublicState;
+    }
+    const config = normalizeStreamFarmConfig(getConfig(), accountIds);
+    const accounts = {};
+    let watching = 0;
+    let enabledCount = 0;
+    let nextExpiryAt = 0;
+    for (const slotId of accountIds) {
+      accounts[slotId] = {};
+      const player = getPlayer(slotId);
+      cachedPlayerRefs.set(slotId, player);
+      for (const platform of PLATFORMS) {
+        const watcher = watcherFor(slotId, platform);
+        const prefs = config.accounts[slotId][platform];
+        if (prefs.enabled) enabledCount += 1;
+        const info = player ? readPlatformInfo(player, platform) : watcher.info;
+        const eligible = info ? eligibleChannels(info, { offlineUntil: watcher.offlineUntil, now: currentNow, platform }) : [];
+        watching += watcher.streams.filter((stream) => stream.playing).length;
+        const blockedUntil = watcher.blockedUntil > currentNow ? watcher.blockedUntil : null;
+        if (blockedUntil && (!nextExpiryAt || blockedUntil < nextExpiryAt)) nextExpiryAt = blockedUntil;
+        accounts[slotId][platform] = {
+          prefs,
+          status: prefs.enabled ? watcher.status : 'disabled',
+          gameConnected: Boolean(player),
+          available: Boolean(info?.available),
+          linked: Boolean(info?.linked),
+          login: info?.login ?? null,
+          pct: info?.pct ?? 0,
+          minutes: info?.minutes ?? 60,
+          rewards: info?.rewards ?? [],
+          bonusUntil: info?.bonusUntil ?? {},
+          liveChannels: eligible.slice(0, 40).map((channel) => ({
+            login: channel.login,
+            name: channel.name,
+            viewers: channel.viewers,
+            watched: watcher.streams.some((stream) => stream.login === channel.login),
+          })),
+          limited: Boolean(prefs.enabled && watcher.limited),
+          wanted: watcher.wanted ?? 0,
+          channelCount: info?.channels?.length ?? 0,
+          streams: watcher.streams.map((stream) => streamSnapshot(stream, info, prefs.reservePoints)),
+          pending: watcher.pending ? { type: watcher.pending.type, channel: watcher.pending.channel, at: watcher.pending.at } : null,
+          busy: watcher.busy,
+          blockedUntil,
+          lastFailure: watcher.lastFailure,
+          redemptions: watcher.redemptions.slice(0, 5),
+          totals: { ...totalsFor(slotId, platform) },
+          knownBalances: Object.entries(balancesFor(slotId, platform))
+            .sort((left, right) => (right[1]?.balance || 0) - (left[1]?.balance || 0))
+            .slice(0, 6)
+            .map(([login, entry]) => ({ login, balance: entry?.balance ?? 0, at: entry?.at ?? null })),
+        };
+      }
+    }
+    const activeViewer = getViewer();
+    cachedPublicState = {
+      hideChat: config.hideChat,
+      maxTotalStreams: config.maxTotalStreams,
+      openStreams: [...watchers.values()].reduce((sum, watcher) => sum + watcher.streams.length, 0),
+      watching,
+      enabledCount,
+      viewer: activeViewer ? { slotId: activeViewer.slotId, platform: activeViewer.platform } : null,
+      log: log.slice(0, 40),
+      accounts,
+    };
+    cachedPublicStateRevision = publicStateRevision;
+    cachedNextExpiryAt = nextExpiryAt;
+    return cachedPublicState;
+  }
+
+  function listWebContents() {
+    const entries = [];
+    for (const watcher of watchers.values()) {
+      for (const stream of watcher.streams) {
+        if (isAlive(stream)) entries.push({ slotId: stream.slotId, platform: stream.platform, webContents: stream.wc });
+      }
+    }
+    if (viewer && !viewer.view.webContents.isDestroyed()) {
+      entries.push({ slotId: viewer.slotId, platform: viewer.platform, webContents: viewer.view.webContents, viewer: true });
+    }
+    return entries;
+  }
+
+  function stopAll() {
+    for (const watcher of watchers.values()) destroyStreams(watcher);
+    closeViewer({ reload: false });
+    markDirty();
+  }
+
+  // Closing the dashboard hibernates every account; the farm pauses with them.
+  function pause() {
+    paused = true;
+    const config = normalizeStreamFarmConfig(getConfig(), accountIds);
+    for (const watcher of watchers.values()) {
+      const prefs = config.accounts[watcher.slotId]?.[watcher.platform];
+      watcher.status = prefs?.enabled ? 'paused' : 'disabled';
+    }
+    stopAll();
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    flushStore();
+  }
+
+  function resume() {
+    if (!paused) return;
+    paused = false;
+    markDirty();
+    scheduleSync(3_000);
+  }
+
+  function dispose() {
+    if (disposed) return;
+    stopAll();
+    disposed = true;
+    clearInterval(tickTimer);
+    clearTimeout(syncTimer);
+    clearTimeout(saveTimer);
+    tickTimer = null;
+    syncTimer = null;
+    saveTimer = null;
+    flushStore();
+  }
+
+  return {
+    start,
+    tick,
+    scheduleSync,
+    handleGameEvents,
+    handleGameState,
+    setOptions,
+    setGlobalOptions,
+    redeemNow,
+    reloadStreams,
+    openViewer,
+    closeViewer,
+    getViewer,
+    getPublicState,
+    listWebContents,
+    stopAll,
+    pause,
+    resume,
+    dispose,
+  };
+}
+
+module.exports = {
+  STREAM_VIEWPORT,
+  isAllowedStreamUrl,
+  createStreamFarm,
+  cleanLogin,
+};

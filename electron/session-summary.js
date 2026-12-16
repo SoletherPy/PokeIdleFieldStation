@@ -14,6 +14,15 @@ function createSessionSummary() {
     unpricedSpends: 0,
   };
   const pendingItemSpends = new Map();
+  const pendingBallSpends = new Map();
+
+  function isNumericPrice(value) {
+    return value !== undefined &&
+      value !== null &&
+      value !== '' &&
+      typeof value !== 'boolean' &&
+      Number.isFinite(Number(value));
+  }
 
   function start(timestamp = Date.now()) {
     if (startedAt == null && Number.isFinite(Number(timestamp))) {
@@ -25,13 +34,14 @@ function createSessionSummary() {
     startedAt = null;
     for (const key of Object.keys(totals)) totals[key] = 0;
     pendingItemSpends.clear();
+    pendingBallSpends.clear();
   }
 
   function reconcileItemPrices(itemPrices = {}) {
     let changed = false;
     for (const [itemId, count] of pendingItemSpends) {
       const price = itemPrices[itemId];
-      if (!Number.isFinite(Number(price))) continue;
+      if (!isNumericPrice(price)) continue;
       totals.spent += Math.max(0, Number(price)) * count;
       totals.unpricedSpends -= count;
       pendingItemSpends.delete(itemId);
@@ -40,9 +50,27 @@ function createSessionSummary() {
     return changed;
   }
 
+  function reconcileBallPrices(ballCatalog = []) {
+    if (!Array.isArray(ballCatalog) || ballCatalog.length === 0 || pendingBallSpends.size === 0) {
+      return false;
+    }
+    let changed = false;
+    for (const [ballId, count] of pendingBallSpends) {
+      const ball = ballCatalog.find((entry) => Number(entry?.id) === ballId);
+      if (!ball) continue;
+      const cost = isNumericPrice(ball.priceGold) ? Math.max(0, Number(ball.priceGold)) : 0;
+      totals.spent += cost * count;
+      totals.unpricedSpends -= count;
+      pendingBallSpends.delete(ballId);
+      changed = true;
+    }
+    return changed;
+  }
+
   function recordEvents(events, { ballCatalog = [], itemPrices = {} } = {}) {
     if (!Array.isArray(events)) return false;
     let changed = reconcileItemPrices(itemPrices);
+    changed = reconcileBallPrices(ballCatalog) || changed;
 
     for (const event of events) {
       if (!event || typeof event !== 'object') continue;
@@ -62,16 +90,22 @@ function createSessionSummary() {
         totals.captures += 1;
         changed = true;
       } else if (kind === 'bola') {
-        const ball = ballCatalog.find((entry) => Number(entry?.id) === Number(event.ballId));
-        if (ball && Number.isFinite(Number(ball.priceGold))) {
-          totals.spent += Math.max(0, Number(ball.priceGold));
+        const ballId = Number(event.ballId);
+        const ball = Array.isArray(ballCatalog)
+          ? ballCatalog.find((entry) => Number(entry?.id) === ballId)
+          : null;
+        if (ball) {
+          totals.spent += isNumericPrice(ball.priceGold) ? Math.max(0, Number(ball.priceGold)) : 0;
         } else {
           totals.unpricedSpends += 1;
+          if (Number.isSafeInteger(ballId) && ballId > 0) {
+            pendingBallSpends.set(ballId, (pendingBallSpends.get(ballId) || 0) + 1);
+          }
         }
         changed = true;
       } else if (kind === 'cura' || kind === 'revive') {
         const price = itemPrices[event.itemId];
-        if (Number.isFinite(Number(price))) {
+        if (isNumericPrice(price)) {
           totals.spent += Math.max(0, Number(price));
         } else {
           totals.unpricedSpends += 1;

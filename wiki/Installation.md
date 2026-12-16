@@ -2,7 +2,7 @@
 
 ## Windows
 
-1. Download the latest setup executable from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFarmManager/releases).
+1. Download the latest setup executable from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases).
 2. Run the installer and launch PokeIdle Field Station from the Start Menu or desktop shortcut.
 3. Sign in to each account separately. Each account has its own persistent Chromium session.
 
@@ -11,7 +11,7 @@ The installer is currently unsigned, so Windows may show a SmartScreen warning.
 
 ## macOS
 
-1. Download the `.dmg` matching your Mac from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFarmManager/releases): `x64` for Intel or `arm64` for Apple Silicon.
+1. Download the `.dmg` matching your Mac from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases): `x64` for Intel or `arm64` for Apple Silicon.
 2. Open the disk image and move PokeIdle Field Station to Applications.
 3. Launch the app and sign in to each account separately.
 
@@ -19,7 +19,7 @@ These builds are unsigned; macOS may require you to allow the app in Privacy & S
 
 ## Linux
 
-1. Download the x64 `.AppImage` from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFarmManager/releases).
+1. Download the x64 `.AppImage` from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases).
 2. Mark the file as executable in its file properties, or run `chmod +x` on the downloaded file.
 3. Launch the AppImage and sign in to each account separately.
 

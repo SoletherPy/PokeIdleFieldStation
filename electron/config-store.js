@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { normalizeStreamFarmConfig } = require('./stream-farm/planner');
 
 const APP_SLUG = 'PokeIdleFarmManager';
 const DEFAULT_GAME_URL = 'https://pokeidle.io/app';
@@ -51,6 +52,7 @@ function defaultClientConfig() {
     mutedBySlot: {},
     accounts: ACCOUNT_SLOTS.map((slot) => ({ ...slot })),
     windowBounds: { width: 1440, height: 900 },
+    streamFarm: normalizeStreamFarmConfig({}, ACCOUNT_SLOTS.map((slot) => slot.id)),
   };
 }
 
@@ -115,6 +117,7 @@ function normalizeClientConfig(raw = {}, legacyRaw = null) {
     mutedBySlot,
     accounts,
     windowBounds,
+    streamFarm: normalizeStreamFarmConfig(source.streamFarm, ACCOUNT_SLOTS.map((slot) => slot.id)),
   };
 }
 
@@ -154,6 +157,9 @@ function createConfigStore(dataDir = resolveAppDataDir()) {
   return {
     dataDir,
     configPath,
+    peek() {
+      return current;
+    },
     get() {
       return structuredClone(current);
     },
@@ -172,7 +178,8 @@ function createConfigStore(dataDir = resolveAppDataDir()) {
       return save(normalizeClientConfig(merged));
     },
     reset() {
-      return save(normalizeClientConfig({ windowBounds: current.windowBounds }));
+      // Stream farm choices are account automation, not display settings; keep them.
+      return save(normalizeClientConfig({ windowBounds: current.windowBounds, streamFarm: current.streamFarm }));
     },
   };
 }

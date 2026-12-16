@@ -149,6 +149,9 @@ function createFieldTelemetry(initialSnapshot = null) {
       visit.pendingBurst > 0
     ) {
       visit.burstHistory.push(visit.pendingBurst);
+      if (visit.burstHistory.length > 256) {
+        visit.burstHistory.shift();
+      }
       visit.pendingBurst = 0;
     }
     visit.pendingBurst += 1;
@@ -223,6 +226,7 @@ function createFieldTelemetry(initialSnapshot = null) {
         layout: previousVisit.layout,
         partnerKey: activePartnerKey,
         enteredAt: timestamp,
+        waveWindowStartedAt: timestamp,
         clears: 0,
         slotStates: new Map(previousVisit.slotStates),
         burstHistory: [],
@@ -258,6 +262,7 @@ function createFieldTelemetry(initialSnapshot = null) {
       layout: layoutName,
       partnerKey: activePartnerKey,
       enteredAt: timestamp,
+      waveWindowStartedAt: timestamp,
       clears: 0,
       slotStates: new Map(),
       burstHistory: [],
@@ -297,13 +302,13 @@ function createFieldTelemetry(initialSnapshot = null) {
       activeVisit.slotStates.delete(despawnedSlot);
     }
 
-    if (timestamp - activeVisit.enteredAt >= LIVE_WAVE_FLUSH_MS) {
-      if (commitVisitWave(activeVisit, extraSpawns, timestamp)) {
-        activeVisit.enteredAt = timestamp;
-        activeVisit.burstHistory = [];
-        activeVisit.pendingBurst = 0;
-        activeVisit.lastSpawnAt = null;
-      }
+    if (timestamp - activeVisit.waveWindowStartedAt >= LIVE_WAVE_FLUSH_MS) {
+      const resolvedExtras = typeof extraSpawns === 'function' ? extraSpawns() : extraSpawns;
+      commitVisitWave(activeVisit, resolvedExtras, timestamp);
+      activeVisit.waveWindowStartedAt = timestamp;
+      activeVisit.burstHistory = [];
+      activeVisit.pendingBurst = 0;
+      activeVisit.lastSpawnAt = null;
     }
   }
 
@@ -342,6 +347,10 @@ function createFieldTelemetry(initialSnapshot = null) {
     return (pace.clears * 3600) / pace.seconds;
   }
 
+  function peekZones() {
+    return { zones };
+  }
+
   function toJSON() {
     return JSON.parse(JSON.stringify({ zones }));
   }
@@ -354,6 +363,7 @@ function createFieldTelemetry(initialSnapshot = null) {
     getZoneLayout,
     getZoneWaveCount,
     getObservedClearsPerHour,
+    peekZones,
     toJSON,
   };
 }

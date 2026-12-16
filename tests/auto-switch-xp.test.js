@@ -6,7 +6,7 @@ const {
   isValidHuntSlug,
   resolveBestXpRoute,
   getHuntSwitchLockDelayMs,
-  buildAutoSwitchXpSignature,
+  buildAutoSwitchXpSignatures,
 } = require('../electron/auto-switch-xp');
 
 test('Auto Switch XP chooses the highest-XP accessible and defeatable route', () => {
@@ -31,7 +31,7 @@ test('Auto Switch XP only accepts safe official hunt slugs', () => {
   assert.equal(isValidHuntSlug('x'.repeat(129)), false);
 });
 
-test('Auto Switch XP observes combat and hunt-switch locks', () => {
+test('Auto Switch XP observes combat, hunt-switch, and extra deadlines', () => {
   const now = 1_000_000;
   assert.equal(getHuntSwitchLockDelayMs({}, now), 0);
   assert.equal(getHuntSwitchLockDelayMs({ centroLivreEm: now + 2500 }, now), 2500);
@@ -40,23 +40,49 @@ test('Auto Switch XP observes combat and hunt-switch locks', () => {
     getHuntSwitchLockDelayMs({ centroLivreEm: now + 2500, trocaHuntLivreEm: now + 4000 }, now),
     4000,
   );
+  assert.equal(
+    getHuntSwitchLockDelayMs({ centroLivreEm: now + 2000 }, now, [now + 5500]),
+    5500,
+  );
   assert.equal(getHuntSwitchLockDelayMs({ trocaHuntLivreEm: now - 1 }, now), 0);
 });
 
-test('Auto Switch XP reevaluates when its active partner or scouting inputs change', () => {
+test('Auto Switch XP splits major/minor signatures, includes ginasiosPodio and effectiveAutoPotion, and ignores stream viewer churn', () => {
   const player = {
     activeId: 7,
     level: 20,
-    pokemons: [{ id: 7, speciesId: 25, level: 20, stats: { attack: 90 } }],
+    pokemons: [{ id: 7, speciesId: 25, level: 20, maxHp: 120, ivs: { hp: 31 }, stats: { attack: 90 } }],
     seasonalDay: { type: 'FIRE' },
+    ginasiosPodio: { kanto: 1 },
+    twitch: { pct: 25, bonus: { xp: 999999 }, oficiais: [{ login: 'alpha', espectadores: 10 }] },
   };
-  const initial = buildAutoSwitchXpSignature(player, 'catalog-1', 'route-1');
+  const initial = buildAutoSwitchXpSignatures(player, 'catalog-1', 1, { effectiveAutoPotion: true });
 
-  assert.equal(buildAutoSwitchXpSignature(player, 'catalog-1', 'route-1'), initial);
-  assert.notEqual(
-    buildAutoSwitchXpSignature({ ...player, pokemons: [{ ...player.pokemons[0], level: 21 }] }, 'catalog-1', 'route-1'),
+  assert.deepEqual(
+    buildAutoSwitchXpSignatures(
+      { ...player, twitch: { ...player.twitch, oficiais: [{ login: 'alpha', espectadores: 999 }] } },
+      'catalog-1',
+      1,
+      { effectiveAutoPotion: true },
+    ),
     initial,
   );
-  assert.notEqual(buildAutoSwitchXpSignature(player, 'catalog-2', 'route-1'), initial);
-  assert.notEqual(buildAutoSwitchXpSignature(player, 'catalog-1', 'route-2'), initial);
+
+  // Level / stats change only moves the minor signature.
+  const drift = buildAutoSwitchXpSignatures(
+    { ...player, pokemons: [{ ...player.pokemons[0], level: 21 }] },
+    'catalog-1',
+    1,
+    { effectiveAutoPotion: true },
+  );
+  assert.equal(drift.major, initial.major);
+  assert.notEqual(drift.minor, initial.minor);
+
+  // Catalog, ginasiosPodio, and effectiveAutoPotion move the major signature.
+  assert.notEqual(buildAutoSwitchXpSignatures(player, 'catalog-2', 1, { effectiveAutoPotion: true }).major, initial.major);
+  assert.notEqual(
+    buildAutoSwitchXpSignatures({ ...player, ginasiosPodio: { kanto: 2 } }, 'catalog-1', 1, { effectiveAutoPotion: true }).major,
+    initial.major,
+  );
+  assert.notEqual(buildAutoSwitchXpSignatures(player, 'catalog-1', 1, { effectiveAutoPotion: false }).major, initial.major);
 });

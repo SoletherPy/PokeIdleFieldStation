@@ -30,7 +30,6 @@ if errorlevel 1 pause
 endlocal & exit /b %exit_code%
 
 :update_from_official_repository
-set "EXPECTED_ORIGIN=https://github.com/SoletherPy/PokeIdleFarmManager.git"
 set "GIT_TERMINAL_PROMPT=0"
 
 where git >nul 2>&1 || exit /b 0
@@ -39,7 +38,12 @@ git symbolic-ref --quiet HEAD 2>nul | findstr /x /l /c:"refs/heads/main" >nul ||
 
 set "ORIGIN_URL="
 for /f "usebackq delims=" %%R in (`git config --get remote.origin.url`) do set "ORIGIN_URL=%%R"
-if /i not "%ORIGIN_URL%"=="%EXPECTED_ORIGIN%" exit /b 0
+set "ORIGIN_MATCHED="
+if /i "%ORIGIN_URL%"=="https://github.com/SoletherPy/PokeIdleFieldStation.git" set "ORIGIN_MATCHED=1"
+if /i "%ORIGIN_URL%"=="https://github.com/SoletherPy/PokeIdleFieldStation" set "ORIGIN_MATCHED=1"
+if /i "%ORIGIN_URL%"=="https://github.com/SoletherPy/PokeIdleFarmManager.git" set "ORIGIN_MATCHED=1"
+if /i "%ORIGIN_URL%"=="https://github.com/SoletherPy/PokeIdleFarmManager" set "ORIGIN_MATCHED=1"
+if not defined ORIGIN_MATCHED exit /b 0
 
 for /f "delims=" %%S in ('git status --porcelain') do exit /b 0
 git fetch --quiet origin main >nul 2>&1 || exit /b 0

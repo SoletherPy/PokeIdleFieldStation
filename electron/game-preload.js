@@ -56,7 +56,7 @@ function buildGameSocketObserverScript(secret) {
       window.postMessage(envelope, window.location.origin);
     }
 
-    function sendPacketRequest(requestId, packet) {
+    function sendPacketRequest(requestId, packet, fallbackType = null) {
       let sent = false;
       const socket = [...gameSockets].reverse().find((candidate) => candidate.readyState === 1);
       if (packet && socket) {
@@ -70,7 +70,7 @@ function buildGameSocketObserverScript(secret) {
       emit({
         kind: 'game-send-result',
         requestId,
-        packetType: packet?.t ?? null,
+        packetType: packet?.t ?? fallbackType ?? null,
         sent,
       });
     }
@@ -104,11 +104,6 @@ function buildGameSocketObserverScript(secret) {
         packet.slug.length > 0 &&
         packet.slug.length <= 128 &&
         /^[a-zA-Z0-9._-]+$/.test(packet.slug);
-      const validTeamActive = packet?.t === 'team.active' &&
-        Number.isSafeInteger(packet.pokemonId) &&
-        packet.pokemonId > 0 &&
-        Object.keys(packet).every((key) => ['t', 'pokemonId'].includes(key));
-      const validCenterHeal = packet?.t === 'centro.curar';
       const validPassRedeem = packet?.t === 'passe.resgatar' &&
         Object.keys(packet).length === 1;
       const validShopBuy = packet?.t === 'shop.buy' &&
@@ -139,8 +134,9 @@ function buildGameSocketObserverScript(secret) {
       })();
       sendPacketRequest(
         data.requestId,
-        validBallThrow || validHuntSelect || validTeamActive || validCenterHeal ||
+        validBallThrow || validHuntSelect ||
         validPassRedeem || validShopBuy || validAutoSet ? packet : null,
+        typeof packet?.t === 'string' ? packet.t : null,
       );
     }
 
@@ -230,11 +226,12 @@ function buildCatalogExtractorScript() {
     const versionLink = document.querySelector('link[href*="estilo.css?v="]');
     const version = versionLink?.getAttribute('href')?.split('v=')[1] || 'live';
 
-    const [cr, novos, outlandNovos, formas, overrides] = await Promise.all([
+    const [cr, novos, outlandNovos, formas, spritesLab, overrides] = await Promise.all([
       fetchJson('assets/creatures.json', false),
       fetchJson('assets/creatures-novos.json', true),
       fetchJson('assets/creatures-outland-novos.json', true),
       fetchJson('assets/creatures-formas.json', true),
+      fetchJson('assets/creatures-sprites-lab.json', true),
       fetchJson('assets/creatures-audit-overrides.json', true),
     ]);
 
@@ -243,7 +240,7 @@ function buildCatalogExtractorScript() {
     if (outlandNovos?.creatures?.length) list.push(...outlandNovos.creatures);
     if (formas?.creatures?.length) list.push(...formas.creatures);
 
-    const [outland, ajustes, planilhas, baseOutland, evolucoes, especiais, golpesOrre, megas] = await Promise.all([
+    const [outland, ajustes, planilhas, baseOutland, evolucoes, especiais, golpesOrre, megas, teto, sellValue] = await Promise.all([
       safeImport('shared/outland.mjs'),
       safeImport('shared/ajustes-especie-espelho.mjs'),
       safeImport('shared/golpes-planilhas.mjs'),
@@ -252,9 +249,16 @@ function buildCatalogExtractorScript() {
       safeImport('shared/golpes-especiais.mjs'),
       safeImport('shared/herdar-golpes-orre.mjs'),
       safeImport('shared/megas.mjs'),
+      safeImport('shared/teto-captura.mjs'),
+      safeImport('shared/sell-value.mjs'),
     ]);
 
     try { outland?.aplicarRemapOutlandLista?.(list); } catch {}
+
+    for (const patch of spritesLab?.patches ?? []) {
+      const target = list.find((item) => item.pokeId === patch.pokeId);
+      if (target && patch.looktype) target.looktype = patch.looktype;
+    }
 
     for (const ov of overrides?.overrides ?? []) {
       const target = list.find((item) => item.pokeId === ov.pokeId);
@@ -278,9 +282,18 @@ function buildCatalogExtractorScript() {
     for (const creature of list) {
       if (outland?.isEspelhoFantasmaPokeId?.(creature.pokeId)) continue;
       try { especiais?.injetarGolpesEspeciais?.(creature); } catch {}
+      try { sellValue?.normalizarSellValue?.(creature); } catch {}
+      if (outland?.isOutlandPokeId?.(creature.pokeId)) {
+        creature.evolvesToId = 0;
+        creature.evolveLevel = 0;
+      }
       speciesMap.set(creature.pokeId, creature);
     }
     try { golpesOrre?.herdarGolpesOrre?.(list); } catch {}
+    try { evolucoes?.aplicarEvolucoesEntreGeracoes?.(list); } catch {}
+    try { evolucoes?.alinharNivelPadraoRamificado?.(list); } catch {}
+    try { evolucoes?.corrigirNiveisDeEvolucao?.(list); } catch {}
+    try { teto?.aplicarTetoDeCaptura?.(list, (id) => speciesMap.get(id)); } catch {}
     try {
       for (const mega of megas?.criarEspeciesMega?.(list) ?? []) {
         speciesMap.set(mega.pokeId, mega);
@@ -436,8 +449,6 @@ async function ensureCatalogSynced() {
 const RESULT_CHANNEL_BY_PACKET_TYPE = Object.freeze({
   'ball.throw': 'game:ball-throw-result',
   'hunt.select': 'game:hunt-select-result',
-  'team.active': 'game:team-active-result',
-  'centro.curar': 'game:center-heal-result',
   'passe.resgatar': 'game:automation-packet-result',
   'shop.buy': 'game:automation-packet-result',
   'auto.set': 'game:automation-packet-result',
@@ -485,6 +496,7 @@ function postBridgeRequest(bridgeMessage, onFailure) {
       bridgePort.postMessage(bridgeMessage);
       return;
     } catch {
+      bridgePort = null;
       // Fall back to the page message bridge below.
     }
   }
@@ -571,24 +583,6 @@ if (shouldObserveCurrentOrigin()) {
       /^[a-zA-Z0-9._-]+$/.test(request.slug)
     ),
     (request) => ({ t: 'hunt.select', slug: request.slug }),
-  );
-
-  registerGameCommand(
-    'game:center-heal',
-    'game:center-heal-result',
-    (request) => Number.isSafeInteger(request.requestId),
-    () => ({ t: 'centro.curar' }),
-  );
-
-  registerGameCommand(
-    'game:team-active',
-    'game:team-active-result',
-    (request) => (
-      Number.isSafeInteger(request.requestId) &&
-      Number.isSafeInteger(request.pokemonId) &&
-      request.pokemonId > 0
-    ),
-    (request) => ({ t: 'team.active', pokemonId: request.pokemonId }),
   );
 
   registerGameCommand(

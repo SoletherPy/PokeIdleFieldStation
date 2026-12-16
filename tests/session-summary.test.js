@@ -114,3 +114,21 @@ test('session summary can be reset on a new game page session', () => {
   summary.start(30);
   assert.equal(summary.snapshot(40).captures, 0);
 });
+
+test('non-purchasable catalog balls and 0-price items resolve at 0 spend so netProfit remains complete', () => {
+  const summary = createSessionSummary();
+  summary.start(1_000);
+  summary.recordEvents([
+    { k: 'morte', quem: 'selvagem', ouro: 80 },
+    { k: 'bola', ballId: 99 },
+    { k: 'cura', itemId: 500 },
+  ], {
+    ballCatalog: [{ id: 99, nome: 'Beast Ball', compravel: false, priceGold: null }],
+    itemPrices: { 500: 0 },
+  });
+
+  const snapshot = summary.snapshot(61_000);
+  assert.equal(snapshot.spent, 0);
+  assert.equal(snapshot.spendComplete, true);
+  assert.equal(snapshot.netProfit, 80);
+});

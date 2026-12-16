@@ -102,13 +102,34 @@ function resolveDefeatsPerHour(defeatsPerHour, route) {
   return Number.isFinite(Number(rate)) && Number(rate) > 0 ? Number(rate) : 0;
 }
 
+const AUTO_SET_BOOLEAN_FIELDS = new Set([
+  'autoBallAteCapturar', 'autoBallSemParar', 'autoBall',
+  'autoRevive', 'autoPotion', 'autoVoltarHunt', 'pvpAutoFila',
+]);
+const AUTO_SET_ID_LIST_FIELDS = new Set(['ballIds', 'reviveIds', 'potionIds']);
+
 function buildAutomationPacket(player, { potion, ball, revive }) {
   const current = player?.automation && typeof player.automation === 'object'
     ? player.automation
     : {};
   const packet = { t: 'auto.set' };
   for (const field of AUTO_SET_FIELDS) {
-    if (Object.prototype.hasOwnProperty.call(current, field)) packet[field] = current[field];
+    if (!Object.prototype.hasOwnProperty.call(current, field)) continue;
+    const value = current[field];
+    if (AUTO_SET_BOOLEAN_FIELDS.has(field)) {
+      if (typeof value === 'boolean') packet[field] = value;
+    } else if (AUTO_SET_ID_LIST_FIELDS.has(field)) {
+      if (Array.isArray(value)) {
+        packet[field] = value
+          .map(Number)
+          .filter((id) => Number.isSafeInteger(id) && id > 0)
+          .slice(0, 100);
+      }
+    } else if (field === 'hpLimiar') {
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1) {
+        packet.hpLimiar = value;
+      }
+    }
   }
 
   if (potion) {
@@ -247,9 +268,9 @@ function planAutoRestock({
   }
 
   const automationPacket = buildAutomationPacket(player, {
-    potion,
+    potion: potion && (potionStock > 0 || (potionQty > 0 && potionFunded)) ? potion : null,
     ball: ballQty > 0 ? ball : null,
-    revive: refillRevives ? revive : null,
+    revive: refillRevives && revive && (reviveStock > 0 || reviveQty > 0) ? revive : null,
   });
 
   return {

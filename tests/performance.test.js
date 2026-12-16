@@ -336,7 +336,6 @@ function loadApplyAutoSwitchXp(overrides = {}) {
     ensureAutoSwitchXpReevaluation: () => {},
     isOfficialPokeIdleUrl: () => true,
     isAtPokemonCenter: () => false,
-    teamNeedsHealing: () => false,
     getHuntSwitchLockDelayMs,
     getAutoSwitchXpSignatures: () => signatures,
     scheduleAutoSwitchXpDeferredEvaluation: (_slotId, _runtime, delayMs) => deferred.push(delayMs),
@@ -378,7 +377,7 @@ function loadApplyAutoSwitchXp(overrides = {}) {
   };
   const { fn } = runMainFunction(
     'function resolveAutoPotionPreference(',
-    '\nfunction clearAutoHealHealRetry(',
+    '\nfunction clearAutoBattlePassTimer(',
     globals,
     'applyAutoSwitchXp',
   );
@@ -395,7 +394,6 @@ function loadApplyAutoSwitchXp(overrides = {}) {
     },
     welcome: {},
     player: { level: 40, huntSlug: 'old-route' },
-    autoHeal: { enabled: false },
     autoSwitchXp: {
       enabled: true,
       bestSlug: null,
@@ -784,7 +782,6 @@ test('resetting a game session clears pending automation and the session summary
       invalidateAutoRestockScoutCache: () => calls.push('restock-cache'),
       cancelAutoCaptureDispatch: () => calls.push('capture'),
       resetAutoCaptureGameState: () => calls.push('capture-state'),
-      resetAutoHealActions: () => calls.push('heal'),
       clearAutomationActions: () => calls.push('automation'),
       clearAutoSwitchXpTimers: () => calls.push('switch-timers'),
       resetAutoSwitchXpEvaluation: () => calls.push('switch-evaluation'),
@@ -800,11 +797,10 @@ test('resetting a game session clears pending automation and the session summary
     extraSpawnCache: {},
     sessionSummary: { reset: () => calls.push('summary') },
     autoCapture: {},
-    autoHeal: {},
     autoRestock: { lastPlanInputs: {} },
     autoBattlePass: { lastSeenPass: {} },
     autoSwitchXp: {},
-    automationRequests: new Map([[1, { owner: 'auto-heal' }]]),
+    automationRequests: new Map([[1, { owner: 'auto-restock' }]]),
   };
 
   resetSlotGameSession(runtime);
@@ -817,7 +813,6 @@ test('resetting a game session clears pending automation and the session summary
     'summary',
     'capture',
     'capture-state',
-    'heal',
     'automation',
     'switch-timers',
     'switch-evaluation',

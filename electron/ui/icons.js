@@ -15,7 +15,6 @@ const stationGlyph = (() => {
     play: 'M7 4.5 19 12 7 19.5z',
     globe: 'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0zM3 12h18M12 3c-5 5-5 13 0 18 5-5 5-13 0-18z',
     chevron: 'm8 10 4 4 4-4',
-    right: 'm9 6 6 6-6 6',
     open: 'M6 18 18 6M8 6h10v10',
     reload: 'M20 10a8 8 0 1 0-2.5 8M20 4v6h-6',
     sound: 'M3 10h4l5-5v14l-5-5H3zm12-2a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14',
@@ -34,6 +33,9 @@ const stationGlyph = (() => {
     broadcast: 'M9 17a7 7 0 0 1 0-12m6 12a7 7 0 0 0 0-12M7 20A11 11 0 0 1 7 2m10 18a11 11 0 0 0 0-18M12 11v9m0-10v1',
     mountain: 'm2 19 8-14 6 10 2-4 4 8zm5-8 3 1 2-2',
     camp: 'm2 20 10-16 10 16H2zm6 0 4-8 4 8M9 4l3 2 3-2',
+    twitch: 'M5 3h15v11l-4 4h-4l-3 3H7v-3H4V6zm6 4v5m4-5v5',
+    kick: 'M5 3h5v6h2V6h3V3h4v6h-3v3h-2v0h2v3h3v6h-4v-3h-3v-3h-2v6H5z',
+    up: 'm6 15 6-6 6 6',
   };
   return function glyph(name, className = '') {
     const path = strokes[name];

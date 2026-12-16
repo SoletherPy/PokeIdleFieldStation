@@ -5,13 +5,15 @@ cd "$(dirname "$0")"
 install_dependencies=0
 
 update_from_official_repository() {
-  expected_origin="https://github.com/SoletherPy/PokeIdleFarmManager.git"
-
   [ "${POKEIDLE_MANAGER_SKIP_UPDATE:-}" = "1" ] && return 0
   command -v git >/dev/null 2>&1 || return 0
   [ "$(git rev-parse --is-inside-work-tree 2>/dev/null || true)" = "true" ] || return 0
   [ "$(git symbolic-ref --quiet HEAD 2>/dev/null)" = "refs/heads/main" ] || return 0
-  [ "$(git config --get remote.origin.url 2>/dev/null || true)" = "$expected_origin" ] || return 0
+  origin_url="$(git config --get remote.origin.url 2>/dev/null || true)"
+  case "$origin_url" in
+    https://github.com/SoletherPy/PokeIdleFieldStation.git|https://github.com/SoletherPy/PokeIdleFieldStation|https://github.com/SoletherPy/PokeIdleFarmManager.git|https://github.com/SoletherPy/PokeIdleFarmManager) ;;
+    *) return 0 ;;
+  esac
   [ -z "$(git status --porcelain 2>/dev/null || true)" ] || return 0
 
   GIT_TERMINAL_PROMPT=0 git fetch --quiet origin main >/dev/null 2>&1 || return 0

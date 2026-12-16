@@ -312,3 +312,76 @@ test('respects each independent restock toggle', () => {
   ]);
   assert.equal(result.automationPacket.hpLimiar, undefined);
 });
+
+test('firstTeamPokemon selects the first occupied slot regardless of list order, level, or active partner', () => {
+  const { firstTeamPokemon } = require('../electron/team');
+  const player = {
+    activeId: 9,
+    pokemons: [
+      { id: 1, slot: null, level: 99 },
+      { id: 9, slot: 2, level: 50 },
+      { id: 7, slot: 0, level: 12 },
+      { id: 8, slot: 1, level: 40 },
+    ],
+  };
+  assert.equal(firstTeamPokemon(player).id, 7);
+  assert.equal(firstTeamPokemon({
+    pokemons: [{ id: 1, slot: null }, { id: 2, slot: 4 }, { id: 3, slot: 1 }],
+  }).id, 3);
+  assert.equal(firstTeamPokemon({
+    pokemons: [{ id: 1, slot: null }],
+  }), null);
+});
+
+test('unfunded potion or revive plans do not overwrite configured IDs with out-of-stock items', () => {
+  const result = planAutoRestock({
+    player: {
+      activeId: 1,
+      gold: 0,
+      pokemons: [{ id: 1, slot: 1, level: 50, maxHp: 500 }],
+      items: {},
+      balls: {},
+      automation: { potionIds: [10], reviveIds: [20] },
+    },
+    itemCatalog,
+    ballCatalog,
+    refillPotions: true,
+    refillRevives: true,
+    defeatsPerHour: 0,
+  });
+
+  assert.equal(result.orders.length, 0);
+  assert.deepEqual(result.automationPacket.potionIds, [10]);
+  assert.deepEqual(result.automationPacket.reviveIds, [20]);
+});
+
+test('sanitizes null or malformed automation fields before emitting auto.set packets', () => {
+  const result = planAutoRestock({
+    player: {
+      activeId: 1,
+      gold: 1000,
+      pokemons: [{ id: 1, slot: 1, level: 50, maxHp: 500 }],
+      items: { 11: 1 },
+      automation: {
+        potionIds: null,
+        ballIds: ['2', 0, -1, 'bad'],
+        reviveIds: null,
+        hpLimiar: null,
+        prey: null,
+        bounties: null,
+      },
+    },
+    itemCatalog,
+    refillPotions: false,
+    refillPokeballs: false,
+    refillRevives: false,
+    ensureBasicRevive: false,
+  });
+
+  assert.equal(result.automationPacket.potionIds, undefined);
+  assert.deepEqual(result.automationPacket.ballIds, [2]);
+  assert.equal(result.automationPacket.reviveIds, undefined);
+  assert.equal(result.automationPacket.hpLimiar, undefined);
+  assert.equal(result.automationPacket.prey, undefined);
+  assert.equal(result.automationPacket.bounties, undefined);
+});

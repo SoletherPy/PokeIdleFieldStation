@@ -23,9 +23,11 @@ const { createFileLogger, teeConsole } = require('./logger');
 const AUTO_SWITCH_XP_RETRY_MS = 1000;
 const AUTO_SWITCH_XP_CONFIRM_TIMEOUT_MS = 5000;
 const AUTO_SWITCH_XP_ACCEPTED_TIMEOUT_MS = 15_000;
-const AUTO_CAPTURE_CONFIRM_TIMEOUT_MS = 5000;
-const AUTO_HEAL_RETRY_MS = 3000;
-const AUTO_HEAL_RESUME_RETRY_MS = 1000;
+const AUTO_CAPTURE_CONFIRM_TIMEOUT_MS = 2500;
+// Throws at different bodies can be in flight together; a short gap keeps bursts gentle.
+const AUTO_CAPTURE_MAX_IN_FLIGHT = 3;
+const AUTO_CAPTURE_SEND_GAP_MS = 150;
+const AUTO_CAPTURE_STATS_LOG_MS = 5 * 60_000;
 const AUTO_BATTLE_PASS_CONFIRM_TIMEOUT_MS = 5 * 60_000;
 const AUTO_BATTLE_PASS_POLL_MS = 60_000;
 const AUTO_RESTOCK_RETRY_MS = 30_000;
@@ -40,7 +42,6 @@ const AUTO_SWITCH_XP_MIN_REEVALUATE_MS = 60_000;
 const AUTO_SWITCH_XP_FORCED_REFRESH_MS = 180_000;
 const AUTO_SWITCH_XP_MAX_ATTEMPTS = 3;
 const AUTO_SWITCH_XP_RETRY_COOLDOWN_MS = 60_000;
-const AUTO_HEAL_RESUME_ROUTE_CACHE_MS = 30_000;
 const AUTO_RESTOCK_REPLAN_MS = 30_000;
 const STATE_BROADCAST_MIN_INTERVAL_MS = 250;
 const SESSION_SUMMARY_BROADCAST_DELAY_MS = 750;
@@ -62,14 +63,6 @@ const DENIED_SLOT_PERMISSIONS = new Set([
   'window-management',
 ]);
 const { startAutoUpdate } = require('./auto-update');
-const { firstTeamPokemon } = require('./team');
-const {
-  isAtPokemonCenter,
-  getTeamHealth,
-  teamNeedsHealing,
-  isTeamWipeEvent,
-  isHealConfirmationEvent,
-} = require('./auto-heal');
 const {
   createAutoCaptureState,
   resetAutoCaptureGameState,
@@ -77,12 +70,17 @@ const {
   updateAutoCaptureField,
   updateAutoCaptureBattle,
   collectAutoCaptureThrows,
+  nextAutoCaptureRecheckDelay,
   isAutoCaptureThrowCurrent,
   findAutoCaptureThrowBySlot,
   markAutoCaptureThrowSent,
   reportAutoCaptureSendResult,
   confirmAutoCaptureThrow,
+  timeoutAutoCaptureThrow,
   resolveAutoCaptureThrow,
+  settleThrowsForEndedSlots,
+  recordExternalAutoCaptureBall,
+  autoCaptureStatsSnapshot,
 } = require('./auto-capture');
 const {
   isValidHuntSlug,
@@ -102,7 +100,7 @@ const {
   resolveAppDataDir,
   createConfigStore,
 } = require('./config-store');
-const { computeViewLayout } = require('./layout');
+const { computeViewLayout, normalizeRect } = require('./layout');
 const {
   buildUserAgents,
   configureSessionUserAgent,
@@ -118,12 +116,14 @@ const {
   resolveCycleDateKey,
   evaluateRoutes,
   evaluateBountyBoard,
+  clearCombatMemo,
 } = require('./scout');
 const {
   evaluatePreparedSlotScout,
   slimScoutResultForUi,
 } = require('./scout/slot-evaluation');
 const { createScoutWorkerClient } = require('./scout-worker-client');
+const { createStreamFarm } = require('./stream-farm/manager');
 
 if (process.argv.includes('--version')) {
   process.stdout.write(`${pkg.productName} ${pkg.version}\n`);
@@ -197,12 +197,17 @@ const sharedItemCatalog = {
   items: [],
 };
 const scoutWorker = createScoutWorkerClient({ logger: console });
+// Twitch / Kick stream farm (created once the app is ready; see electron/stream-farm/).
+let streamFarm = null;
+let attachedStreamViewer = null;
+let attachedStreamViewerBoundsKey = null;
 
 const slots = new Map();
 const EMPTY_POKEMON_LIST = Object.freeze([]);
 let memorySnapshot = {
   totalMB: 0,
   sharedMB: 0,
+  streamsMB: 0,
   bySlot: Object.fromEntries(ACCOUNT_IDS.map((id) => [id, 0])),
 };
 let memorySnapshotAt = 0;
@@ -351,11 +356,13 @@ function mergeItemCatalogs(baseItems, ownItems) {
 function buildItemPrices(itemCatalog) {
   return Object.fromEntries(
     itemCatalog
-      .filter((item) => (
-        Number.isSafeInteger(Number(item?.id)) &&
-        Number.isFinite(Number(item?.npcPrice))
-      ))
-      .map((item) => [Number(item.id), Number(item.npcPrice)]),
+      .filter((item) => Number.isSafeInteger(Number(item?.id)))
+      .map((item) => {
+        const price = item?.npcPrice;
+        const valid = price !== undefined && price !== null && price !== '' &&
+          typeof price !== 'boolean' && Number.isFinite(Number(price));
+        return [Number(item.id), valid ? Math.max(0, Number(price)) : 0];
+      }),
   );
 }
 
@@ -430,29 +437,18 @@ function createInitialSlotRuntime(slotId, config, initialTelemetry = null) {
     welcomeRevision: 0,
     player: null,
     currentZone: null,
+    serverClockOffsetMs: 0,
+    sceneState: { tag: null, min: 0 },
     autoPotionPreference: false,
     autoCapture: createAutoCaptureState(),
     autoCaptureQueue: [],
     autoCaptureDispatchTimer: null,
-    autoCaptureAwaitingSlot: null,
-    autoCaptureAwaitingRequestId: null,
+    autoCaptureRecheckTimer: null,
+    autoCaptureInFlight: new Map(),
+    autoCaptureStatsLoggedAt: 0,
+    autoCaptureStatsLogged: '',
     nextGameRequestId: 0,
     automationRequests: new Map(),
-    autoHeal: {
-      enabled: false,
-      pendingHeal: false,
-      pendingRequestId: null,
-      healRetryTimer: null,
-      resumePending: false,
-      resumeFieldSlug: null,
-      resumeRequestId: 0,
-      resumeRequestType: null,
-      resumeLastWarning: null,
-      resumeTimer: null,
-      resumeRouteSlug: null,
-      resumeRoutePartnerId: null,
-      resumeRouteAt: 0,
-    },
     autoBattlePass: {
       ...createAutoBattlePassState(),
       retryTimer: null,
@@ -498,6 +494,8 @@ function createInitialSlotRuntime(slotId, config, initialTelemetry = null) {
       signatureCache: null,
       lastEvaluatedAt: 0,
       lastScoutError: null,
+      combatFreeAt: 0,
+      huntSwitchFreeAt: 0,
     },
   };
 }
@@ -571,11 +569,33 @@ function collectMemorySnapshot() {
   let slotsKB = 0;
 
   const pidToSlot = new Map();
+  const streamPids = new Set();
+  let streamsKB = 0;
+  const addFramePids = (wc, targetSetOrMap, value = null) => {
+    try {
+      const pid = wc.getOSProcessId();
+      if (pid) {
+        if (targetSetOrMap instanceof Set) targetSetOrMap.add(pid);
+        else targetSetOrMap.set(pid, value);
+      }
+      for (const frame of wc.mainFrame?.framesInSubtree ?? []) {
+        const subPid = frame?.osProcessId;
+        if (subPid) {
+          if (targetSetOrMap instanceof Set) targetSetOrMap.add(subPid);
+          else if (!targetSetOrMap.has(subPid)) targetSetOrMap.set(subPid, value);
+        }
+      }
+    } catch {}
+  };
+
+  for (const entry of streamFarm?.listWebContents() ?? []) {
+    addFramePids(entry.webContents, streamPids);
+  }
   for (const [slotId, runtime] of slots.entries()) {
     if (runtime.view && !runtime.view.webContents.isDestroyed()) {
       const pid = runtime.view.webContents.getOSProcessId();
       runtime.pid = pid || null;
-      if (pid) pidToSlot.set(pid, slotId);
+      addFramePids(runtime.view.webContents, pidToSlot, slotId);
     } else {
       runtime.pid = null;
     }
@@ -590,6 +610,8 @@ function collectMemorySnapshot() {
       if (ownerSlot) {
         bySlot[ownerSlot] += Math.round(kb / 1024);
         slotsKB += kb;
+      } else if (streamPids.has(proc.pid)) {
+        streamsKB += kb;
       }
     }
   } catch {
@@ -598,13 +620,14 @@ function collectMemorySnapshot() {
 
   return {
     totalMB: Math.round(totalKB / 1024),
-    sharedMB: Math.max(0, Math.round((totalKB - slotsKB) / 1024)),
+    sharedMB: Math.max(0, Math.round((totalKB - slotsKB - streamsKB) / 1024)),
+    streamsMB: Math.round(streamsKB / 1024),
     bySlot,
   };
 }
 
 function getMemorySnapshot(now = Date.now()) {
-  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) {
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized?.()) {
     return memorySnapshot;
   }
   if (now - memorySnapshotAt >= MEMORY_SNAPSHOT_INTERVAL_MS) {
@@ -615,7 +638,7 @@ function getMemorySnapshot(now = Date.now()) {
 }
 
 function buildPublicState() {
-  const config = configStore.get();
+  const config = configStore.peek ? configStore.peek() : configStore.get();
   const memory = getMemorySnapshot();
   const slotsSnapshot = {};
 
@@ -637,6 +660,7 @@ function buildPublicState() {
       pokemonListRevision: runtime.pokemonListRevision,
       currentZone: runtime.currentZone,
       recovering: Boolean(runtime.recovery?.timer),
+      autoCapture: runtime.autoCapture.enabled ? autoCaptureStatsSnapshot(runtime.autoCapture) : null,
     };
   }
 
@@ -650,6 +674,7 @@ function buildPublicState() {
     catalogSize: sharedCatalog.speciesMap.size,
     memory,
     slots: slotsSnapshot,
+    streamFarm: streamFarm ? streamFarm.getPublicState() : null,
   };
 }
 
@@ -695,7 +720,8 @@ function farmFrameRateCap(slotId, config) {
 
 function sendPerformancePolicy(runtime, slotId, webContents, config, force = false) {
   const fpsCap = farmFrameRateCap(slotId, config);
-  const ultraSaver = !runtime.attached;
+  const windowHidden = typeof isMainWindowPresentable === 'function' ? !isMainWindowPresentable() : false;
+  const ultraSaver = !runtime.attached || windowHidden;
   const lowRamMode = config.lowRamMode === true;
   const policyKey = `${fpsCap}:${lowRamMode}:${ultraSaver}`;
   if (
@@ -720,7 +746,7 @@ function sendPerformancePolicy(runtime, slotId, webContents, config, force = fal
   }
 }
 
-function applyFpsAndThrottlePolicy(cfg = configStore.get()) {
+function applyFpsAndThrottlePolicy(cfg = (configStore.peek ? configStore.peek() : configStore.get())) {
   const backgroundThrottling = Boolean(cfg.lowRamMode);
   for (const [slotId, runtime] of slots.entries()) {
     if (!runtime.view || runtime.view.webContents.isDestroyed()) continue;
@@ -784,7 +810,37 @@ function syncViewsLayout() {
     }
   }
 
+  syncStreamViewerLayout();
   applyFpsAndThrottlePolicy();
+}
+
+// The stream farm's interactive viewer (Twitch/Kick sign-in, checking a stream) takes the
+// stage while the 'stream' view is open; the farm's own players stay hidden and offscreen.
+function syncStreamViewerLayout() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const viewer = streamFarm?.getViewer() ?? null;
+  const stage = normalizeRect(stageBounds);
+  const wanted = viewMode === 'stream' && !overlayOpen && stage && viewer ? viewer.view : null;
+  if (attachedStreamViewer && attachedStreamViewer !== wanted) {
+    try {
+      mainWindow.contentView.removeChildView(attachedStreamViewer);
+    } catch {}
+    attachedStreamViewer = null;
+    attachedStreamViewerBoundsKey = null;
+  }
+  if (wanted) {
+    if (attachedStreamViewer !== wanted) {
+      mainWindow.contentView.addChildView(wanted);
+      attachedStreamViewer = wanted;
+      attachedStreamViewerBoundsKey = null;
+    }
+    const { x, y, width, height } = stage;
+    const boundsKey = `${x},${y},${width},${height}`;
+    if (attachedStreamViewerBoundsKey !== boundsKey) {
+      wanted.setBounds(stage);
+      attachedStreamViewerBoundsKey = boundsKey;
+    }
+  }
 }
 
 function isAllowedAuthPopupUrl(urlString, gameOrigin) {
@@ -824,59 +880,97 @@ function dispatchAutoCaptureThrows(slotId, runtime, collectNew = true) {
     });
   }
   if (collectNew) runtime.autoCaptureQueue.push(...collectAutoCaptureThrows(state, now));
-  // Only one throw is in flight at a time: wait for a battle event, the inventory delta,
-  // or the confirmation timeout before sending the next one.
-  if (runtime.autoCaptureAwaitingRequestId != null) return;
+  scheduleAutoCaptureRecheck(slotId, runtime, now);
+  logAutoCaptureStats(slotId, runtime, now);
+  // A few throws (at different bodies) may be in flight; each waits for a battle event, the
+  // inventory delta, its body leaving the ground, or the confirmation timeout.
   if (runtime.autoCaptureDispatchTimer || !runtime.autoCaptureQueue.length) return;
+  if (runtime.autoCaptureInFlight.size >= AUTO_CAPTURE_MAX_IN_FLIGHT) return;
 
   const request = runtime.autoCaptureQueue.shift();
   const webContents = runtime.view?.webContents;
-  const retryLater = () => {
+  const continueLater = (delayMs) => {
     runtime.autoCaptureDispatchTimer = setTimeout(() => {
       runtime.autoCaptureDispatchTimer = null;
-      dispatchAutoCaptureThrows(slotId, runtime, false);
-    }, 250);
+      dispatchAutoCaptureThrows(slotId, runtime);
+    }, delayMs);
+    runtime.autoCaptureDispatchTimer.unref?.();
   };
   if (!webContents || webContents.isDestroyed() || !isOfficialPokeIdleUrl(webContents.getURL())) {
     resolveAutoCaptureThrow(state, request.requestId, false);
-    retryLater();
+    continueLater(250);
     return;
   }
 
-  runtime.autoCaptureAwaitingSlot = request.slot;
-  runtime.autoCaptureAwaitingRequestId = request.requestId;
   try {
     webContents.send('game:ball-throw', request);
   } catch (error) {
-    runtime.autoCaptureAwaitingSlot = null;
-    runtime.autoCaptureAwaitingRequestId = null;
     resolveAutoCaptureThrow(state, request.requestId, false);
     console.error(`[Auto Capture] Failed to queue throw for ${slotId}:`, error);
-    retryLater();
+    continueLater(250);
     return;
   }
-  markAutoCaptureThrowSent(state, request.requestId);
+  markAutoCaptureThrowSent(state, request.requestId, now);
 
-  // A socket write is not proof that the game threw the ball. If neither a battle event
-  // nor the ball inventory confirms this throw, release the reservation and retry it.
-  runtime.autoCaptureDispatchTimer = setTimeout(() => {
-    runtime.autoCaptureDispatchTimer = null;
-    if (runtime.autoCaptureAwaitingRequestId !== request.requestId) return;
-    runtime.autoCaptureAwaitingSlot = null;
-    runtime.autoCaptureAwaitingRequestId = null;
-    resolveAutoCaptureThrow(state, request.requestId, false);
+  // A socket write is not proof that the game threw the ball. If nothing confirms this
+  // throw in time, release the ball; the body is retried only if it is still on the ground.
+  const timer = setTimeout(() => {
+    if (runtime.autoCaptureInFlight.get(request.requestId) !== timer) return;
+    runtime.autoCaptureInFlight.delete(request.requestId);
+    timeoutAutoCaptureThrow(state, request.requestId);
     dispatchAutoCaptureThrows(slotId, runtime);
   }, AUTO_CAPTURE_CONFIRM_TIMEOUT_MS);
-  runtime.autoCaptureDispatchTimer.unref?.();
+  timer.unref?.();
+  runtime.autoCaptureInFlight.set(request.requestId, timer);
+  continueLater(AUTO_CAPTURE_SEND_GAP_MS);
 }
 
-function clearAutoCaptureAwaiting(runtime) {
-  if (runtime.autoCaptureDispatchTimer) {
-    clearTimeout(runtime.autoCaptureDispatchTimer);
-    runtime.autoCaptureDispatchTimer = null;
+// Forgets settled in-flight throws (confirmed or rejected) so new throws can go out.
+function settleAutoCaptureInFlight(runtime, requestIds) {
+  let released = false;
+  for (const requestId of requestIds) {
+    const timer = runtime.autoCaptureInFlight.get(requestId);
+    if (timer === undefined) continue;
+    clearTimeout(timer);
+    runtime.autoCaptureInFlight.delete(requestId);
+    released = true;
   }
-  runtime.autoCaptureAwaitingSlot = null;
-  runtime.autoCaptureAwaitingRequestId = null;
+  return released;
+}
+
+function scheduleAutoCaptureRecheck(slotId, runtime, now = Date.now()) {
+  const delayMs = nextAutoCaptureRecheckDelay(runtime.autoCapture, now);
+  if (delayMs === null) {
+    if (runtime.autoCaptureRecheckTimer) {
+      clearTimeout(runtime.autoCaptureRecheckTimer);
+      runtime.autoCaptureRecheckTimer = null;
+    }
+    return;
+  }
+  if (runtime.autoCaptureRecheckTimer) return;
+  runtime.autoCaptureRecheckTimer = setTimeout(() => {
+    runtime.autoCaptureRecheckTimer = null;
+    dispatchAutoCaptureThrows(slotId, runtime);
+  }, delayMs);
+  runtime.autoCaptureRecheckTimer.unref?.();
+}
+
+function logAutoCaptureStats(slotId, runtime, now = Date.now()) {
+  const stats = autoCaptureStatsSnapshot(runtime.autoCapture);
+  if (!stats.bodies) return;
+  if (!runtime.autoCaptureStatsLoggedAt) {
+    runtime.autoCaptureStatsLoggedAt = now;
+    return;
+  }
+  if (now - runtime.autoCaptureStatsLoggedAt < AUTO_CAPTURE_STATS_LOG_MS) return;
+  const signature = JSON.stringify(stats);
+  if (signature === runtime.autoCaptureStatsLogged) return;
+  runtime.autoCaptureStatsLoggedAt = now;
+  runtime.autoCaptureStatsLogged = signature;
+  console.info(
+    `[Auto Capture] ${slotId}: thrown at ${stats.thrown} of ${stats.bodies} bodies, ` +
+    `${stats.missed} left untried (${stats.noBall} without balls), ${stats.timeouts} unconfirmed throws.`,
+  );
 }
 
 function cancelAutoCaptureDispatch(runtime) {
@@ -884,11 +978,15 @@ function cancelAutoCaptureDispatch(runtime) {
     clearTimeout(runtime.autoCaptureDispatchTimer);
     runtime.autoCaptureDispatchTimer = null;
   }
-  if (runtime.autoCaptureAwaitingRequestId != null) {
-    resolveAutoCaptureThrow(runtime.autoCapture, runtime.autoCaptureAwaitingRequestId, false);
+  if (runtime.autoCaptureRecheckTimer) {
+    clearTimeout(runtime.autoCaptureRecheckTimer);
+    runtime.autoCaptureRecheckTimer = null;
   }
-  runtime.autoCaptureAwaitingSlot = null;
-  runtime.autoCaptureAwaitingRequestId = null;
+  for (const [requestId, timer] of runtime.autoCaptureInFlight) {
+    clearTimeout(timer);
+    resolveAutoCaptureThrow(runtime.autoCapture, requestId, false);
+  }
+  runtime.autoCaptureInFlight.clear();
   for (const request of runtime.autoCaptureQueue) {
     resolveAutoCaptureThrow(runtime.autoCapture, request.requestId, false);
   }
@@ -947,12 +1045,14 @@ function getAutoSwitchXpSignatures(runtime) {
   // runtime.player is replaced on every state packet, but battle packets leave it intact;
   // only rebuild the JSON signatures when the snapshot (or its inputs) actually changed.
   const state = runtime.autoSwitchXp;
+  const effectiveAutoPotion = resolveAutoPotionPreference(runtime) && hasHealItemInStock(runtime);
   const cache = state.signatureCache;
   if (
     cache &&
     cache.player === runtime.player &&
     cache.catalogVersion === sharedCatalog.version &&
-    cache.pokedexRevision === state.pokedexRevision
+    cache.pokedexRevision === state.pokedexRevision &&
+    cache.effectiveAutoPotion === effectiveAutoPotion
   ) {
     return cache.signatures;
   }
@@ -960,11 +1060,13 @@ function getAutoSwitchXpSignatures(runtime) {
     runtime.player,
     sharedCatalog.version,
     state.pokedexRevision,
+    { effectiveAutoPotion },
   );
   state.signatureCache = {
     player: runtime.player,
     catalogVersion: sharedCatalog.version,
     pokedexRevision: state.pokedexRevision,
+    effectiveAutoPotion,
     signatures,
   };
   return signatures;
@@ -1062,11 +1164,20 @@ function ensureAutoSwitchXpReevaluation(slotId, runtime) {
   state.reevaluateTimer.unref?.();
 }
 
+function isAtPokemonCenter(player) {
+  return Boolean(player?.noCentro && !player?.casa?.dentro);
+}
+
 function resolveAutoPotionPreference(runtime) {
   // The dashboard switch is an explicit opt-in for the optimistic potion model. When it is
   // off, automation follows the game's own auto-potion setting instead of assuming potions.
   if (runtime?.autoPotionPreference === true) return true;
   return runtime?.player?.automation?.autoPotion === true;
+}
+
+function slotServerNow(runtime, localNow = Date.now()) {
+  const offset = Number(runtime?.serverClockOffsetMs);
+  return Number.isFinite(offset) ? localNow - offset : localNow;
 }
 
 function applyAutoSwitchXp(slotId, runtime) {
@@ -1078,10 +1189,16 @@ function applyAutoSwitchXp(slotId, runtime) {
     ensureAutoSwitchXpReevaluation(slotId, runtime);
     return { status: 'queued', enabled: true };
   }
-  if (!isOfficialPokeIdleUrl(webContents.getURL())) {
-    state.enabled = false;
-    clearAutoSwitchXpTimers(runtime);
-    return { status: 'wrong-game', enabled: false };
+  const currentUrl = webContents.getURL();
+  if (!isOfficialPokeIdleUrl(currentUrl)) {
+    const configuredUrl = runtime.url || (typeof configStore !== 'undefined' ? (configStore.peek ? configStore.peek() : configStore.get()).gameUrl : null);
+    if (configuredUrl && !isOfficialPokeIdleUrl(configuredUrl)) {
+      state.enabled = false;
+      clearAutoSwitchXpTimers(runtime);
+      return { status: 'wrong-game', enabled: false };
+    }
+    ensureAutoSwitchXpReevaluation(slotId, runtime);
+    return { status: 'queued', enabled: true };
   }
 
   ensureAutoSwitchXpReevaluation(slotId, runtime);
@@ -1091,19 +1208,10 @@ function applyAutoSwitchXp(slotId, runtime) {
     // missing level as locked, but sending a hunt change from that snapshot is still wrong.
     return { status: 'queued', enabled: true };
   }
-  if (
-    runtime.autoHeal.enabled &&
-    (
-      runtime.autoHeal.pendingHeal ||
-      runtime.autoHeal.resumePending ||
-      (isAtPokemonCenter(runtime.player) && teamNeedsHealing(runtime.player))
-    )
-  ) {
-    return { status: 'pending', enabled: true };
-  }
 
   const { major, minor } = getAutoSwitchXpSignatures(runtime);
   const now = Date.now();
+  const serverNow = now - (Number(runtime?.serverClockOffsetMs) || 0);
   const sinceLastEvaluation = now - state.lastEvaluatedAt;
   const needsEvaluation = (
     state.scoutSignature !== major ||
@@ -1172,6 +1280,19 @@ function applyAutoSwitchXp(slotId, runtime) {
   const atCenterOrPvp = currentZone === 'Pokemon Center' ||
     currentZone === 'PvP' ||
     isAtPokemonCenter(runtime.player);
+  const inProtectedArea = Boolean(
+    runtime.player?.safari?.dentro ||
+    runtime.player?.torre ||
+    runtime.player?.boss?.arena ||
+    runtime.player?.mistico ||
+    runtime.player?.casa?.dentro ||
+    currentZone === 'PvP' ||
+    currentZone === 'House',
+  );
+  if (inProtectedArea) {
+    clearAutoSwitchXpRequest(runtime);
+    return { status: 'pending', enabled: true };
+  }
   if (huntSlug === state.bestSlug) {
     if (!atCenterOrPvp && (currentZone === '' || currentZone === state.bestSlug)) {
       clearAutoSwitchXpRequest(runtime);
@@ -1185,7 +1306,11 @@ function applyAutoSwitchXp(slotId, runtime) {
     return { status: 'pending', enabled: true };
   }
 
-  const lockDelayMs = getHuntSwitchLockDelayMs(runtime.player, now);
+  const lockDelayMs = getHuntSwitchLockDelayMs(
+    runtime.player,
+    serverNow,
+    [state.combatFreeAt, state.huntSwitchFreeAt],
+  );
   if (lockDelayMs > 0) {
     clearAutoSwitchXpRequest(runtime);
     scheduleAutoSwitchXpRetry(slotId, runtime, lockDelayMs + 250);
@@ -1219,246 +1344,6 @@ function applyAutoSwitchXp(slotId, runtime) {
 
   scheduleAutoSwitchXpConfirmationTimeout(slotId, runtime, requestId);
   return { status: 'sent', enabled: true, slug: state.bestSlug };
-}
-
-function clearAutoHealHealRetry(state) {
-  if (state.healRetryTimer) {
-    clearTimeout(state.healRetryTimer);
-    state.healRetryTimer = null;
-  }
-}
-
-function clearAutoHealResume(runtime) {
-  const state = runtime.autoHeal;
-  if (state.resumeTimer) {
-    clearTimeout(state.resumeTimer);
-    state.resumeTimer = null;
-  }
-  state.resumePending = false;
-  state.resumeFieldSlug = null;
-  state.resumeRequestId = 0;
-  state.resumeRequestType = null;
-  state.resumeLastWarning = null;
-  state.resumeRouteSlug = null;
-  state.resumeRoutePartnerId = null;
-  state.resumeRouteAt = 0;
-}
-
-function resetAutoHealActions(runtime) {
-  const state = runtime.autoHeal;
-  clearAutoHealHealRetry(state);
-  clearAutoHealResume(runtime);
-  state.pendingHeal = false;
-  state.pendingRequestId = null;
-}
-
-function scheduleAutoHealRetry(slotId, runtime, delayMs) {
-  const state = runtime.autoHeal;
-  clearAutoHealHealRetry(state);
-  state.healRetryTimer = setTimeout(() => {
-    state.healRetryTimer = null;
-    applyAutoHeal(slotId, runtime);
-  }, delayMs);
-  state.healRetryTimer.unref?.();
-}
-
-function scheduleAutoHealResumeRetry(slotId, runtime) {
-  const state = runtime.autoHeal;
-  if (state.resumeTimer) clearTimeout(state.resumeTimer);
-  state.resumeTimer = setTimeout(() => {
-    state.resumeTimer = null;
-    dispatchAutoHealResume(slotId, runtime);
-  }, AUTO_HEAL_RESUME_RETRY_MS);
-  state.resumeTimer.unref?.();
-}
-
-function dispatchAutoHealResume(slotId, runtime) {
-  const state = runtime.autoHeal;
-  if (!state.enabled || !state.resumePending) return;
-  if (state.resumeTimer) return;
-  if (!runtime.player || !runtime.welcome || runtime.player.casa?.dentro) {
-    scheduleAutoHealResumeRetry(slotId, runtime);
-    return;
-  }
-
-  const webContents = runtime.view?.webContents;
-  if (!webContents || webContents.isDestroyed() || runtime.status !== 'running') {
-    scheduleAutoHealResumeRetry(slotId, runtime);
-    return;
-  }
-  if (!isOfficialPokeIdleUrl(webContents.getURL())) {
-    state.enabled = false;
-    resetAutoHealActions(runtime);
-    return;
-  }
-
-  const partnerId = Number(firstTeamPokemon(runtime.player)?.id);
-  if (!Number.isSafeInteger(partnerId) || partnerId <= 0) {
-    if (state.resumeLastWarning !== 'no-team-pokemon') {
-      console.warn(`[Auto Heal] Waiting for the first party slot for ${slotId}.`);
-      state.resumeLastWarning = 'no-team-pokemon';
-    }
-    scheduleAutoHealResumeRetry(slotId, runtime);
-    return;
-  }
-  if (Number(runtime.player.activeId) !== partnerId) {
-    const requestId = ++runtime.nextGameRequestId;
-    state.resumeRequestId = requestId;
-    state.resumeRequestType = 'team.active';
-    try {
-      webContents.send('game:team-active', { requestId, pokemonId: partnerId });
-    } catch (error) {
-      console.error(`[Auto Heal] Failed to select the first party Pokemon for ${slotId}:`, error);
-    }
-    scheduleAutoHealResumeRetry(slotId, runtime);
-    return;
-  }
-
-  // This step retries every second until the map changes; reuse the chosen route for the
-  // same partner instead of re-running the full Route Scout on every retry.
-  const now = Date.now();
-  let route = null;
-  if (
-    state.resumeRouteSlug &&
-    state.resumeRoutePartnerId === partnerId &&
-    now - state.resumeRouteAt < AUTO_HEAL_RESUME_ROUTE_CACHE_MS
-  ) {
-    route = { slug: state.resumeRouteSlug };
-  } else {
-    const scout = evaluateSlotScout({
-      slotId,
-      partnerId,
-      autoPotion: resolveAutoPotionPreference(runtime),
-      rankingMode: 'xp',
-      accessibleOnly: true,
-      includeBountyBoard: false,
-    });
-    if (!scout.ready) {
-      if (state.resumeLastWarning !== scout.reason) {
-        console.warn(`[Auto Heal] Route Scout is not ready for ${slotId}: ${scout.reason}`);
-        state.resumeLastWarning = scout.reason;
-      }
-      scheduleAutoHealResumeRetry(slotId, runtime);
-      return;
-    }
-    route = resolveBestXpRoute(scout.report);
-    if (route) {
-      state.resumeRouteSlug = route.slug;
-      state.resumeRoutePartnerId = partnerId;
-      state.resumeRouteAt = now;
-    }
-  }
-  if (!route) {
-    if (state.resumeLastWarning !== 'no-eligible-route') {
-      console.warn(`[Auto Heal] Route Scout found no eligible XP route for ${slotId}.`);
-      state.resumeLastWarning = 'no-eligible-route';
-    }
-    scheduleAutoHealResumeRetry(slotId, runtime);
-    return;
-  }
-  state.resumeLastWarning = null;
-  // The Center can retain the previous huntSlug. A field seen before this heal
-  // is also insufficient to confirm arrival on the selected route.
-  if (
-    !isAtPokemonCenter(runtime.player) &&
-    (runtime.player.huntSlug === route.slug || state.resumeFieldSlug === route.slug)
-  ) {
-    clearAutoHealResume(runtime);
-    applyAutoSwitchXp(slotId, runtime);
-    return;
-  }
-
-  const requestId = ++runtime.nextGameRequestId;
-  state.resumeRequestId = requestId;
-  state.resumeRequestType = 'hunt.select';
-  try {
-    webContents.send('game:hunt-select', {
-      requestId,
-      slug: route.slug,
-    });
-  } catch (error) {
-    console.error(`[Auto Heal] Failed to resume the XP route for ${slotId}:`, error);
-  }
-  scheduleAutoHealResumeRetry(slotId, runtime);
-}
-
-function beginAutoHealResume(slotId, runtime) {
-  const state = runtime.autoHeal;
-  if (!state.enabled || state.resumePending) return;
-
-  clearAutoHealHealRetry(state);
-  state.pendingHeal = false;
-  state.pendingRequestId = null;
-  state.resumePending = true;
-  dispatchAutoHealResume(slotId, runtime);
-}
-
-function applyAutoHeal(slotId, runtime, previousPlayer) {
-  const state = runtime.autoHeal;
-  if (!state.enabled) return { status: 'disabled', enabled: false };
-  if (!runtime.player || !runtime.welcome) return { status: 'queued', enabled: true };
-
-  const atCenter = isAtPokemonCenter(runtime.player);
-  const teamHealth = atCenter ? getTeamHealth(runtime.player) : null;
-  const needsHealing = teamHealth === 'injured';
-  if (
-    state.resumePending && previousPlayer && needsHealing &&
-    (!isAtPokemonCenter(previousPlayer) || !teamNeedsHealing(previousPlayer))
-  ) {
-    clearAutoHealResume(runtime);
-  }
-  if (state.resumePending) {
-    dispatchAutoHealResume(slotId, runtime);
-    return { status: 'resuming', enabled: true };
-  }
-
-  // Some sessions report the exit or the recovered HP before the nurse event.
-  if (
-    state.pendingRequestId != null &&
-    (!atCenter || (teamHealth === 'full' && teamNeedsHealing(previousPlayer)))
-  ) {
-    beginAutoHealResume(slotId, runtime);
-    return { status: 'resuming', enabled: true };
-  }
-  if (!atCenter || (!state.pendingHeal && !needsHealing)) {
-    return { status: state.pendingHeal ? 'queued' : 'enabled', enabled: true };
-  }
-  if (state.healRetryTimer) return { status: 'healing', enabled: true };
-
-  state.pendingHeal = true;
-  const webContents = runtime.view?.webContents;
-  if (!webContents || webContents.isDestroyed() || runtime.status !== 'running') {
-    scheduleAutoHealRetry(slotId, runtime, AUTO_HEAL_RETRY_MS);
-    return { status: 'queued', enabled: true };
-  }
-  if (!isOfficialPokeIdleUrl(webContents.getURL())) {
-    state.enabled = false;
-    resetAutoHealActions(runtime);
-    return { status: 'wrong-game', enabled: false };
-  }
-
-  const requestId = ++runtime.nextGameRequestId;
-  try {
-    webContents.send('game:center-heal', { requestId });
-    state.pendingRequestId = requestId;
-  } catch (error) {
-    console.error(`[Auto Heal] Failed to queue a team heal for ${slotId}:`, error);
-  }
-  scheduleAutoHealRetry(slotId, runtime, AUTO_HEAL_RETRY_MS);
-  return { status: 'healing', enabled: true };
-}
-
-function handleAutoHealPacket(slotId, runtime, events) {
-  const state = runtime.autoHeal;
-  if (!state.enabled || !Array.isArray(events)) return;
-  for (const event of events) {
-    if (isTeamWipeEvent(event)) {
-      if (state.resumePending) clearAutoHealResume(runtime);
-      state.pendingHeal = true;
-    } else if (isHealConfirmationEvent(event) && (state.pendingHeal || isAtPokemonCenter(runtime.player))) {
-      beginAutoHealResume(slotId, runtime);
-    }
-  }
 }
 
 function clearAutoBattlePassTimer(state) {
@@ -1510,17 +1395,27 @@ function resetSlotGameSession(runtime) {
   runtime.welcome = null;
   runtime.player = null;
   runtime.currentZone = null;
+  runtime.serverClockOffsetMs = 0;
+  runtime.sceneState = { tag: null, min: 0 };
+  runtime.pokemonById?.clear?.();
+  if (typeof EMPTY_POKEMON_LIST !== 'undefined') runtime.pokemonListSource = EMPTY_POKEMON_LIST;
+  runtime.pokemonListActiveId = null;
+  runtime.pokemonListSummary = null;
   runtime.activePokemonSummary = null;
+  runtime.activePokemonSource = null;
   runtime.extraSpawnCache = null;
   invalidateAutoRestockScoutCache(runtime);
   runtime.sessionSummary.reset();
   cancelAutoCaptureDispatch(runtime);
   resetAutoCaptureGameState(runtime.autoCapture);
-  resetAutoHealActions(runtime);
   clearAutomationActions(runtime);
   clearAutoSwitchXpTimers(runtime);
   resetAutoSwitchXpEvaluation(runtime.autoSwitchXp);
+  runtime.autoSwitchXp.combatFreeAt = 0;
+  runtime.autoSwitchXp.huntSwitchFreeAt = 0;
   runtime.autoRestock.lastPlanInputs = null;
+  runtime.autoRestock.lastPlannedAt = 0;
+  runtime.autoRestock.lastWarning = null;
   runtime.autoBattlePass.lastSeenPass = undefined;
   runtime.automationRequests.clear();
 }
@@ -1598,7 +1493,19 @@ function applyAutoBattlePass(slotId, runtime) {
       if (state.pending.sent) {
         scheduleAutoBattlePassConfirmationTimeout(slotId, runtime, state.pending.requestId);
       } else {
-        scheduleAutoBattlePassRetry(slotId, runtime, 2000);
+        const pendingRequestId = state.pending.requestId;
+        state.retryTimer = setTimeout(() => {
+          state.retryTimer = null;
+          if (state.pending?.requestId === pendingRequestId && !state.pending.sent) {
+            if (state.pendingExternalRequestId != null) {
+              runtime.automationRequests.delete(state.pendingExternalRequestId);
+            }
+            state.pendingExternalRequestId = null;
+            reportAutoBattlePassSendResult(state, pendingRequestId, false);
+          }
+          applyAutoBattlePass(slotId, runtime);
+        }, 5000);
+        state.retryTimer.unref?.();
       }
     }
     return { status: 'pending', enabled: true };
@@ -1609,17 +1516,21 @@ function applyAutoBattlePass(slotId, runtime) {
     return { status: 'queued', enabled: true };
   }
   if (!isOfficialPokeIdleUrl(webContents.getURL())) {
-    state.enabled = false;
-    clearAutoBattlePassTimer(state);
-    if (state.pendingExternalRequestId != null) {
-      runtime.automationRequests.delete(state.pendingExternalRequestId);
+    const configuredUrl = runtime.url || (typeof configStore !== 'undefined' ? (configStore.peek ? configStore.peek() : configStore.get()).gameUrl : null);
+    if (configuredUrl && !isOfficialPokeIdleUrl(configuredUrl)) {
+      state.enabled = false;
+      clearAutoBattlePassTimer(state);
+      if (state.pendingExternalRequestId != null) {
+        runtime.automationRequests.delete(state.pendingExternalRequestId);
+      }
+      state.pendingExternalRequestId = null;
+      state.pending = null;
+      return { status: 'wrong-game', enabled: false };
     }
-    state.pendingExternalRequestId = null;
-    state.pending = null;
-    return { status: 'wrong-game', enabled: false };
+    return { status: 'queued', enabled: true };
   }
 
-  const action = chooseAutoBattlePassRedeemAction(state, runtime.player);
+  const action = chooseAutoBattlePassRedeemAction(state, runtime.player, slotServerNow(runtime));
   if (!action) {
     scheduleAutoBattlePassRetry(slotId, runtime, AUTO_BATTLE_PASS_POLL_MS);
     return { status: 'up-to-date', enabled: true };
@@ -1744,9 +1655,12 @@ function autoRestockNeedsPlanning(runtime, now = Date.now()) {
   if (!player) return false;
   if (state.pending) return false;
   const inputs = state.lastPlanInputs;
+  const enabledChanged = !inputs ||
+    inputs.enabled?.refillPotions !== state.enabled?.refillPotions ||
+    inputs.enabled?.refillPokeballs !== state.enabled?.refillPokeballs ||
+    inputs.enabled?.refillRevives !== state.enabled?.refillRevives;
   const changed = (
-    !inputs ||
-    inputs.enabled !== state.enabled ||
+    enabledChanged ||
     inputs.items !== player.items ||
     inputs.balls !== player.balls ||
     inputs.gold !== (player.gold ?? player.coins ?? player.ouro) ||
@@ -1757,7 +1671,7 @@ function autoRestockNeedsPlanning(runtime, now = Date.now()) {
   );
   if (!changed) return false;
   state.lastPlanInputs = {
-    enabled: state.enabled,
+    enabled: { ...state.enabled },
     items: player.items,
     balls: player.balls,
     gold: player.gold ?? player.coins ?? player.ouro,
@@ -1792,13 +1706,17 @@ function applyAutoRestock(slotId, runtime) {
     return { status: 'queued', enabled: true };
   }
   if (!isOfficialPokeIdleUrl(webContents.getURL())) {
-    state.enabled = {
-      refillPotions: false,
-      refillPokeballs: false,
-      refillRevives: false,
-    };
-    cancelAutoRestockActions(runtime);
-    return { status: 'wrong-game', enabled: false };
+    const configuredUrl = runtime.url || (typeof configStore !== 'undefined' ? (configStore.peek ? configStore.peek() : configStore.get()).gameUrl : null);
+    if (configuredUrl && !isOfficialPokeIdleUrl(configuredUrl)) {
+      state.enabled = {
+        refillPotions: false,
+        refillPokeballs: false,
+        refillRevives: false,
+      };
+      cancelAutoRestockActions(runtime);
+      return { status: 'wrong-game', enabled: false };
+    }
+    return { status: 'queued', enabled: true };
   }
 
   const summary = runtime.sessionSummary.snapshot();
@@ -1825,14 +1743,15 @@ function applyAutoRestock(slotId, runtime) {
   ));
   if (automationChanged) packets.push(plan.automationPacket);
 
-  const signature = JSON.stringify({
+  const signaturePayload = {
     enabled: state.enabled,
-    items: runtime.player.items ?? {},
-    balls: runtime.player.balls ?? {},
-    gold: runtime.player.gold ?? runtime.player.coins ?? runtime.player.ouro ?? 0,
     pokemon: plan.pokemon,
     packets,
-  });
+  };
+  if (packets.length === 0) {
+    signaturePayload.gold = runtime.player.gold ?? runtime.player.coins ?? runtime.player.ouro ?? 0;
+  }
+  const signature = JSON.stringify(signaturePayload);
   if (state.lastAttemptSignature === signature) {
     return { status: 'up-to-date', enabled: true };
   }
@@ -1915,31 +1834,26 @@ function applyAutoCapturePacket(slotId, packetType, payload) {
 
   if (packetType === 'batalha') {
     updateAutoCaptureBattle(runtime.autoCapture, payload);
-    let confirmedRequestId = null;
+    const confirmedRequestIds = [];
     for (const event of Array.isArray(payload.ev) ? payload.ev : []) {
       const kind = event?.k ?? event?.t;
-      if (kind !== 'bola' && kind !== 'capturado') continue;
-      const eventSlot = Number(event.slot ?? event.s);
-      let requestId = null;
-      if (Number.isSafeInteger(eventSlot)) {
-        requestId = findAutoCaptureThrowBySlot(runtime.autoCapture, eventSlot);
-      } else if (runtime.autoCaptureAwaitingRequestId != null) {
-        // Some capture events do not carry the field slot; trust the single in-flight throw.
-        requestId = runtime.autoCaptureAwaitingRequestId;
-      }
-      if (
-        requestId != null &&
-        confirmAutoCaptureThrow(runtime.autoCapture, requestId)
-      ) {
-        confirmedRequestId = requestId;
+      if (kind !== 'bola' && kind !== 'capturado' && kind !== 'fugiu') continue;
+      // Only events naming the field slot are trusted: with several throws in flight an
+      // unlabelled capture/flee event cannot be matched to one of them.
+      const rawSlot = event.slot ?? event.s;
+      if (rawSlot === null || rawSlot === undefined || rawSlot === '') continue;
+      const eventSlot = Number(rawSlot);
+      if (!Number.isSafeInteger(eventSlot)) continue;
+      const requestId = findAutoCaptureThrowBySlot(runtime.autoCapture, eventSlot);
+      if (requestId != null) {
+        if (confirmAutoCaptureThrow(runtime.autoCapture, requestId)) {
+          confirmedRequestIds.push(requestId);
+        }
+      } else if (kind === 'bola') {
+        recordExternalAutoCaptureBall(runtime.autoCapture, eventSlot, event.ballId);
       }
     }
-    if (
-      confirmedRequestId != null &&
-      runtime.autoCaptureAwaitingRequestId === confirmedRequestId
-    ) {
-      clearAutoCaptureAwaiting(runtime);
-    }
+    settleAutoCaptureInFlight(runtime, confirmedRequestIds);
     dispatchAutoCaptureThrows(slotId, runtime);
     return;
   }
@@ -1954,21 +1868,19 @@ function applyAutoCapturePacket(slotId, packetType, payload) {
         runtime.player,
         runtime.welcome?.worldRules?.ballCatalog,
       );
-      if (
-        runtime.autoCaptureAwaitingRequestId != null &&
-        Array.isArray(confirmedRequestIds) &&
-        confirmedRequestIds.includes(runtime.autoCaptureAwaitingRequestId)
-      ) {
-        clearAutoCaptureAwaiting(runtime);
-      }
+      if (Array.isArray(confirmedRequestIds)) settleAutoCaptureInFlight(runtime, confirmedRequestIds);
     }
   }
 
   if (packetType === 'campo.init' || packetType === 'campo') {
     if (packetType === 'campo.init') cancelAutoCaptureDispatch(runtime);
-    updateAutoCaptureField(runtime.autoCapture, payload, {
+    const endedSlots = updateAutoCaptureField(runtime.autoCapture, payload, {
       reset: packetType === 'campo.init',
     });
+    // A body that leaves the ground right after a throw was hit (caught or fled).
+    if (Array.isArray(endedSlots) && endedSlots.length) {
+      settleAutoCaptureInFlight(runtime, settleThrowsForEndedSlots(runtime.autoCapture, endedSlots));
+    }
   }
 
   dispatchAutoCaptureThrows(slotId, runtime);
@@ -2017,6 +1929,18 @@ function configureSlotSessionPermissions(slotSession) {
   slotSession.setPermissionRequestHandler((_webContents, permission, callback) => {
     callback(isAllowed(_webContents, permission));
   });
+}
+
+// The stream farm watches Twitch/Kick inside the account's own partition, so the platform
+// login made while linking the account in-game is reused and accounts stay isolated.
+function prepareSlotSessionForStreams(slotId) {
+  if (!ACCOUNT_IDS.includes(slotId)) throw new Error(`Unknown account slot: ${slotId}`);
+  const partition = partitionNameForSlot(slotId);
+  const slotSession = session.fromPartition(partition);
+  managedSlotSessions.set(slotSession, partition);
+  configureSessionUserAgent(slotSession, USER_AGENTS);
+  configureSlotSessionPermissions(slotSession);
+  return partition;
 }
 
 function clearSlotRecovery(runtime, { resetAttempts = false } = {}) {
@@ -2224,6 +2148,10 @@ function hibernateSlot(slotId) {
   runtime.appliedBoundsKey = null;
   scoutWorker.forgetWorld(slotId);
   runtime.stateStore = createPlayerStateStore();
+  if ([...slots.values()].every((slot) => slot.status === 'hibernated')) {
+    clearCombatMemo();
+  }
+  streamFarm?.scheduleSync(50);
   syncViewsLayout();
   scheduleStateBroadcast(40);
 }
@@ -2289,14 +2217,26 @@ function handleGamePacket({ slotId, packetType, payload }) {
   if (!runtime || !payload || typeof payload !== 'object') return;
 
   if (packetType === 'batalha') {
+    streamFarm?.handleGameEvents(slotId, payload.ev);
     const summaryChanged = runtime.sessionSummary.recordEvents(payload.ev, {
       ballCatalog: runtime.welcome?.worldRules?.ballCatalog,
       itemPrices: runtime.welcome?.worldRules?.itemPrices,
     });
+    if (Array.isArray(payload.ev) && runtime.autoSwitchXp) {
+      const serverNow = slotServerNow(runtime);
+      for (const event of payload.ev) {
+        const kind = event?.k ?? event?.t;
+        if (kind === 'ataque') {
+          const zone = String(runtime.currentZone ?? '');
+          if (zone !== 'Pokemon Center' && zone !== 'PvP' && !isAtPokemonCenter(runtime.player)) {
+            runtime.autoSwitchXp.combatFreeAt = Math.max(runtime.autoSwitchXp.combatFreeAt || 0, serverNow + 3000);
+          }
+        } else if ((kind === 'hunt' || kind === 'safariEntrou') && Number.isFinite(Number(event?.trocaLivreEm))) {
+          runtime.autoSwitchXp.huntSwitchFreeAt = Math.max(runtime.autoSwitchXp.huntSwitchFreeAt || 0, Number(event.trocaLivreEm));
+        }
+      }
+    }
     applyAutoCapturePacket(slotId, packetType, payload);
-    handleAutoHealPacket(slotId, runtime, payload.ev);
-    applyAutoHeal(slotId, runtime);
-    if (runtime.autoSwitchXp.enabled) applyAutoSwitchXp(slotId, runtime);
     if (summaryChanged) scheduleStateBroadcast(SESSION_SUMMARY_BROADCAST_DELAY_MS);
     return;
   }
@@ -2304,6 +2244,7 @@ function handleGamePacket({ slotId, packetType, payload }) {
   if (packetType === 'welcome') {
     if (runtime.recovery) runtime.recovery.attempts = 0;
     runtime.extraSpawnCache = null;
+    runtime.sceneState = { tag: null, min: 0 };
     runtime.welcomeRevision += 1;
     runtime.autoRestock.lastPlanInputs = null;
     runtime.autoBattlePass.lastSeenPass = undefined;
@@ -2333,6 +2274,9 @@ function handleGamePacket({ slotId, packetType, payload }) {
     refreshSlotItemCatalog(runtime);
     const rawState = payload.state ?? payload.estado;
     if (rawState) {
+      if (Number.isFinite(Number(rawState.servidorAgora))) {
+        runtime.serverClockOffsetMs = Date.now() - Number(rawState.servidorAgora);
+      }
       runtime.sessionSummary.start();
       const prevExtras = computeSlotExtraSpawns(runtime);
       runtime.player = runtime.stateStore({ ...rawState, full: true });
@@ -2340,9 +2284,9 @@ function handleGamePacket({ slotId, packetType, payload }) {
       runtime.telemetry.setActivePartner(runtime.player?.activeId, prevExtras);
     }
     if (runtime.player) runtime.status = 'running';
+    streamFarm?.handleGameState(slotId);
     applyAutoBattlePass(slotId, runtime);
     applyAutoRestock(slotId, runtime);
-    applyAutoHeal(slotId, runtime);
     applyAutoSwitchXp(slotId, runtime);
     applyAutoCapturePacket(slotId, packetType, payload);
     scheduleStateBroadcast(100);
@@ -2351,6 +2295,9 @@ function handleGamePacket({ slotId, packetType, payload }) {
 
   if (packetType === 'estado') {
     const rawState = payload.state ?? payload.estado;
+    if (rawState && Number.isFinite(Number(rawState.servidorAgora))) {
+      runtime.serverClockOffsetMs = Date.now() - Number(rawState.servidorAgora);
+    }
     if (rawState && (runtime.player || rawState.full || rawState.cheio || Array.isArray(rawState.pokemons))) {
       // No-op once started; covers sessions whose welcome arrived without a player state.
       runtime.sessionSummary.start();
@@ -2360,6 +2307,7 @@ function handleGamePacket({ slotId, packetType, payload }) {
       const prevExtras = computeSlotExtraSpawns(runtime);
       runtime.player = runtime.stateStore(rawState);
       if (runtime.welcome) runtime.status = 'running';
+      streamFarm?.handleGameState(slotId);
       if (runtime.player?.activeId !== prevActive) {
         invalidateAutoRestockScoutCache(runtime);
       }
@@ -2375,7 +2323,6 @@ function handleGamePacket({ slotId, packetType, payload }) {
       runtime.telemetry.setActivePartner(runtime.player?.activeId, prevExtras);
       if (autoBattlePassNeedsUpdate(runtime)) applyAutoBattlePass(slotId, runtime);
       if (autoRestockNeedsPlanning(runtime)) applyAutoRestock(slotId, runtime);
-      applyAutoHeal(slotId, runtime, previousPlayer);
       if (runtime.autoSwitchXp.enabled) applyAutoSwitchXp(slotId, runtime);
       if (runtime.player?.activeId !== prevActive) {
         scheduleTelemetrySave();
@@ -2391,17 +2338,23 @@ function handleGamePacket({ slotId, packetType, payload }) {
   }
 
   if (packetType === 'campo.init') {
+    const sceneTag = Number.isInteger(payload.sl) ? payload.sl : null;
+    if (sceneTag !== null && sceneTag < (runtime.sceneState?.min || 0)) return;
+    if (runtime.sceneState) {
+      runtime.sceneState.tag = sceneTag;
+      if (sceneTag !== null) runtime.sceneState.min = sceneTag;
+    }
     invalidateAutoRestockScoutCache(runtime);
     runtime.telemetry.finalizeVisit(computeSlotExtraSpawns(runtime));
     runtime.currentZone = (payload.center || payload.centro)
       ? 'Pokemon Center'
       : payload.pvp
         ? 'PvP'
-        : (payload.slug || null);
-    if (runtime.autoHeal.resumePending) runtime.autoHeal.resumeFieldSlug = runtime.currentZone;
+        : (payload.casa != null || payload.house != null)
+          ? 'House'
+          : (payload.slug || null);
     runtime.telemetry.enterZone(payload);
     scheduleTelemetrySave();
-    applyAutoHeal(slotId, runtime);
     if (runtime.autoSwitchXp.enabled) applyAutoSwitchXp(slotId, runtime);
     applyAutoCapturePacket(slotId, packetType, payload);
     scheduleStateBroadcast(150);
@@ -2409,7 +2362,9 @@ function handleGamePacket({ slotId, packetType, payload }) {
   }
 
   if (packetType === 'campo') {
-    runtime.telemetry.recordFieldTick(payload, computeSlotExtraSpawns(runtime));
+    const packetSceneTag = Number.isInteger(payload.sl) ? payload.sl : null;
+    if (packetSceneTag !== (runtime.sceneState?.tag ?? null)) return;
+    runtime.telemetry.recordFieldTick(payload, () => computeSlotExtraSpawns(runtime));
     applyAutoCapturePacket(slotId, packetType, payload);
   }
 }
@@ -2535,7 +2490,7 @@ function evaluateSlotScoutForUi(params = {}) {
       trainerLevel: request.trainerLevel,
       partner: request.partner,
       player: runtime.player,
-      telemetry: runtime.telemetry.toJSON(),
+      telemetry: runtime.telemetry.peekZones ? runtime.telemetry.peekZones() : runtime.telemetry.toJSON(),
       preferences: request.preferences,
       includeBountyBoard: request.includeBountyBoard,
       slimForUi: true,
@@ -2552,8 +2507,14 @@ function restartSlotViewsForGameUrl(gameUrl) {
   sharedCatalog.revision++;
   sharedItemCatalog.items = [];
   sharedItemCatalog.revision++;
+  clearCombatMemo();
+  const isOfficial = isOfficialPokeIdleUrl(gameUrl);
   for (const slotId of ACCOUNT_IDS) {
     const runtime = slots.get(slotId);
+    if (!isOfficial) {
+      runtime.autoCapture.enabled = false;
+      cancelAutoCaptureDispatch(runtime);
+    }
     if (runtime.view && !runtime.view.webContents.isDestroyed()) {
       resetSlotGameSession(runtime);
       clearSlotRecovery(runtime, { resetAttempts: true });
@@ -2571,6 +2532,7 @@ function restartSlotViewsForGameUrl(gameUrl) {
     }
     runtime.url = gameUrl;
   }
+  streamFarm?.scheduleSync(50);
   syncViewsLayout();
 }
 
@@ -2607,7 +2569,8 @@ function registerIpcHandlers() {
 
   ipcMain.handle('game:needs-catalog', (event) => {
     if (!fromAnySlot(event)) throw new Error('Refused game:needs-catalog from an unexpected renderer.');
-    return { species: sharedCatalog.speciesMap.size === 0, items: sharedItemCatalog.items.length === 0 };
+    const hasRevive = sharedItemCatalog.items.some((item) => Number(item.id) === 205 || item.category === 'revive');
+    return { species: sharedCatalog.speciesMap.size === 0, items: sharedItemCatalog.items.length === 0 || !hasRevive };
   });
 
   ipcMain.on('game:item-catalog', (event, data) => {
@@ -2626,11 +2589,16 @@ function registerIpcHandlers() {
     for (const [slotId, runtime] of slots) {
       if (!runtime.welcome) continue;
       sessionSummaryChanged = refreshSlotItemCatalog(runtime) || sessionSummaryChanged;
+      invalidateAutoRestockScoutCache(runtime);
       // Plans made with the incomplete catalog (e.g. "no basic Revive") must not stick.
       runtime.autoRestock.lastPlanInputs = null;
       runtime.autoRestock.lastAttemptSignature = null;
       runtime.autoRestock.lastWarning = null;
       if (runtime.player) applyAutoRestock(slotId, runtime);
+      if (runtime.autoSwitchXp.enabled) {
+        runtime.autoSwitchXp.scoutSignature = null;
+        applyAutoSwitchXp(slotId, runtime);
+      }
     }
     if (sessionSummaryChanged) scheduleStateBroadcast(80);
   });
@@ -2641,6 +2609,7 @@ function registerIpcHandlers() {
     sharedCatalog.version = data.version || 'live';
     sharedCatalog.revision += 1;
     sharedCatalog.speciesMap.clear();
+    clearCombatMemo();
     for (const sp of data.species) {
       if (sp && Number.isFinite(Number(sp.pokeId))) {
         sharedCatalog.speciesMap.set(Number(sp.pokeId), sp);
@@ -2671,38 +2640,6 @@ function registerIpcHandlers() {
     if (!isSlotFrame(event, runtime)) return;
     if (runtime.autoSwitchXp.pendingRequestId === report.requestId) {
       handleAutoSwitchXpHuntSelectResult(report.slotId, runtime, report);
-      return;
-    }
-    const isAutoHealResumeRequest = (
-      runtime.autoHeal.resumeRequestId === report.requestId &&
-      runtime.autoHeal.resumeRequestType === 'hunt.select'
-    );
-    if (!isAutoHealResumeRequest) return;
-    if (report.sent !== true) {
-      console.warn(`[Auto Heal] The game socket rejected a hunt switch for ${report.slotId}.`);
-    }
-  });
-
-  ipcMain.on('game:team-active-result', (event, report) => {
-    if (!report || !ACCOUNT_IDS.includes(report.slotId) || !Number.isSafeInteger(report.requestId)) return;
-    const runtime = slots.get(report.slotId);
-    if (!isSlotFrame(event, runtime)) return;
-    if (
-      runtime.autoHeal.resumeRequestId !== report.requestId ||
-      runtime.autoHeal.resumeRequestType !== 'team.active'
-    ) return;
-    if (report.sent !== true) {
-      console.warn(`[Auto Heal] The game socket rejected the active Pokemon change for ${report.slotId}.`);
-    }
-  });
-
-  ipcMain.on('game:center-heal-result', (event, report) => {
-    if (!report || !ACCOUNT_IDS.includes(report.slotId) || !Number.isSafeInteger(report.requestId)) return;
-    const runtime = slots.get(report.slotId);
-    if (!isSlotFrame(event, runtime)) return;
-    if (runtime.autoHeal.pendingRequestId !== report.requestId) return;
-    if (report.sent !== true) {
-      console.warn(`[Auto Heal] The game socket rejected a team heal for ${report.slotId}.`);
     }
   });
 
@@ -2730,12 +2667,9 @@ function registerIpcHandlers() {
     );
     if (report.sent === true) {
       // A battle event or inventory delta may have arrived before the preload reported
-      // acceptance. If that early confirmation was just settled, release the pacing slot.
-      if (
-        runtime.autoCaptureAwaitingRequestId === report.requestId &&
-        !runtime.autoCapture.pending.has(report.requestId)
-      ) {
-        clearAutoCaptureAwaiting(runtime);
+      // acceptance. If that early confirmation was just settled, free the in-flight place.
+      if (!runtime.autoCapture.pending.has(report.requestId) &&
+          settleAutoCaptureInFlight(runtime, [report.requestId])) {
         dispatchAutoCaptureThrows(report.slotId, runtime);
       }
       return;
@@ -2743,12 +2677,12 @@ function registerIpcHandlers() {
     if (resolved) {
       console.warn(`[Auto Capture] The game socket rejected a throw for ${report.slotId}.`);
     }
-    if (runtime.autoCaptureAwaitingRequestId === report.requestId) {
-      clearAutoCaptureAwaiting(runtime);
+    if (settleAutoCaptureInFlight(runtime, [report.requestId]) && !runtime.autoCaptureDispatchTimer) {
       runtime.autoCaptureDispatchTimer = setTimeout(() => {
         runtime.autoCaptureDispatchTimer = null;
         dispatchAutoCaptureThrows(report.slotId, runtime);
       }, 250);
+      runtime.autoCaptureDispatchTimer.unref?.();
     }
   });
 
@@ -2766,27 +2700,6 @@ function registerIpcHandlers() {
       slotId,
       ...getPokemonListSnapshot(slots.get(slotId)),
     };
-  });
-  handleShellIpc('client:set-auto-heal', (_event, { slotId, enabled } = {}) => {
-    if (!ACCOUNT_IDS.includes(slotId)) {
-      throw new Error(`Unknown account slot: ${slotId}`);
-    }
-    if (typeof enabled !== 'boolean') {
-      throw new TypeError('Auto Heal state must be a boolean');
-    }
-
-    const runtime = slots.get(slotId);
-    if (enabled && !isOfficialPokeIdleUrl(configStore.get().gameUrl)) {
-      return { status: 'wrong-game', enabled: false };
-    }
-
-    runtime.autoHeal.enabled = enabled;
-    if (!enabled) {
-      resetAutoHealActions(runtime);
-      if (runtime.autoSwitchXp.enabled) applyAutoSwitchXp(slotId, runtime);
-      return { status: 'disabled', enabled: false };
-    }
-    return applyAutoHeal(slotId, runtime);
   });
   handleShellIpc('client:set-auto-capture', async (_event, { slotId, enabled } = {}) => {
     if (!ACCOUNT_IDS.includes(slotId)) {
@@ -2834,9 +2747,6 @@ function registerIpcHandlers() {
     runtime.autoSwitchXp.scoutSignature = null;
     runtime.autoSwitchXp.minorSignature = null;
     runtime.autoSwitchXp.signatureCache = null;
-    runtime.autoHeal.resumeRouteSlug = null;
-    runtime.autoHeal.resumeRoutePartnerId = null;
-    runtime.autoHeal.resumeRouteAt = 0;
     if (runtime.autoSwitchXp.enabled) applyAutoSwitchXp(slotId, runtime);
     return { status: 'ok', enabled };
   });
@@ -2941,9 +2851,18 @@ function registerIpcHandlers() {
   });
 
   handleShellIpc('client:set-view-mode', (_event, mode) => {
-    const allowed = new Set(['dashboard', 'grid', 'automation', 'settings', ...ACCOUNT_IDS]);
+    const allowed = new Set(['dashboard', 'grid', 'automation', 'streams', 'settings', ...ACCOUNT_IDS]);
     if (!allowed.has(mode)) {
       throw new Error(`Unsupported view mode: ${mode}`);
+    }
+    // Leaving the stream viewer closes it (and reloads signed-out players).
+    if (viewMode === 'stream') {
+      if (attachedStreamViewer && mainWindow && !mainWindow.isDestroyed()) {
+        try { mainWindow.contentView.removeChildView(attachedStreamViewer); } catch {}
+        attachedStreamViewer = null;
+        attachedStreamViewerBoundsKey = null;
+      }
+      streamFarm?.closeViewer();
     }
     viewMode = mode;
     if (ACCOUNT_IDS.includes(mode)) {
@@ -3028,7 +2947,7 @@ function registerIpcHandlers() {
         hibernateSlot(slotId);
       }
     }
-    if (viewMode !== 'dashboard' && viewMode !== 'automation' && viewMode !== 'settings' && viewMode !== 'grid') {
+    if (viewMode !== 'dashboard' && viewMode !== 'automation' && viewMode !== 'streams' && viewMode !== 'stream' && viewMode !== 'settings' && viewMode !== 'grid') {
       viewMode = 'main';
       activeSlot = 'main';
     }
@@ -3067,6 +2986,57 @@ function registerIpcHandlers() {
   });
 
   handleShellIpc('client:evaluate-scout', (_event, params) => evaluateSlotScoutForUi(params));
+
+  const requireStreamFarm = () => {
+    if (!streamFarm) throw new Error('The stream farm is not ready yet.');
+    return streamFarm;
+  };
+  handleShellIpc('client:stream-farm-set-options', (_event, payload) => {
+    const { slotId, platform, options } = payload || {};
+    const result = requireStreamFarm().setOptions(slotId, platform, options);
+    scheduleStateBroadcast(40);
+    return result;
+  });
+  handleShellIpc('client:stream-farm-set-global', (_event, options = {}) => {
+    const result = requireStreamFarm().setGlobalOptions(options || {});
+    scheduleStateBroadcast(40);
+    return result;
+  });
+  handleShellIpc('client:stream-farm-redeem', async (_event, payload) => {
+    const { slotId, platform, type } = payload || {};
+    const result = await requireStreamFarm().redeemNow(slotId, platform, type);
+    scheduleStateBroadcast(40);
+    return result;
+  });
+  handleShellIpc('client:stream-farm-reload', (_event, payload) => {
+    const { slotId, platform } = payload || {};
+    const result = requireStreamFarm().reloadStreams(slotId, platform);
+    scheduleStateBroadcast(40);
+    return result;
+  });
+  handleShellIpc('client:stream-farm-open-viewer', (_event, payload) => {
+    const { slotId, platform } = payload || {};
+    if (attachedStreamViewer && mainWindow && !mainWindow.isDestroyed()) {
+      try { mainWindow.contentView.removeChildView(attachedStreamViewer); } catch {}
+      attachedStreamViewer = null;
+      attachedStreamViewerBoundsKey = null;
+    }
+    requireStreamFarm().openViewer(slotId, platform);
+    viewMode = 'stream';
+    syncViewsLayout();
+    return buildPublicState();
+  });
+  handleShellIpc('client:stream-farm-close-viewer', () => {
+    if (attachedStreamViewer && mainWindow && !mainWindow.isDestroyed()) {
+      try { mainWindow.contentView.removeChildView(attachedStreamViewer); } catch {}
+      attachedStreamViewer = null;
+      attachedStreamViewerBoundsKey = null;
+    }
+    requireStreamFarm().closeViewer();
+    if (viewMode === 'stream') viewMode = 'streams';
+    syncViewsLayout();
+    return buildPublicState();
+  });
 }
 
 function resolveSafeWindowBounds(savedBounds = {}) {
@@ -3286,6 +3256,14 @@ async function runSmokeVerification() {
       await wait(60);
       const settingsVisible = !document.getElementById('settings-panel')?.hidden;
 
+      document.querySelector('[data-view="streams"]')?.click();
+      await wait(80);
+      const streamsVisible = !document.getElementById('streams-panel')?.hidden;
+      const streamCards = document.querySelectorAll('#stream-accounts .stream-account').length;
+      const streamPlatforms = document.querySelectorAll('#stream-accounts [data-stream-platform]').length;
+      document.querySelector('[data-view="settings"]')?.click();
+      await wait(40);
+
       return {
         ok: Boolean(
           state &&
@@ -3305,10 +3283,11 @@ async function runSmokeVerification() {
           ptSettingsLabel === 'Configurações' &&
           automationVisible &&
           automationActive &&
-          automationOptionCount === 11 &&
+          automationOptionCount === 10 &&
           automationAccountCount === 4 &&
           accountPreferencesIsolated &&
-          settingsVisible
+          settingsVisible &&
+          streamsVisible && streamCards === 4 && streamPlatforms === 8
         ),
         version: state?.version,
         cardCount,
@@ -3330,6 +3309,9 @@ async function runSmokeVerification() {
         automationAccountCount,
         accountPreferencesIsolated,
         settingsVisible,
+        streamsVisible,
+        streamCards,
+        streamPlatforms,
       };
     })()`);
     report.rendererErrors = rendererErrors;
@@ -3387,10 +3369,19 @@ function createMainWindow() {
     }, 500);
   };
 
+  const onPresentabilityChange = () => {
+    applyFpsAndThrottlePolicy();
+    flushDeferredStateBroadcast();
+  };
+  const onVisibilityHide = () => {
+    applyFpsAndThrottlePolicy();
+  };
   mainWindow.on('resize', persistBounds);
   mainWindow.on('move', persistBounds);
-  mainWindow.on('restore', flushDeferredStateBroadcast);
-  mainWindow.on('show', flushDeferredStateBroadcast);
+  mainWindow.on('minimize', onVisibilityHide);
+  mainWindow.on('hide', onVisibilityHide);
+  mainWindow.on('restore', onPresentabilityChange);
+  mainWindow.on('show', onPresentabilityChange);
   mainWindow.on('close', () => {
     // Save a pending (debounced) window position before the window goes away.
     if (!boundsSaveTimer) return;
@@ -3403,8 +3394,17 @@ function createMainWindow() {
   });
   mainWindow.on('closed', () => {
     mainWindow = null;
+    attachedStreamViewer = null;
+    attachedStreamViewerBoundsKey = null;
+    overlayOpen = false;
+    stageBounds = null;
+    if (viewMode === 'stream') viewMode = 'streams';
     clearTimeout(statePushTimer);
     statePushTimer = null;
+    // The stream farm's hidden players are windows too: stop them so the app can quit (and
+    // so a window re-created on macOS 'activate' starts cleanly).
+    if (process.platform === 'darwin') streamFarm?.pause();
+    else streamFarm?.dispose();
     // Fully tear the slots down (timers, automation, scout cache) so a window re-created on
     // macOS 'activate' starts from a clean state instead of destroyed views.
     for (const slotId of ACCOUNT_IDS) {
@@ -3424,6 +3424,7 @@ function createMainWindow() {
 
   mainWindow.webContents.once('did-finish-load', () => {
     showDashboardWindow();
+    streamFarm?.resume();
     if (IS_SMOKE_TEST) {
       void runSmokeVerification();
     } else if (cfg.autoStartAll) {
@@ -3469,28 +3470,53 @@ if (!gotSingleInstanceLock) {
     }
   });
 
+  app.commandLine?.appendSwitch?.('disk-cache-size', String(64 * 1024 * 1024));
+  app.commandLine?.appendSwitch?.('media-cache-size', String(24 * 1024 * 1024));
+
   app.whenReady().then(() => {
     if (process.platform === 'darwin') app.dock?.setIcon(STATION_ICON);
     initSlots();
     registerIpcHandlers();
+    streamFarm = createStreamFarm({
+      BrowserWindow,
+      WebContentsView,
+      accountIds: ACCOUNT_IDS,
+      prepareSession: prepareSlotSessionForStreams,
+      getPlayer: (slotId) => slots.get(slotId)?.player ?? null,
+      getConfig: () => (configStore.peek ? configStore.peek() : configStore.get()).streamFarm,
+      updateConfig: (streamFarmConfig) => configStore.update({ streamFarm: streamFarmConfig }),
+      isAllowed: () => isOfficialPokeIdleUrl((configStore.peek ? configStore.peek() : configStore.get()).gameUrl),
+      isSlotHibernated: (slotId) => slots.get(slotId)?.status === 'hibernated',
+      onChange: () => scheduleStateBroadcast(400),
+      openExternal: (url) => shell.openExternal(url).catch(() => {}),
+      dataDir: APP_DATA_DIR,
+      logger: console,
+    });
+    if (!IS_SMOKE_TEST) streamFarm.start();
     createMainWindow();
     if (!IS_SMOKE_TEST) startAutoUpdate(app, autoUpdater);
 
-    // Periodic memory monitor update every 5s while the window is visible.
+    // Periodic memory monitor update: 5s on memory-displaying views, 20s elsewhere.
+    let memoryTickCount = 0;
     setInterval(() => {
-      if (isMainWindowPresentable()) {
+      if (!isMainWindowPresentable()) return;
+      memoryTickCount += 1;
+      if (viewMode === 'dashboard' || viewMode === 'streams' || memoryTickCount % 4 === 0) {
         scheduleStateBroadcast(50);
       }
     }, 5000).unref();
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
+      if (!mainWindow || mainWindow.isDestroyed()) {
         createMainWindow();
+      } else {
+        showDashboardWindow();
       }
     });
   });
 
   app.on('before-quit', () => {
+    streamFarm?.dispose();
     for (const runtime of slots.values()) {
       runtime.telemetry.finalizeVisit(computeSlotExtraSpawns(runtime));
     }

@@ -6,6 +6,7 @@
 
 const { parentPort } = require('node:worker_threads');
 const { createFieldTelemetry } = require('./field-telemetry');
+const { clearCombatMemo } = require('./route-evaluator');
 const { evaluatePreparedSlotScout, slimScoutResultForUi } = require('./slot-evaluation');
 
 let catalog = { revision: null, speciesMap: new Map() };
@@ -51,6 +52,7 @@ parentPort.on('message', (message) => {
       }
     }
     catalog = { revision: message.revision, speciesMap };
+    clearCombatMemo();
     return;
   }
   if (message.type === 'world') {

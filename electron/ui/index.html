@@ -23,6 +23,7 @@
           <button class="nav-tab active" type="button" data-view="dashboard" data-i18n-attr="title:nav.dashboard"><span data-glyph="dashboard" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.dashboard">Dashboard</span></button>
           <button class="nav-tab" type="button" data-view="grid" data-i18n-attr="title:nav.grid"><span data-glyph="grid" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.grid">2×2 Grid</span></button>
           <button class="nav-tab" type="button" data-view="automation" data-i18n-attr="title:nav.automation"><span data-glyph="automation" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.automation">Automation</span></button>
+          <button class="nav-tab" type="button" data-view="streams" data-i18n-attr="title:nav.streams"><span data-glyph="broadcast" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.streams">Stream Farm</span><span class="status-dot" id="streams-nav-dot" aria-hidden="true"></span></button>
           <button class="nav-tab" type="button" data-view="settings" data-i18n-attr="title:nav.settings"><span data-glyph="settings" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.settings">Settings</span></button>
         </div>
         <div class="nav-group rail-accounts">
@@ -44,7 +45,7 @@
       <div class="topbar-controls">
         <div class="quick-actions" id="slot-quick-actions" hidden>
           <button class="icon-btn" id="quick-reload" type="button" data-i18n-attr="aria-label:topbar.reload;title:topbar.reload"><span data-glyph="reload" aria-hidden="true"></span></button>
-          <button class="icon-btn" id="quick-mute" type="button" data-i18n-attr="aria-label:topbar.mute;title:topbar.mute"><span id="quick-mute-icon" aria-hidden="true"></span></button>
+          <button class="icon-btn" id="quick-mute" type="button" data-i18n-attr="aria-label:topbar.mute;title:topbar.mute"><span id="quick-mute-icon" data-glyph="sound" aria-hidden="true"></span></button>
           <button id="quick-hibernate" type="button" data-i18n="topbar.hibernate">Hibernate</button>
         </div>
         <label class="language-picker"><span data-glyph="globe" aria-hidden="true"></span><select id="language" aria-label="Language" data-i18n-attr="aria-label:language.label"></select><span data-glyph="chevron" aria-hidden="true"></span></label>
@@ -106,10 +107,6 @@
                     <input type="checkbox" class="switch" data-automation-option="autoCapture">
                   </label>
                   <label class="automation-option">
-                    <span class="option-copy"><strong><span data-i18n="automation.autoHeal"></span></strong><small data-i18n="automation.autoHealHint"></small></span>
-                    <input type="checkbox" class="switch" data-automation-option="autoHeal">
-                  </label>
-                  <label class="automation-option">
                     <span class="option-copy"><strong><span data-i18n="automation.autoSwitchXp"></span></strong><small data-i18n="automation.autoSwitchXpHint"></small></span>
                     <input type="checkbox" class="switch" data-automation-option="autoSwitchXp">
                   </label>
@@ -147,15 +144,47 @@
                 <section class="automation-group">
                   <h2><span data-glyph="broadcast" aria-hidden="true"></span><span data-i18n="automation.groupStreams"></span></h2>
                   <label class="automation-option">
-                    <span class="option-copy"><strong><span data-i18n="automation.streamTwitch"></span> <em class="coming-soon" data-i18n="automation.comingSoon"></em></strong><small data-i18n="automation.streamTwitchHint"></small></span>
-                    <input type="checkbox" class="switch" data-automation-option="streamTwitch" data-coming-soon disabled>
+                    <span class="option-copy"><strong><span data-i18n="automation.streamTwitch"></span></strong><small data-i18n="automation.streamTwitchHint"></small></span>
+                    <input type="checkbox" class="switch" data-automation-option="streamTwitch">
                   </label>
                   <label class="automation-option">
-                    <span class="option-copy"><strong><span data-i18n="automation.streamKick"></span> <em class="coming-soon" data-i18n="automation.comingSoon"></em></strong><small data-i18n="automation.streamKickHint"></small></span>
-                    <input type="checkbox" class="switch" data-automation-option="streamKick" data-coming-soon disabled>
+                    <span class="option-copy"><strong><span data-i18n="automation.streamKick"></span></strong><small data-i18n="automation.streamKickHint"></small></span>
+                    <input type="checkbox" class="switch" data-automation-option="streamKick">
                   </label>
                 </section>
             </div>
+          </div>
+        </section>
+
+        <section class="scroll-panel" id="streams-panel" aria-labelledby="streams-heading" hidden>
+          <div class="panel-inner">
+            <div class="page-heading">
+              <div><h1 id="streams-heading" data-i18n="streams.title">Stream Farm</h1><p data-i18n="streams.lead"></p></div>
+            </div>
+            <div class="summary-grid">
+              <article class="summary-card active">
+                <span class="stat-icon" data-glyph="broadcast" aria-hidden="true"></span>
+                <div><h2 class="micro" data-i18n="streams.summaryWatching"></h2><strong id="streams-summary-watching">0</strong><small id="streams-summary-watching-sub"></small></div>
+              </article>
+              <article class="summary-card ram">
+                <span class="stat-icon" data-glyph="reward" aria-hidden="true"></span>
+                <div><h2 class="micro" data-i18n="streams.summaryPoints"></h2><strong id="streams-summary-points">0</strong><small id="streams-summary-points-sub"></small></div>
+              </article>
+              <article class="summary-card performance">
+                <span class="stat-icon" data-glyph="leaf" aria-hidden="true"></span>
+                <div><h2 class="micro" data-i18n="streams.summaryRedeemed"></h2><strong id="streams-summary-redeemed">0</strong><small id="streams-summary-redeemed-sub"></small></div>
+              </article>
+            </div>
+            <div class="streams-toolbar">
+              <p class="field-hint" data-i18n="streams.note"></p>
+              <label class="check-row streams-global"><span data-i18n="streams.hideChat"></span><input class="switch" id="streams-hide-chat" type="checkbox"></label>
+              <label class="check-row streams-global"><span data-i18n="streams.maxTotalStreams"></span><select id="streams-max-total"><option value="4">4</option><option value="8">8</option><option value="12">12</option><option value="16">16</option><option value="24">24</option><option value="32">32</option><option value="48">48</option><option value="0">0</option></select></label>
+            </div>
+            <div class="stream-accounts" id="stream-accounts"></div>
+            <section class="automation-group stream-activity" aria-labelledby="streams-activity-heading">
+              <h2 id="streams-activity-heading"><span data-glyph="activity" aria-hidden="true"></span><span data-i18n="streams.activity"></span></h2>
+              <ol class="stream-log" id="stream-log"></ol>
+            </section>
           </div>
         </section>
 

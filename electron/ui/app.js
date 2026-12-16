@@ -2,7 +2,7 @@
   'use strict';
 
   const ACCOUNT_IDS = ['main', 'farm-1', 'farm-2', 'farm-3'];
-  const STAGE_VIEWS = new Set([...ACCOUNT_IDS, 'grid']);
+  const STAGE_VIEWS = new Set([...ACCOUNT_IDS, 'grid', 'stream']);
   const ALL_REGIONS = [
     { id: '', labelKey: 'scout.regionAll' },
     { id: 'kanto', label: 'Kanto' },
@@ -25,7 +25,6 @@
   const AUTOMATION_PREFS_KEY = 'pokeidle-client-automation-prefs';
   const AUTOMATION_OPTION_KEYS = [
     'autoCapture',
-    'autoHeal',
     'autoSwitchXp',
     'autoPotion',
     'refillPotions',
@@ -38,7 +37,11 @@
   ];
   const ROWS_PER_PAGE = 25;
   // Shown in the Automation panel but not implemented yet; they can never be enabled.
-  const UNAVAILABLE_AUTOMATION_OPTIONS = new Set(['autoVote', 'streamTwitch', 'streamKick']);
+  const UNAVAILABLE_AUTOMATION_OPTIONS = new Set(['autoVote']);
+  // Stream farm toggles live in the main-process config (the farm runs without the UI).
+  const STREAM_AUTOMATION_OPTIONS = { streamTwitch: 'twitch', streamKick: 'kick' };
+  const STREAM_PLATFORMS = ['twitch', 'kick'];
+  const STREAM_BONUS_TYPES = ['xp', 'captura', 'shiny'];
 
   const client = window.pokeidleClient || window.fieldStationPreview;
   const isBrowserPreview = Boolean(window.fieldStationPreview && !window.pokeidleClient);
@@ -53,11 +56,21 @@
   let gridFocusedSlot = 'main';
   let settingsDirty = false;
   let lastSettingsSignature = '';
+  let lastSettingsLocale = '';
+  let lastAboutSig = '';
+  let lastStageLayoutSig = '';
   let lastBoundsKey = '';
   let lastGridSubbarHtml = null;
   let lastViewportStageHtml = null;
-  const dashboardCardMarkup = new Map();
+  const dashboardCards = new Map();
+  let topbarCache = null;
   let boundsRafId = 0;
+  const streamUi = {
+    openOptions: new Set(),
+    cards: new Map(),
+    savingForms: new Set(),
+    logHtml: '',
+  };
 
   function loadStoredJson(key, fallback) {
     try {
@@ -316,8 +329,11 @@
 
   function typeDisplayName(rawType) {
     if (!rawType) return '';
-    const s = String(rawType);
-    return s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+    const code = String(rawType).toLowerCase();
+    const key = `type.${code}`;
+    const localized = t(key);
+    if (localized !== key) return localized;
+    return code.charAt(0).toUpperCase() + code.slice(1);
   }
 
   function slotDisplayName(slotId) {
@@ -370,11 +386,17 @@
         }
       });
     });
-    // Localize FPS select options
+    // Localize FPS and stream-limit select options
     const fpsSelect = document.getElementById('farm-fps-cap');
     if (fpsSelect) {
       Array.from(fpsSelect.options).forEach((opt) => {
         opt.textContent = t('settings.fpsOption', { fps: opt.value });
+      });
+    }
+    const maxTotalSelect = document.getElementById('streams-max-total');
+    if (maxTotalSelect) {
+      Array.from(maxTotalSelect.options).forEach((opt) => {
+        opt.textContent = opt.value === '0' ? t('streams.maxTotalNoLimit') : formatInt(opt.value);
       });
     }
   }
@@ -503,89 +525,198 @@
     return null;
   }
 
+  function setElText(el, text) {
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+
+  function setElTitle(el, title) {
+    if (el && el.title !== title) el.title = title;
+  }
+
+  function setElAttr(el, attr, value) {
+    if (el && el.getAttribute(attr) !== value) el.setAttribute(attr, value);
+  }
+
+  function getTopbarCache() {
+    if (topbarCache) return topbarCache;
+    const navButtons = [...document.querySelectorAll('#topbar-nav [data-view]')];
+    const slotRefs = Object.fromEntries(ACCOUNT_IDS.map((slotId) => [
+      slotId,
+      {
+        labels: [...document.querySelectorAll(`[data-slot-label="${slotId}"]`)],
+        dots: [...document.querySelectorAll(`[data-nav-dot="${slotId}"]`)],
+        tabBtn: document.querySelector(`[data-slot-tab="${slotId}"]`),
+      },
+    ]));
+    topbarCache = {
+      viewName: document.getElementById('view-name'),
+      clientVersion: document.getElementById('client-version'),
+      clientEdition: document.getElementById('client-edition'),
+      navButtons,
+      slotRefs,
+      quickWrap: document.getElementById('slot-quick-actions'),
+      reloadBtn: document.getElementById('quick-reload'),
+      muteBtn: document.getElementById('quick-mute'),
+      muteIcon: document.getElementById('quick-mute-icon'),
+      hibBtn: document.getElementById('quick-hibernate'),
+      streamsDot: document.getElementById('streams-nav-dot'),
+      scoutToggle: document.getElementById('toggle-scout-drawer'),
+    };
+    return topbarCache;
+  }
+
   function renderTopbar() {
     if (!appState) return;
+    const refs = getTopbarCache();
     const viewMode = appState.viewMode || 'dashboard';
     const currentName = ACCOUNT_IDS.includes(viewMode) ? slotDisplayName(viewMode) : t(`nav.${viewMode}`);
-    document.getElementById('view-name').textContent = currentName;
-    document.getElementById('client-version').textContent = isBrowserPreview ? '' : `v${appState.version}`;
-    document.getElementById('client-edition').textContent = isBrowserPreview ? t('station.preview') : 'Field Station';
+    setElText(refs.viewName, currentName);
+    setElText(refs.clientVersion, isBrowserPreview ? '' : `v${appState.version}`);
+    setElText(refs.clientEdition, isBrowserPreview ? t('station.preview') : 'Field Station');
 
-    // Nav tabs active state + labels + status dots + tooltips
-    document.querySelectorAll('#topbar-nav [data-view]').forEach((btn) => {
+    for (const btn of refs.navButtons) {
       const isActive = btn.dataset.view === viewMode;
       btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-current', isActive ? 'page' : 'false');
-    });
+      setElAttr(btn, 'aria-current', isActive ? 'page' : 'false');
+    }
 
     for (const slotId of ACCOUNT_IDS) {
       const slot = appState.slots?.[slotId];
       const name = slotDisplayName(slotId);
-      document.querySelectorAll(`[data-slot-label="${slotId}"]`).forEach((el) => {
-        el.textContent = name;
-      });
-      document.querySelectorAll(`[data-nav-dot="${slotId}"]`).forEach((dot) => {
-        dot.className = `status-dot ${slot?.status || 'hibernated'}`;
-      });
-      const tabBtn = document.querySelector(`[data-slot-tab="${slotId}"]`);
-      if (tabBtn) {
-        tabBtn.title = slotSubtitleTooltip(slotId);
-        tabBtn.setAttribute('aria-label', name);
+      const sRef = refs.slotRefs[slotId];
+      for (const el of sRef.labels) setElText(el, name);
+      const dotClass = `status-dot ${slot?.status || 'hibernated'}`;
+      for (const dot of sRef.dots) {
+        if (dot.className !== dotClass) dot.className = dotClass;
+      }
+      if (sRef.tabBtn) {
+        setElTitle(sRef.tabBtn, slotSubtitleTooltip(slotId));
+        setElAttr(sRef.tabBtn, 'aria-label', name);
       }
     }
 
-    // Quick slot actions
-    const quickWrap = document.getElementById('slot-quick-actions');
     const targetId = currentQuickTargetSlot();
-    if (quickWrap) {
+    if (refs.quickWrap) {
       if (!targetId) {
-        quickWrap.hidden = true;
+        if (!refs.quickWrap.hidden) refs.quickWrap.hidden = true;
       } else {
-        quickWrap.hidden = false;
+        if (refs.quickWrap.hidden) refs.quickWrap.hidden = false;
         const slot = appState.slots?.[targetId];
         const slotName = slotDisplayName(targetId);
         const isHibernated = !slot || slot.status === 'hibernated';
 
-        const reloadBtn = document.getElementById('quick-reload');
-        const muteBtn = document.getElementById('quick-mute');
-        const muteIcon = document.getElementById('quick-mute-icon');
-        const hibBtn = document.getElementById('quick-hibernate');
-
-        if (reloadBtn) {
-          reloadBtn.disabled = isHibernated;
-          reloadBtn.title = `${t('topbar.reload')} — ${slotName}`;
-          reloadBtn.setAttribute('aria-label', reloadBtn.title);
+        if (refs.reloadBtn) {
+          if (refs.reloadBtn.disabled !== isHibernated) refs.reloadBtn.disabled = isHibernated;
+          const reloadTitle = `${t('topbar.reload')} — ${slotName}`;
+          setElTitle(refs.reloadBtn, reloadTitle);
+          setElAttr(refs.reloadBtn, 'aria-label', reloadTitle);
         }
-        if (muteBtn && muteIcon) {
+        if (refs.muteBtn && refs.muteIcon) {
           const muted = Boolean(slot?.muted);
-          if (muteIcon.dataset.muted !== String(muted)) {
-            muteIcon.innerHTML = stationGlyph(muted ? 'muted' : 'sound');
-            muteIcon.dataset.muted = String(muted);
+          if (refs.muteIcon.dataset.muted !== String(muted)) {
+            refs.muteIcon.innerHTML = stationGlyph(muted ? 'muted' : 'sound');
+            refs.muteIcon.dataset.muted = String(muted);
           }
           const muteText = `${muted ? t('topbar.unmute') : t('topbar.mute')} — ${slotName}`;
-          muteBtn.title = muteText;
-          muteBtn.setAttribute('aria-label', muteText);
+          setElTitle(refs.muteBtn, muteText);
+          setElAttr(refs.muteBtn, 'aria-label', muteText);
         }
-        if (hibBtn) {
+        if (refs.hibBtn) {
           const actionText = isHibernated ? t('topbar.start') : t('topbar.hibernate');
-          hibBtn.textContent = viewMode === 'grid' ? `${actionText}: ${slotName}` : actionText;
-          hibBtn.title = `${actionText} — ${slotName}`;
+          setElText(refs.hibBtn, viewMode === 'grid' ? `${actionText}: ${slotName}` : actionText);
+          setElTitle(refs.hibBtn, `${actionText} — ${slotName}`);
         }
       }
     }
 
-    // Route Scout drawer toggle state
-    const scoutToggle = document.getElementById('toggle-scout-drawer');
-    if (scoutToggle) {
-      scoutToggle.setAttribute('aria-expanded', String(scoutUi.open));
-      scoutToggle.classList.toggle('active', scoutUi.open);
+    if (refs.streamsDot) {
+      const farm = appState.streamFarm;
+      const dotClass = `status-dot ${farm?.watching ? 'running' : (farm?.enabledCount ? 'loading' : '')}`.trim();
+      if (refs.streamsDot.className !== dotClass) refs.streamsDot.className = dotClass;
     }
+    if (refs.scoutToggle) {
+      setElAttr(refs.scoutToggle, 'aria-expanded', String(scoutUi.open));
+      refs.scoutToggle.classList.toggle('active', scoutUi.open);
+    }
+  }
+
+  function ensureDashboardCard(cardsHost, slotId) {
+    let ref = dashboardCards.get(slotId);
+    if (ref && ref.card.parentNode === cardsHost) return ref;
+    const card = document.createElement('article');
+    card.className = 'account-card';
+    card.dataset.cardSlot = slotId;
+    card.innerHTML = `<div class="account-identity">
+        <span class="portrait">${slotIconHtml(slotId)}</span>
+        <div class="account-name"><span class="micro"></span><h3></h3></div>
+        <span class="status-badge"><span class="status-dot" aria-hidden="true"></span><span class="status-text"></span></span>
+      </div>
+      <div class="card-readout"><span class="telemetry">${stationGlyph('activity')}<span></span></span><span class="slot-ram">${stationGlyph('memory')}<span></span></span></div>
+      <span class="scout-slug-chip" hidden></span>
+      <details class="account-session-summary" hidden>
+        <summary class="session-summary-heading"><strong></strong><small></small>${stationGlyph('chevron')}</summary>
+        <div class="session-metrics">
+          <div class="session-metric"><span></span><strong></strong><small></small></div>
+          <div class="session-metric"><span></span><strong></strong><small></small></div>
+          <div class="session-metric"><span></span><strong></strong><small></small></div>
+          <div class="session-metric"><span></span><strong></strong><small></small></div>
+          <div class="session-metric"><span></span><strong></strong><small></small></div>
+        </div>
+      </details>
+      <div class="account-card-actions">
+        <button class="open-slot" type="button" data-view="${slotId}"><span></span> ${stationGlyph('open')}</button>
+        <button class="power-button" type="button" data-slot-id="${slotId}"><span class="power-glyph">${stationGlyph('play')}</span><span class="power-label"></span></button>
+        <div class="card-tools">
+          <button class="icon-btn" type="button" data-slot-action="toggle-mute" data-slot-id="${slotId}">${stationGlyph('sound')}</button>
+          <button class="icon-btn" type="button" data-slot-action="reload" data-slot-id="${slotId}">${stationGlyph('reload')}</button>
+          <button class="icon-btn" type="button" data-open-scout="${slotId}">${stationGlyph('scout')}</button>
+        </div>
+      </div>`;
+    cardsHost.append(card);
+    const detailsEl = card.querySelector('.account-session-summary');
+    const metricEls = [...card.querySelectorAll('.session-metric')].map((wrap) => ({
+      wrap,
+      labelEl: wrap.querySelector('span'),
+      valueEl: wrap.querySelector('strong'),
+      subEl: wrap.querySelector('small'),
+    }));
+    ref = {
+      card,
+      roleEl: card.querySelector('.account-name .micro'),
+      nameEl: card.querySelector('.account-name h3'),
+      badgeEl: card.querySelector('.status-badge'),
+      dotEl: card.querySelector('.status-badge .status-dot'),
+      statusTextEl: card.querySelector('.status-text'),
+      telemetryWrapEl: card.querySelector('.telemetry'),
+      telemetryTextEl: card.querySelector('.telemetry > span:last-child'),
+      ramTextEl: card.querySelector('.slot-ram > span:last-child'),
+      zoneChipEl: card.querySelector('.scout-slug-chip'),
+      detailsEl,
+      summaryTitleEl: detailsEl.querySelector('summary strong'),
+      elapsedEl: detailsEl.querySelector('summary small'),
+      metricEls,
+      openBtn: card.querySelector('.open-slot'),
+      openLabelEl: card.querySelector('.open-slot > span:first-child'),
+      powerBtn: card.querySelector('.power-button'),
+      powerGlyphEl: card.querySelector('.power-glyph'),
+      powerLabelEl: card.querySelector('.power-label'),
+      muteBtn: card.querySelector('[data-slot-action="toggle-mute"]'),
+      reloadBtn: card.querySelector('[data-slot-action="reload"]'),
+      scoutBtn: card.querySelector('[data-open-scout]'),
+      lastPowerHibernated: null,
+      lastMuted: null,
+    };
+    detailsEl.addEventListener('toggle', () => {
+      if (detailsEl.open) renderDashboard();
+    });
+    dashboardCards.set(slotId, ref);
+    return ref;
   }
 
   function renderDashboard() {
     if (!appState) return;
     const slots = appState.slots || {};
-    const mem = appState.memory || { totalMB: 0, sharedMB: 0, bySlot: {} };
+    const mem = appState.memory || { totalMB: 0, sharedMB: 0, streamsMB: 0, bySlot: {} };
     const cfg = appState.config || {};
 
     let activeCount = 0;
@@ -601,45 +732,47 @@
 
     const activeEl = document.getElementById('summary-active-sessions');
     const activeSub = document.getElementById('summary-active-sub');
-    if (activeEl) activeEl.textContent = `${activeCount} / 4`;
-    if (activeSub) {
-      activeSub.textContent = t('dashboard.summaryActiveSub', {
-        running: activeCount,
-        hibernated: hibernatedCount,
-      });
-    }
+    setElText(activeEl, `${activeCount} / 4`);
+    setElText(activeSub, t('dashboard.summaryActiveSub', {
+      running: activeCount,
+      hibernated: hibernatedCount,
+    }));
 
     const ramEl = document.getElementById('summary-total-ram');
     const ramSub = document.getElementById('summary-ram-sub');
+    const streamsMB = Number(mem.streamsMB) || 0;
     if (ramEl) {
-      ramEl.textContent = `${formatInt(mem.totalMB || 0)} MB`;
-      ramEl.title = t('topbar.ramTooltip', {
+      setElText(ramEl, `${formatInt(mem.totalMB || 0)} MB`);
+      const tooltipKey = streamsMB > 0 ? 'topbar.ramTooltipStreams' : 'topbar.ramTooltip';
+      setElTitle(ramEl, t(tooltipKey, {
         total: formatInt(mem.totalMB || 0),
         shared: formatInt(mem.sharedMB || 0),
+        streams: formatInt(streamsMB),
         slots: ACCOUNT_IDS.map(id => `${slotDisplayName(id)}: ${formatInt(mem.bySlot?.[id] || 0)} MB`).join(', '),
-      });
+      }));
     }
     if (ramSub) {
-      ramSub.textContent = t('dashboard.summaryRamSub', {
+      const subKey = streamsMB > 0 ? 'dashboard.summaryRamSubStreams' : 'dashboard.summaryRamSub';
+      setElText(ramSub, t(subKey, {
         shared: formatInt(mem.sharedMB || 0),
         views: formatInt(viewsMB),
-      });
+        streams: formatInt(streamsMB),
+      }));
     }
 
     const perfEl = document.getElementById('summary-perf-mode');
     const perfSub = document.getElementById('summary-perf-sub');
     const lowRam = cfg.lowRamMode !== false;
-    if (perfEl) perfEl.textContent = lowRam ? t('dashboard.perfLowRam') : t('dashboard.perfFull');
-    if (perfSub) {
-      perfSub.textContent = lowRam
-        ? t('dashboard.perfSubLow', { fps: cfg.farmFpsCap || 15 })
-        : t('dashboard.perfSubFull');
-    }
+    setElText(perfEl, lowRam ? t('dashboard.perfLowRam') : t('dashboard.perfFull'));
+    setElText(perfSub, lowRam
+      ? t('dashboard.perfSubLow', { fps: cfg.farmFpsCap || 15 })
+      : t('dashboard.perfSubFull'));
 
     const cardsHost = document.getElementById('dashboard-accounts');
     if (!cardsHost) return;
 
     for (const slotId of ACCOUNT_IDS) {
+      const ref = ensureDashboardCard(cardsHost, slotId);
       const slot = slots[slotId] || { id: slotId, status: 'hibernated', muted: false };
       const name = slotDisplayName(slotId);
       const role = slotId === 'main' ? t('account.roleMain') : t('account.roleFarm');
@@ -667,102 +800,110 @@
         telemetryText = t(isHibernated ? 'station.noSession' : 'dashboard.telemetryWaiting');
       }
 
-      const scoutChip = synced && slot.currentZone
-        ? `<span class="scout-slug-chip">${escapeHtml(t('dashboard.zoneChip', { zone: slot.currentZone }))}</span>`
-        : '';
+      setElText(ref.roleEl, role);
+      setElText(ref.nameEl, name);
+      const badgeClass = `status-badge ${status}`;
+      if (ref.badgeEl.className !== badgeClass) ref.badgeEl.className = badgeClass;
+      const dotClass = `status-dot ${status}`;
+      if (ref.dotEl.className !== dotClass) ref.dotEl.className = dotClass;
+      setElText(ref.statusTextEl, statusLabel(status));
+
+      const telClass = `telemetry${synced ? ' synced' : ''}`;
+      if (ref.telemetryWrapEl.className !== telClass) ref.telemetryWrapEl.className = telClass;
+      setElText(ref.telemetryTextEl, telemetryText);
+      setElText(ref.ramTextEl, ramText);
+
+      if (synced && slot.currentZone) {
+        ref.zoneChipEl.hidden = false;
+        setElText(ref.zoneChipEl, t('dashboard.zoneChip', { zone: slot.currentZone }));
+      } else {
+        ref.zoneChipEl.hidden = true;
+      }
 
       const summary = slot.sessionSummary;
-      const sessionSummaryHtml = summary
-        ? (() => {
-            const trainerEta = formatLevelEta(
-              slot.trainerXp,
-              slot.trainerXpToNextLevel,
-              summary.rates?.trainerXp,
-              Number(slot.trainerLevel || 0) + 1,
-            );
-            const pokemonEta = slot.activePokemon
-              ? formatLevelEta(
-                  slot.activePokemon.xp,
-                  slot.activePokemon.xpToNextLevel,
-                  summary.rates?.pokemonXp,
-                  Number(slot.activePokemon.level || 0) + 1,
-                )
-              : t('dashboard.etaUnavailable');
-            const profit = summary.netProfit == null
-              ? '—'
-              : `${summary.netProfit < 0 ? '−' : ''}${formatInt(Math.abs(summary.netProfit))}`;
-            const spendText = summary.spendComplete
-              ? t('dashboard.profitBreakdown', {
-                  gold: formatInt(summary.gold),
-                  spend: formatInt(summary.spent),
-                })
-              : t('dashboard.profitIncomplete', {
-                  gold: formatInt(summary.gold),
-                  spend: formatInt(summary.spent),
-                });
-            const metric = (labelKey, value, sub, className = '') => `
-              <div class="session-metric${className ? ` ${className}` : ''}">
-                <span>${escapeHtml(t(labelKey))}</span>
-                <strong>${escapeHtml(value)}</strong>
-                <small>${escapeHtml(sub)}</small>
-              </div>`;
-            return `<details class="account-session-summary">
-              <summary class="session-summary-heading">
-                <strong>${escapeHtml(t('dashboard.sessionSummary'))}</strong>
-                <small>${escapeHtml(formatElapsed(summary.elapsedMs))}</small>
-                ${stationGlyph('chevron')}
-              </summary>
-              <div class="session-metrics">
-                ${metric('dashboard.trainerXp', formatCompact(summary.trainerXp), `${formatRate(summary.rates?.trainerXp)} · ${trainerEta}`)}
-                ${metric('dashboard.pokemonXp', formatCompact(summary.pokemonXp), `${formatRate(summary.rates?.pokemonXp)} · ${pokemonEta}`)}
-                ${metric('dashboard.netProfit', profit, spendText, summary.netProfit != null && summary.netProfit < 0 ? 'negative' : '')}
-                ${metric('dashboard.defeats', formatInt(summary.defeats), formatRate(summary.rates?.defeats, 1))}
-                ${metric('dashboard.captures', formatInt(summary.captures), formatRate(summary.rates?.captures, 1))}
-              </div>
-            </details>`;
-          })()
-        : '';
+      if (!summary) {
+        ref.detailsEl.hidden = true;
+      } else {
+        ref.detailsEl.hidden = false;
+        setElText(ref.summaryTitleEl, t('dashboard.sessionSummary'));
+        setElText(ref.elapsedEl, formatElapsed(summary.elapsedMs));
+        if (ref.detailsEl.open) {
+          const trainerEta = formatLevelEta(
+            slot.trainerXp,
+            slot.trainerXpToNextLevel,
+            summary.rates?.trainerXp,
+            Number(slot.trainerLevel || 0) + 1,
+          );
+          const pokemonEta = slot.activePokemon
+            ? formatLevelEta(
+                slot.activePokemon.xp,
+                slot.activePokemon.xpToNextLevel,
+                summary.rates?.pokemonXp,
+                Number(slot.activePokemon.level || 0) + 1,
+              )
+            : t('dashboard.etaUnavailable');
+          const profit = summary.netProfit == null
+            ? '—'
+            : `${summary.netProfit < 0 ? '−' : ''}${formatInt(Math.abs(summary.netProfit))}`;
+          const spendText = summary.spendComplete
+            ? t('dashboard.profitBreakdown', {
+                gold: formatInt(summary.gold),
+                spend: formatInt(summary.spent),
+              })
+            : t('dashboard.profitIncomplete', {
+                gold: formatInt(summary.gold),
+                spend: formatInt(summary.spent),
+              });
+          const captureCoverage = slot.autoCapture?.bodies
+            ? ` · ${t('dashboard.autoCaptureCoverage', {
+                thrown: formatInt(slot.autoCapture.thrown),
+                bodies: formatInt(slot.autoCapture.bodies),
+              })}`
+            : '';
+          const rows = [
+            ['dashboard.trainerXp', formatCompact(summary.trainerXp), `${formatRate(summary.rates?.trainerXp)} · ${trainerEta}`, false],
+            ['dashboard.pokemonXp', formatCompact(summary.pokemonXp), `${formatRate(summary.rates?.pokemonXp)} · ${pokemonEta}`, false],
+            ['dashboard.netProfit', profit, spendText, summary.netProfit != null && summary.netProfit < 0],
+            ['dashboard.defeats', formatInt(summary.defeats), formatRate(summary.rates?.defeats, 1), false],
+            ['dashboard.captures', formatInt(summary.captures), `${formatRate(summary.rates?.captures, 1)}${captureCoverage}`, false],
+          ];
+          rows.forEach(([labelKey, value, sub, isNegative], idx) => {
+            const m = ref.metricEls[idx];
+            setElText(m.labelEl, t(labelKey));
+            setElText(m.valueEl, value);
+            setElText(m.subEl, sub);
+            m.wrap.classList.toggle('negative', Boolean(isNegative));
+          });
+        }
+      }
 
+      setElText(ref.openLabelEl, t('dashboard.openTab'));
       const powerAction = isHibernated ? 'start' : 'hibernate';
       const powerLabel = isHibernated ? t('topbar.start') : t('topbar.hibernate');
-      const muteLabel = slot.muted ? t('topbar.unmute') : t('topbar.mute');
-
-      const toolButton = (action, icon, label, disabled = false) => {
-        const title = escapeHtml(`${label} · ${name}`);
-        return `<button class="icon-btn" type="button" data-slot-action="${action}" data-slot-id="${slotId}" title="${title}" aria-label="${title}"${disabled ? ' disabled' : ''}>${stationGlyph(icon)}</button>`;
-      };
-      const scoutLabel = escapeHtml(`${t('scout.title')} · ${name}`);
-      const inner = `<div class="account-identity">
-          <span class="portrait">${slotIconHtml(slotId)}</span>
-          <div class="account-name"><span class="micro">${escapeHtml(role)}</span><h3>${escapeHtml(name)}</h3></div>
-          <span class="status-badge ${status}"><span class="status-dot ${status}" aria-hidden="true"></span>${escapeHtml(statusLabel(status))}</span>
-        </div>
-        <div class="card-readout"><span class="telemetry${synced ? ' synced' : ''}">${stationGlyph('activity')}<span>${escapeHtml(telemetryText)}</span></span><span class="slot-ram">${stationGlyph('memory')}${escapeHtml(ramText)}</span></div>
-        ${scoutChip}${sessionSummaryHtml}
-        <div class="account-card-actions">
-          <button class="open-slot" type="button" data-view="${slotId}">${escapeHtml(t('dashboard.openTab'))} ${stationGlyph('open')}</button>
-          <button class="power-button" type="button" data-slot-action="${powerAction}" data-slot-id="${slotId}">${stationGlyph(isHibernated ? 'play' : 'moon')}${escapeHtml(powerLabel)}</button>
-          <div class="card-tools">
-            ${toolButton('toggle-mute', slot.muted ? 'muted' : 'sound', muteLabel)}
-            ${toolButton('reload', 'reload', t('topbar.reload'), isHibernated)}
-            <button class="icon-btn" type="button" data-open-scout="${slotId}" title="${scoutLabel}" aria-label="${scoutLabel}">${stationGlyph('scout')}</button>
-          </div>
-        </div>`;
-      if (dashboardCardMarkup.get(slotId) === inner) continue;
-      let card = cardsHost.querySelector(`[data-card-slot="${slotId}"]`);
-      if (!card) {
-        card = document.createElement('article');
-        card.className = 'account-card';
-        card.dataset.cardSlot = slotId;
-        cardsHost.append(card);
+      if (ref.powerBtn.dataset.slotAction !== powerAction) ref.powerBtn.dataset.slotAction = powerAction;
+      if (ref.lastPowerHibernated !== isHibernated) {
+        ref.powerGlyphEl.innerHTML = stationGlyph(isHibernated ? 'play' : 'moon');
+        ref.lastPowerHibernated = isHibernated;
       }
-      const expanded = card.querySelector('details')?.open;
-      const controls = 'button, summary';
-      const focusIndex = [...card.querySelectorAll(controls)].indexOf(document.activeElement);
-      card.innerHTML = inner;
-      if (expanded && card.querySelector('details')) card.querySelector('details').open = true;
-      if (focusIndex >= 0) card.querySelectorAll(controls)[focusIndex]?.focus({ preventScroll: true });
-      dashboardCardMarkup.set(slotId, inner);
+      setElText(ref.powerLabelEl, powerLabel);
+
+      const muted = Boolean(slot.muted);
+      const muteLabel = `${muted ? t('topbar.unmute') : t('topbar.mute')} · ${name}`;
+      if (ref.lastMuted !== muted) {
+        ref.muteBtn.innerHTML = stationGlyph(muted ? 'muted' : 'sound');
+        ref.lastMuted = muted;
+      }
+      setElTitle(ref.muteBtn, muteLabel);
+      setElAttr(ref.muteBtn, 'aria-label', muteLabel);
+
+      const reloadTitle = `${t('topbar.reload')} · ${name}`;
+      if (ref.reloadBtn.disabled !== isHibernated) ref.reloadBtn.disabled = isHibernated;
+      setElTitle(ref.reloadBtn, reloadTitle);
+      setElAttr(ref.reloadBtn, 'aria-label', reloadTitle);
+
+      const scoutLabel = `${t('scout.title')} · ${name}`;
+      setElTitle(ref.scoutBtn, scoutLabel);
+      setElAttr(ref.scoutBtn, 'aria-label', scoutLabel);
     }
   }
 
@@ -770,8 +911,45 @@
     if (!appState?.config) return;
     const cfg = appState.config;
     const sig = JSON.stringify([currentLocale, cfg]);
-    if (settingsDirty || sig === lastSettingsSignature) return;
+    const namesHost = document.getElementById('settings-account-names');
+    const partitionsHost = document.getElementById('settings-partitions');
+
+    const renderPartitions = () => {
+      if (!partitionsHost) return;
+      const desktopOnly = isBrowserPreview ? ` disabled title="${escapeHtml(t('station.desktopOnly'))}"` : '';
+      partitionsHost.innerHTML = ACCOUNT_IDS.map((slotId) => {
+        const name = slotDisplayName(slotId);
+        return `<div class="partition-item">
+          <span class="partition-name">${slotIconHtml(slotId)} ${escapeHtml(name)}</span>
+          <div class="partition-btns">
+            <button class="compact-btn secondary" type="button" data-open-path="${slotId}"${desktopOnly}>${escapeHtml(t('settings.partitionFolder'))}</button>
+            <button class="compact-btn secondary" type="button" data-slot-action="clear-cache" data-slot-id="${slotId}"${desktopOnly}>${escapeHtml(t('settings.clearCache'))}</button>
+          </div>
+        </div>`;
+      }).join('');
+    };
+
+    if (settingsDirty) {
+      if (lastSettingsLocale !== currentLocale) {
+        lastSettingsLocale = currentLocale;
+        if (namesHost) {
+          ACCOUNT_IDS.forEach((slotId, idx) => {
+            const roleText = slotId === 'main'
+              ? t('account.roleMain')
+              : `${t('account.roleFarm')} ${idx}`;
+            const labelEl = namesHost.querySelector(`input[data-account-name="${slotId}"]`)
+              ?.closest('.field-label')
+              ?.querySelector('.name-field-role');
+            if (labelEl) setElText(labelEl, roleText);
+          });
+        }
+        renderPartitions();
+      }
+      return;
+    }
+    if (sig === lastSettingsSignature) return;
     lastSettingsSignature = sig;
+    lastSettingsLocale = currentLocale;
 
     const urlInput = document.getElementById('game-url');
     const autoStart = document.getElementById('auto-start-all');
@@ -794,7 +972,6 @@
       fpsSelect.value = val;
     }
 
-    const namesHost = document.getElementById('settings-account-names');
     if (namesHost) {
       namesHost.innerHTML = ACCOUNT_IDS.map((slotId, idx) => {
         const role = slotId === 'main'
@@ -802,29 +979,18 @@
           : `${t('account.roleFarm')} ${idx}`;
         const val = slotDisplayName(slotId);
         return `<label class="field-label">
-          <span class="name-field-head">${slotIconHtml(slotId)} ${escapeHtml(role)}</span>
+          <span class="name-field-head">${slotIconHtml(slotId)} <span class="name-field-role">${escapeHtml(role)}</span></span>
           <input type="text" maxlength="80" data-account-name="${slotId}" value="${escapeHtml(val)}">
         </label>`;
       }).join('');
     }
 
-    const desktopOnly = isBrowserPreview ? ` disabled title="${escapeHtml(t('station.desktopOnly'))}"` : '';
     const openData = document.getElementById('open-data-folder');
-    openData.disabled = isBrowserPreview;
-    openData.title = isBrowserPreview ? t('station.desktopOnly') : '';
-    const partitionsHost = document.getElementById('settings-partitions');
-    if (partitionsHost) {
-      partitionsHost.innerHTML = ACCOUNT_IDS.map((slotId) => {
-        const name = slotDisplayName(slotId);
-        return `<div class="partition-item">
-          <span class="partition-name">${slotIconHtml(slotId)} ${escapeHtml(name)}</span>
-          <div class="partition-btns">
-            <button class="compact-btn secondary" type="button" data-open-path="${slotId}"${desktopOnly}>${escapeHtml(t('settings.partitionFolder'))}</button>
-            <button class="compact-btn secondary" type="button" data-slot-action="clear-cache" data-slot-id="${slotId}"${desktopOnly}>${escapeHtml(t('settings.clearCache'))}</button>
-          </div>
-        </div>`;
-      }).join('');
+    if (openData) {
+      openData.disabled = isBrowserPreview;
+      openData.title = isBrowserPreview ? t('station.desktopOnly') : '';
     }
+    renderPartitions();
   }
 
   function buildStagePlaceholderHtml(slotId, isQuadrant) {
@@ -889,6 +1055,7 @@
   function renderStageAndPanels() {
     if (!appState) return;
     const viewMode = appState.viewMode || 'dashboard';
+    const clientApp = document.getElementById('client-app');
     const dashboardPanel = document.getElementById('dashboard-panel');
     const automationPanel = document.getElementById('automation-panel');
     const settingsPanel = document.getElementById('settings-panel');
@@ -897,15 +1064,32 @@
     const viewportStage = document.getElementById('viewport-stage');
 
     const isStage = STAGE_VIEWS.has(viewMode);
+    if (clientApp) clientApp.classList.toggle('stage-active', isStage);
+    const streamsPanel = document.getElementById('streams-panel');
     if (dashboardPanel) dashboardPanel.hidden = viewMode !== 'dashboard';
     if (automationPanel) automationPanel.hidden = viewMode !== 'automation';
+    if (streamsPanel) streamsPanel.hidden = viewMode !== 'streams';
     if (settingsPanel) settingsPanel.hidden = viewMode !== 'settings';
     if (stageView) stageView.hidden = !isStage;
     if (viewMode === 'automation') renderAutomationPanel();
 
     if (!isStage) {
       if (gridSubbar) gridSubbar.hidden = true;
-      scheduleViewportBoundsSync();
+      const layoutSig = `non-stage:${viewMode}`;
+      if (layoutSig !== lastStageLayoutSig) {
+        lastStageLayoutSig = layoutSig;
+        scheduleViewportBoundsSync();
+      }
+      return;
+    }
+
+    if (viewMode === 'stream') {
+      renderStreamViewerStage(gridSubbar, viewportStage);
+      const layoutSig = `stream:${lastGridSubbarHtml}:${lastViewportStageHtml}`;
+      if (layoutSig !== lastStageLayoutSig) {
+        lastStageLayoutSig = layoutSig;
+        scheduleViewportBoundsSync();
+      }
       return;
     }
 
@@ -930,7 +1114,7 @@
         </div>
         <div class="grid-subbar-actions">
           <button class="grid-mini-btn" type="button" id="grid-start-all">${escapeHtml(t('dashboard.startAll'))}</button>
-          <button class="grid-mini-btn" type="button" id="grid-hibernate-farms">${escapeHtml(t('topbar.hibernate'))} 1–3</button>
+          <button class="grid-mini-btn" type="button" id="grid-hibernate-farms">${escapeHtml(t('dashboard.hibernateFarms'))}</button>
         </div>`;
         if (html !== lastGridSubbarHtml) {
           gridSubbar.innerHTML = html;
@@ -950,7 +1134,11 @@
       }
     }
 
-    scheduleViewportBoundsSync();
+    const layoutSig = `${viewMode}:${Boolean(gridSubbar?.hidden)}:${lastGridSubbarHtml}:${lastViewportStageHtml}`;
+    if (layoutSig !== lastStageLayoutSig) {
+      lastStageLayoutSig = layoutSig;
+      scheduleViewportBoundsSync();
+    }
   }
 
   function renderAutomationPanel() {
@@ -967,10 +1155,14 @@
 
     if (accountSelect.value !== automationUi.slotId) accountSelect.value = automationUi.slotId;
     const preferences = automationUi.accounts[automationUi.slotId];
+    const streamAccount = appState?.streamFarm?.accounts?.[automationUi.slotId];
     document.querySelectorAll('#automation-panel [data-automation-option]').forEach((input) => {
       const key = input.dataset.automationOption;
       if (!AUTOMATION_OPTION_KEYS.includes(key)) return;
-      const checked = preferences[key] === true;
+      const platform = STREAM_AUTOMATION_OPTIONS[key];
+      const checked = platform
+        ? streamAccount?.[platform]?.prefs?.enabled === true
+        : preferences[key] === true;
       if (input.checked !== checked) input.checked = checked;
     });
   }
@@ -1071,38 +1263,6 @@
     }
   }
 
-  async function handleAutoHealToggle(slotId, input, enabled) {
-    input.disabled = true;
-    try {
-      const result = await client.setAutoHeal(slotId, enabled);
-      const acceptedStatuses = ['disabled', 'enabled', 'healing', 'resuming', 'queued', 'wrong-game'];
-      if (!result || !acceptedStatuses.includes(result.status)) {
-        showToast(t('error.requestFailed'), true);
-        return;
-      }
-
-      const nextEnabled = result.status === 'wrong-game'
-        ? false
-        : typeof result.enabled === 'boolean' ? result.enabled : enabled;
-      automationUi.accounts[slotId].autoHeal = nextEnabled;
-      persistAutomationPreferences();
-      if (result.status === 'wrong-game') {
-        showToast(t('automation.healErrorWrongGame'), true);
-      } else if (!nextEnabled) {
-        showToast(t('automation.healDisabled', { account: slotDisplayName(slotId) }));
-      } else if (result.status === 'queued') {
-        showToast(t('automation.healQueued', { account: slotDisplayName(slotId) }));
-      } else {
-        showToast(t('automation.healEnabled', { account: slotDisplayName(slotId) }));
-      }
-    } catch (error) {
-      showToast(error?.message || t('error.requestFailed'), true);
-    } finally {
-      input.disabled = false;
-      renderAutomationPanel();
-    }
-  }
-
   function clearWrongGameAutomationPreference(outcomes, preferenceKey) {
     const wrongGameSlots = outcomes
       .filter((outcome) => outcome.result?.status === 'wrong-game')
@@ -1127,27 +1287,6 @@
     const failedRequest = outcomes.find((outcome) => outcome.error);
     if (failedRequest) {
       showToast(failedRequest.error?.message || t('error.requestFailed'), true);
-    }
-  }
-
-  async function restoreAutoHealSettings() {
-    const enabledSlots = ACCOUNT_IDS.filter((slotId) => automationUi.accounts[slotId].autoHeal);
-    const outcomes = await Promise.all(enabledSlots.map(async (slotId) => {
-      try {
-        return { slotId, result: await client.setAutoHeal(slotId, true) };
-      } catch (error) {
-        return { slotId, error };
-      }
-    }));
-
-    clearWrongGameAutomationPreference(outcomes, 'autoHeal');
-    const failedRequest = outcomes.find((outcome) => outcome.error);
-    if (failedRequest) {
-      showToast(failedRequest.error?.message || t('error.requestFailed'), true);
-      return;
-    }
-    if (outcomes.some((outcome) => outcome.result?.status === 'wrong-game')) {
-      showToast(t('automation.healErrorWrongGame'), true);
     }
   }
 
@@ -1331,12 +1470,19 @@
     }
   }
 
-  function renderAboutMetadata() {
+  function renderAboutMetadata(force = false) {
     if (!appState) return;
-    const verEl = document.getElementById('about-version');
-    const dirEl = document.getElementById('about-data-directory');
-    if (verEl) verEl.textContent = isBrowserPreview ? t('station.preview') : (appState.version || '—');
-    if (dirEl) dirEl.textContent = appState.dataDirectory || '—';
+    const aboutDialog = document.getElementById('about-dialog');
+    if (!force && !aboutDialog?.open) return;
+    const versionText = isBrowserPreview ? t('station.preview') : (appState.version || '—');
+    const dirText = appState.dataDirectory || '—';
+    const sig = `${currentLocale}|${versionText}|${dirText}`;
+    if (!force && sig === lastAboutSig) return;
+    lastAboutSig = sig;
+    const verLabel = document.querySelector('#about-dialog [data-i18n="about.versionLabel"]');
+    if (verLabel) verLabel.hidden = isBrowserPreview;
+    setElText(document.getElementById('about-version'), versionText);
+    setElText(document.getElementById('about-data-directory'), dirText);
   }
 
   // ---- Route Scout Drawer --------------------------------------------------------------------
@@ -1511,9 +1657,9 @@
       badgesEl.hidden = true;
       return;
     }
-    const statNames = [['hp', 'HP'], ['atk', 'ATK'], ['def', 'DEF'], ['spAtk', 'SP.ATK'], ['spDef', 'SP.DEF'], ['speed', 'SPD']];
+    const statKeys = ['hp', 'atk', 'def', 'spAtk', 'spDef', 'speed'];
     statsEl.hidden = false;
-    statsEl.innerHTML = statNames.map(([key, label]) => `<div class="scout-stat-cell"><b>${label}</b><span>${escapeHtml(formatInt(partner.stats[key] || 0))}</span>${partner.ivs?.[key] != null ? `<i>IV ${escapeHtml(String(partner.ivs[key]))}</i>` : ''}</div>`).join('');
+    statsEl.innerHTML = statKeys.map((key) => `<div class="scout-stat-cell"><b>${escapeHtml(t(`scout.stat.${key}`))}</b><span>${escapeHtml(formatInt(partner.stats[key] || 0))}</span>${partner.ivs?.[key] != null ? `<i>IV ${escapeHtml(String(partner.ivs[key]))}</i>` : ''}</div>`).join('');
     const badges = [];
     if (report.bike) badges.push(`<span class="scout-mod-chip">${escapeHtml(t('scout.badgeBike', { name: report.bike.label, pct: Math.round(report.bike.speedBonus * 100) }))}</span>`);
     if (report.dailyElement) badges.push(`<span class="scout-mod-chip gold">${escapeHtml(t(report.underdogShield ? 'scout.badgeDayShield' : 'scout.badgeDay', { type: typeDisplayName(report.dailyElement) }))}</span>`);
@@ -1540,7 +1686,7 @@
     if (!route.defeatable) {
       return `<article class="scout-route-card${index === 0 ? ' top-route' : ''}">
         <div class="scout-route-rank">${index + 1}</div><div class="scout-route-content">
-          <div class="scout-route-heading">${routeEmblem()}<strong>${escapeHtml(route.title)}</strong><span>${escapeHtml(regionDisplayName(route.region))} · Lv ${escapeHtml(formatInt(route.level))}</span></div>
+          <div class="scout-route-heading">${routeEmblem()}<strong>${escapeHtml(route.title)}</strong><span>${escapeHtml(regionDisplayName(route.region))} · ${escapeHtml(t('scout.levelShort', { level: formatInt(route.level) }))}</span></div>
           <div class="scout-route-metrics"><span>${escapeHtml(t('scout.unbeatable'))}</span></div>
         </div></article>`;
     }
@@ -1550,7 +1696,7 @@
     const bounty = route.activeBounty ? `<span class="scout-bounty-chip">${escapeHtml(bountyBonusLabel(route.activeBounty.category))} ${'★'.repeat(route.activeBounty.stars)}</span>` : '';
     return `<article class="scout-route-card${index === 0 ? ' top-route' : ''}${!route.accessible ? ' locked-route' : ''}">
       <div class="scout-route-rank">${index + 1}</div><div class="scout-route-content">
-        <div class="scout-route-heading">${routeEmblem()}<strong>${escapeHtml(route.title)}</strong><span>${escapeHtml(regionDisplayName(route.region))} · Lv ${escapeHtml(formatInt(route.level))}</span></div>
+        <div class="scout-route-heading">${routeEmblem()}<strong>${escapeHtml(route.title)}</strong><span>${escapeHtml(regionDisplayName(route.region))} · ${escapeHtml(t('scout.levelShort', { level: formatInt(route.level) }))}</span></div>
         <div class="scout-route-metrics"><span class="scout-route-primary">${escapeHtml(primary)}</span>
           <span>${escapeHtml(t('scout.clearsRate', { val: formatSmallNumber(route.clearsPerHour) }))}</span>
           <span>${escapeHtml(t('scout.clearTime', { time: formatTtk(route.clearDurationSec) }))}</span>
@@ -1571,7 +1717,7 @@
     const routeCards = shown.map((route, index) => renderRouteCard(route, index, scoutUi.mode)).join('');
     const remaining = routes.length - shown.length;
     return `<article class="scout-featured-card"><div class="scout-featured-ribbon">${escapeHtml(t('scout.bestRouteRibbon'))}</div>
-      <div class="scout-featured-heading">${routeEmblem(true)}<div><div class="scout-featured-route-title">${escapeHtml(top.title)}</div><div class="scout-featured-meta">${escapeHtml(regionDisplayName(top.region))} · Lv ${escapeHtml(formatInt(top.level))}</div></div></div>
+      <div class="scout-featured-heading">${routeEmblem(true)}<div><div class="scout-featured-route-title">${escapeHtml(top.title)}</div><div class="scout-featured-meta">${escapeHtml(regionDisplayName(top.region))} · ${escapeHtml(t('scout.levelShort', { level: formatInt(top.level) }))}</div></div></div>
       <strong>${escapeHtml(metricText)}</strong><div class="scout-featured-sub">${escapeHtml(t('scout.clearsRate', { val: formatSmallNumber(top.clearsPerHour) }))} · ${escapeHtml(t('scout.partnerXpRate', { val: formatCompact(top.partnerXpPerHour) }))}</div></article>
       <div class="scout-route-list">${routeCards}</div>
       ${remaining > 0 ? `<button class="scout-show-more" id="scout-show-more" type="button">${escapeHtml(t('scout.showMore', { count: formatInt(remaining) }))}</button>` : ''}
@@ -1669,9 +1815,11 @@
       scoutUi.result = response;
       renderScoutHeaderAndControls();
       renderScoutResults();
-      if (!response?.ready && response?.reason === 'catalog-loading') scoutUi.catalogRetryTimer = setTimeout(() => {
-        if (scoutUi.open) runScoutCalculation();
-      }, 1200);
+      if (!response?.ready && response?.reason === 'catalog-loading' && !document.hidden) {
+        scoutUi.catalogRetryTimer = setTimeout(() => {
+          if (scoutUi.open && !document.hidden) runScoutCalculation();
+        }, 1200);
+      }
     } catch (error) {
       if (sequence !== scoutUi.reqSeq) return;
       scoutUi.loading = false;
@@ -1732,6 +1880,533 @@
     if (nextOpen) document.getElementById('scout-close')?.focus({ preventScroll: true });
     else document.getElementById('toggle-scout-drawer')?.focus({ preventScroll: true });
   }
+  // ---- Stream Farm --------------------------------------------------------------------------
+  function platformLabel(platform) {
+    return t(platform === 'kick' ? 'streams.platformKick' : 'streams.platformTwitch');
+  }
+
+  function bonusLabel(type) {
+    return t(`streams.bonus.${type}`);
+  }
+
+  function formatDurationShort(ms) {
+    const value = Math.max(0, Number(ms) || 0);
+    if (value < 60_000) return t('time.seconds', { value: formatInt(Math.ceil(value / 1000)) });
+    return formatElapsed(value);
+  }
+
+  function formatClock(timestamp) {
+    try {
+      return new Date(timestamp).toLocaleTimeString(currentLocale, { hour: '2-digit', minute: '2-digit' });
+    } catch {
+      return '';
+    }
+  }
+
+  function streamFailureText(detail) {
+    if (!detail) return '';
+    const key = `streams.fail.${detail}`;
+    const text = t(key);
+    return text === key ? String(detail) : text;
+  }
+
+  function streamStatusClass(status) {
+    if (status === 'watching') return 'running';
+    if (status === 'loading' || status === 'stalled' || status === 'waiting-game') return 'loading';
+    if (status === 'signed-out' || status === 'not-linked' || status === 'wrong-game' || status === 'crashed' || status === 'error') return 'failed';
+    return '';
+  }
+
+  function streamLogText(entry) {
+    const params = entry.params || {};
+    const values = {
+      ...params,
+      bonus: params.type ? bonusLabel(params.type) : '',
+      channel: params.channel || '',
+      cost: params.cost != null ? formatInt(params.cost) : '',
+      minutes: params.retryMinutes != null ? formatInt(params.retryMinutes) : '',
+      reason: streamFailureText(params.detail),
+      reasonText: params.reason ? t(`streams.stopReason.${params.reason}`) : '',
+    };
+    const key = `streams.log.${entry.code}`;
+    const text = t(key, values);
+    return text === key ? entry.code : text;
+  }
+
+  function renderStreamOptionsBody(slotId, platform, prefs) {
+    const enabledBonuses = prefs.bonuses || [];
+    const order = [...enabledBonuses, ...STREAM_BONUS_TYPES.filter((type) => !enabledBonuses.includes(type))];
+    const attrs = `data-slot-id="${slotId}" data-platform="${platform}"`;
+    const bonusRows = order.map((type, index) => {
+      const label = bonusLabel(type);
+      return `<li class="stream-bonus-row" data-bonus-row="${type}">
+        <label class="scout-check"><input type="checkbox" data-stream-bonus="${type}" ${attrs}${enabledBonuses.includes(type) ? ' checked' : ''}><span>${escapeHtml(label)}</span></label>
+        <button class="icon-btn" type="button" data-stream-action="bonus-up" data-bonus="${type}" ${attrs} title="${escapeHtml(t('streams.moveUp', { bonus: label }))}" aria-label="${escapeHtml(t('streams.moveUp', { bonus: label }))}"${index === 0 ? ' disabled' : ''}>${stationGlyph('up')}</button>
+      </li>`;
+    }).join('');
+    const number = (option, value, min, max) => `<input type="number" inputmode="numeric" min="${min}" max="${max}" step="1" value="${escapeHtml(value)}" data-stream-option="${option}" ${attrs}>`;
+    return `<label class="check-row"><span class="option-copy"><strong>${escapeHtml(t('streams.autoRedeem'))}</strong><small>${escapeHtml(t('streams.autoRedeemHint'))}</small></span><input class="switch" type="checkbox" data-stream-option="autoRedeem" ${attrs}${prefs.autoRedeem ? ' checked' : ''}></label>
+      <div class="stream-option-grid">
+        <div class="field-label"><span>${escapeHtml(t('streams.bonusOrder'))}</span><ol class="stream-bonus-order">${bonusRows}</ol></div>
+        <div class="stream-option-fields">
+          <label class="field-label"><span>${escapeHtml(t('streams.redeemMode'))}</span><select data-stream-option="redeemMode" ${attrs}>
+            ${['keep-active', 'stack'].map((mode) => `<option value="${mode}"${prefs.redeemMode === mode ? ' selected' : ''}>${escapeHtml(t(`streams.mode.${mode}`))}</option>`).join('')}
+          </select></label>
+          <label class="field-label"${prefs.redeemMode === 'stack' ? ' hidden' : ''}><span>${escapeHtml(t('streams.topUpMinutes'))}</span>${number('topUpMinutes', prefs.topUpMinutes, 1, 240)}</label>
+          <label class="field-label"${prefs.redeemMode === 'stack' ? '' : ' hidden'}><span>${escapeHtml(t('streams.maxStackHours'))}</span>${number('maxStackHours', prefs.maxStackHours, 1, 168)}</label>
+          <label class="field-label"><span>${escapeHtml(t('streams.reservePoints'))}</span>${number('reservePoints', prefs.reservePoints, 0, 10000000)}</label>
+          <label class="field-label"><span>${escapeHtml(t('streams.maxStreams'))}</span><select data-stream-option="maxStreams" ${attrs}>
+            ${[0, 1, 2, 3, 4, 6, 8, 12, 16, 24].map((count) => `<option value="${count}"${prefs.maxStreams === count ? ' selected' : ''}>${escapeHtml(count ? formatInt(count) : t('streams.maxStreamsAll'))}</option>`).join('')}
+          </select><small class="field-hint">${escapeHtml(t('streams.maxStreamsHint'))}</small></label>
+        </div>
+      </div>
+      <label class="scout-check stream-save-priority"><input type="checkbox" data-stream-option="saveForPriority" ${attrs}${prefs.saveForPriority ? ' checked' : ''}><span>${escapeHtml(t('streams.saveForPriority'))}</span></label>
+      <label class="field-label"><span>${escapeHtml(t('streams.preferredChannels'))}</span><input type="text" spellcheck="false" value="${escapeHtml((prefs.preferredChannels || []).join(', '))}" data-stream-option="preferredChannels" ${attrs}><small class="field-hint">${escapeHtml(t('streams.preferredHint'))}</small></label>`;
+  }
+
+  function ensureStreamAccountCard(host, slotId) {
+    let ref = streamUi.cards.get(slotId);
+    if (ref && ref.card.parentNode === host) return ref;
+    const card = document.createElement('article');
+    card.className = 'stream-account';
+    card.dataset.cardSlot = slotId;
+    card.dataset.streamCard = slotId;
+    const platformsHtml = STREAM_PLATFORMS.map((platform) => {
+      const key = `${slotId}:${platform}`;
+      const attrs = `data-slot-id="${slotId}" data-platform="${platform}"`;
+      const redeemButtons = STREAM_BONUS_TYPES.map((type) => (
+        `<button class="compact-btn" type="button" data-stream-action="redeem" data-bonus="${type}" ${attrs} hidden></button>`
+      )).join('');
+      return `<section class="stream-platform" data-stream-platform="${platform}">
+        <header class="stream-platform-head">
+          <h4>${stationGlyph(platform)}<span></span></h4>
+          <span class="status-badge"><span class="status-dot" aria-hidden="true"></span><span class="status-text"></span></span>
+          <label class="stream-enable"><span class="sr-only"></span><input class="switch" type="checkbox" data-stream-option="enabled" ${attrs}></label>
+        </header>
+        <div class="stream-platform-telemetry"></div>
+        <div class="stream-actions">
+          <button class="compact-btn" type="button" data-stream-action="viewer" ${attrs}>${stationGlyph('open')}<span></span></button>
+          <button class="icon-btn" type="button" data-stream-action="reload" ${attrs} hidden>${stationGlyph('reload')}</button>
+          <span class="stream-actions-spacer"></span>
+          ${redeemButtons}
+        </div>
+        <details class="stream-options" data-stream-options="${key}"${streamUi.openOptions.has(key) ? ' open' : ''}>
+          <summary class="session-summary-heading"><strong></strong>${stationGlyph('chevron')}</summary>
+          <div class="stream-options-body" data-stream-form="${key}"></div>
+        </details>
+      </section>`;
+    }).join('');
+    card.innerHTML = `<div class="account-identity">
+        <span class="portrait">${slotIconHtml(slotId)}</span>
+        <div class="account-name"><span class="micro"></span><h3></h3></div>
+        <span class="status-badge"><span class="status-dot" aria-hidden="true"></span><span class="status-text"></span></span>
+      </div>
+      <div class="stream-platforms">${platformsHtml}</div>`;
+    host.append(card);
+
+    const platforms = {};
+    for (const platform of STREAM_PLATFORMS) {
+      const sec = card.querySelector(`[data-stream-platform="${platform}"]`);
+      const redeemBtns = {};
+      for (const type of STREAM_BONUS_TYPES) {
+        redeemBtns[type] = sec.querySelector(`[data-stream-action="redeem"][data-bonus="${type}"]`);
+      }
+      platforms[platform] = {
+        section: sec,
+        titleEl: sec.querySelector('.stream-platform-head h4 > span:last-child'),
+        badgeEl: sec.querySelector('.status-badge'),
+        dotEl: sec.querySelector('.status-badge .status-dot'),
+        statusTextEl: sec.querySelector('.status-text'),
+        enableLabel: sec.querySelector('.stream-enable'),
+        enableSrText: sec.querySelector('.stream-enable .sr-only'),
+        enableInput: sec.querySelector('[data-stream-option="enabled"]'),
+        telemetryEl: sec.querySelector('.stream-platform-telemetry'),
+        viewerBtn: sec.querySelector('[data-stream-action="viewer"]'),
+        viewerLabelEl: sec.querySelector('[data-stream-action="viewer"] > span:last-child'),
+        reloadBtn: sec.querySelector('[data-stream-action="reload"]'),
+        redeemBtns,
+        optionsDetails: sec.querySelector('.stream-options'),
+        optionsSummaryEl: sec.querySelector('.stream-options summary strong'),
+        optionsBodyEl: sec.querySelector('.stream-options-body'),
+        telemetryHtml: null,
+        optionsSig: null,
+      };
+    }
+
+    ref = {
+      card,
+      roleEl: card.querySelector('.account-identity .micro'),
+      nameEl: card.querySelector('.account-identity h3'),
+      badgeEl: card.querySelector('.account-identity .status-badge'),
+      dotEl: card.querySelector('.account-identity .status-dot'),
+      statusTextEl: card.querySelector('.account-identity .status-text'),
+      platforms,
+    };
+    streamUi.cards.set(slotId, ref);
+    return ref;
+  }
+
+  function buildStreamTelemetryHtml(platform, data) {
+    const now = Date.now();
+    const prefs = data.prefs || {};
+    const status = data.status || 'disabled';
+    const linkLine = data.linked
+      ? t('streams.linkedAs', { login: data.login || '—' })
+      : !data.gameConnected
+        ? t('streams.gameOffline')
+        : data.available ? t('streams.notLinked') : t('streams.unavailable');
+
+    const rewards = new Map((data.rewards || []).map((reward) => [reward.type, reward]));
+    const bonusChips = STREAM_BONUS_TYPES.filter((type) => rewards.has(type) || Number(data.bonusUntil?.[type]) > now).map((type) => {
+      const until = Number(data.bonusUntil?.[type]) || 0;
+      const active = until > now;
+      const reward = rewards.get(type);
+      const label = `${bonusLabel(type)} +${formatInt(data.pct || 0)}%`;
+      return `<div class="stream-bonus${active ? ' active' : ''}">
+        <strong>${escapeHtml(label)}</strong>
+        <span>${escapeHtml(active ? t('streams.bonusActive', { time: formatDurationShort(until - now) }) : t('streams.bonusOff'))}</span>
+        ${reward ? `<small>${escapeHtml(t('streams.bonusCost', { cost: formatInt(reward.cost), minutes: formatInt(data.minutes || 60) }))}</small>` : ''}
+      </div>`;
+    }).join('');
+
+    const streams = data.streams || [];
+    const streamRows = streams.map((stream) => {
+      const quality = stream.quality?.height
+        ? t('streams.quality', { height: stream.quality.height })
+        : (stream.rendition?.height ? t('streams.quality', { height: stream.rendition.height }) : '—');
+      const balance = stream.balance != null ? t('streams.balance', { points: formatInt(stream.balance) }) : t('streams.balanceUnknown');
+      const meta = [
+        quality,
+        stream.earned ? t('streams.earned', { points: formatInt(stream.earned) }) : '',
+        stream.chests ? t('streams.chests', { count: formatInt(stream.chests) }) : '',
+        stream.watchingSince ? t('streams.watchingSince', { time: formatDurationShort(now - stream.watchingSince) }) : '',
+      ].filter(Boolean).join(' · ');
+      const cheapest = STREAM_BONUS_TYPES
+        .map((type) => ({ type, count: stream.affordable?.[type] || 0 }))
+        .filter((entry) => entry.count > 0 && (prefs.bonuses || []).includes(entry.type))[0];
+      const streamStatusKey = `streams.status.${stream.status}`;
+      const streamStatusText = t(streamStatusKey);
+      return `<li class="stream-row">
+        <span class="status-dot ${streamStatusClass(stream.status)}" aria-hidden="true"></span>
+        <div class="stream-row-main">
+          <strong>${escapeHtml(stream.name || stream.login)}</strong>
+          <small>${escapeHtml(`${streamStatusText !== streamStatusKey ? streamStatusText : stream.status} · ${meta}`)}</small>
+          ${cheapest ? `<small class="stream-affordable">${escapeHtml(t('streams.affordable', { count: formatInt(cheapest.count), bonus: bonusLabel(cheapest.type) }))}</small>` : ''}
+        </div>
+        <span class="stream-balance">${escapeHtml(balance)}</span>
+      </li>`;
+    }).join('');
+
+    const liveCount = (data.liveChannels || []).length;
+    const liveChips = data.linked && liveCount
+      ? `<div class="stream-live-list" aria-label="${escapeHtml(t('streams.liveList'))}">${(data.liveChannels || []).map((channel) => (
+        `<span class="stream-live-chip${channel.watched ? ' watched' : ''}" title="${escapeHtml(t(channel.watched ? 'streams.chipWatched' : 'streams.chipWaiting', { viewers: formatInt(channel.viewers) }))}"><span class="status-dot ${channel.watched ? 'running' : ''}" aria-hidden="true"></span>${escapeHtml(channel.name || channel.login)}</span>`
+      )).join('')}</div>`
+      : '';
+    const emptyText = prefs.enabled
+      ? (status === 'no-live' || status === 'waiting-game' ? t(`streams.status.${status}`) : t('streams.noStreams'))
+      : '';
+    const notes = [];
+    if (data.limited) {
+      notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.limited', { watching: formatInt(streams.length), live: formatInt(data.wanted || liveCount) }))}</p>`);
+    }
+    if (data.pending) notes.push(`<p class="stream-note">${escapeHtml(t('streams.pending', { bonus: bonusLabel(data.pending.type), channel: data.pending.channel }))}</p>`);
+    if (data.blockedUntil) {
+      notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.blocked', { time: formatClock(data.blockedUntil), reason: streamFailureText(data.lastFailure?.detail) }))}</p>`);
+    }
+
+    return `<p class="stream-link${data.linked ? ' linked' : ''}">${escapeHtml(linkLine)}${data.linked && data.gameConnected ? ` · ${escapeHtml(t('streams.liveChannels', { count: formatInt(liveCount) }))}` : ''}</p>
+      ${bonusChips ? `<div class="stream-bonuses">${bonusChips}</div>` : ''}
+      ${liveChips}
+      ${streamRows ? `<ul class="stream-rows">${streamRows}</ul>` : (emptyText ? `<p class="stream-empty">${escapeHtml(emptyText)}</p>` : '')}
+      ${notes.join('')}`;
+  }
+
+  function updateStreamPlatform(slotId, platform, pRef, data) {
+    const key = `${slotId}:${platform}`;
+    const prefs = data.prefs || {};
+    const status = data.status || 'disabled';
+    const statusClass = streamStatusClass(status);
+    const streams = data.streams || [];
+    const rewards = new Map((data.rewards || []).map((reward) => [reward.type, reward]));
+
+    setElText(pRef.titleEl, platformLabel(platform));
+    const badgeClass = `status-badge ${statusClass}`.trim();
+    if (pRef.badgeEl.className !== badgeClass) pRef.badgeEl.className = badgeClass;
+    const dotClass = `status-dot ${statusClass}`.trim();
+    if (pRef.dotEl.className !== dotClass) pRef.dotEl.className = dotClass;
+    setElText(pRef.statusTextEl, t(`streams.status.${status}`));
+
+    setElTitle(pRef.enableLabel, t('streams.enable'));
+    setElText(pRef.enableSrText, `${t('streams.enable')} · ${platformLabel(platform)}`);
+    if (document.activeElement !== pRef.enableInput && pRef.enableInput.checked !== Boolean(prefs.enabled)) {
+      pRef.enableInput.checked = Boolean(prefs.enabled);
+    }
+
+    const telemetryHtml = buildStreamTelemetryHtml(platform, data);
+    if (pRef.telemetryHtml !== telemetryHtml) {
+      const prevRows = pRef.telemetryEl.querySelector('.stream-rows');
+      const prevScroll = prevRows ? prevRows.scrollTop : 0;
+      pRef.telemetryEl.innerHTML = telemetryHtml;
+      pRef.telemetryHtml = telemetryHtml;
+      if (prevScroll > 0) {
+        const nextRows = pRef.telemetryEl.querySelector('.stream-rows');
+        if (nextRows) nextRows.scrollTop = prevScroll;
+      }
+    }
+
+    setElText(pRef.viewerLabelEl, t('streams.showStream'));
+    pRef.reloadBtn.hidden = streams.length === 0;
+    const reloadTitle = t('streams.reload');
+    setElTitle(pRef.reloadBtn, reloadTitle);
+    setElAttr(pRef.reloadBtn, 'aria-label', `${reloadTitle} · ${platformLabel(platform)}`);
+
+    const busy = Boolean(data.busy || data.pending);
+    for (const type of STREAM_BONUS_TYPES) {
+      const btn = pRef.redeemBtns[type];
+      const hasReward = rewards.has(type);
+      btn.hidden = !hasReward;
+      if (hasReward) {
+        setElText(btn, t('streams.redeem', { bonus: bonusLabel(type) }));
+        btn.disabled = busy || !streams.length;
+      }
+    }
+
+    setElText(pRef.optionsSummaryEl, t('streams.redeemOptions'));
+    const shouldOpen = streamUi.openOptions.has(key);
+    if (pRef.optionsDetails.open !== shouldOpen) pRef.optionsDetails.open = shouldOpen;
+
+    const optionsSig = JSON.stringify([currentLocale, prefs]);
+    const isEditing = pRef.optionsBodyEl.contains(document.activeElement) &&
+      document.activeElement.matches('input[type="number"], input[type="text"], select');
+    if (pRef.optionsSig !== optionsSig && !isEditing && !streamUi.savingForms.has(key)) {
+      pRef.optionsBodyEl.innerHTML = renderStreamOptionsBody(slotId, platform, prefs);
+      pRef.optionsSig = optionsSig;
+    }
+  }
+
+  function renderStreamFarm() {
+    const farm = appState?.streamFarm;
+    const host = document.getElementById('stream-accounts');
+    if (!farm || !host) return;
+
+    let earned = 0;
+    let chests = 0;
+    let redemptions = 0;
+    let watchMs = 0;
+    for (const slotId of ACCOUNT_IDS) {
+      for (const platform of STREAM_PLATFORMS) {
+        const totals = farm.accounts?.[slotId]?.[platform]?.totals || {};
+        earned += Number(totals.earned) || 0;
+        chests += Number(totals.chests) || 0;
+        redemptions += Number(totals.redemptions) || 0;
+        watchMs += Number(totals.watchMs) || 0;
+      }
+    }
+    setElText(document.getElementById('streams-summary-watching'), formatInt(farm.watching || 0));
+    setElText(document.getElementById('streams-summary-watching-sub'), t('streams.summaryWatchingSub', {
+      enabled: formatInt(farm.enabledCount || 0),
+      open: formatInt(farm.openStreams || 0),
+    }));
+    setElText(document.getElementById('streams-summary-points'), formatCompact(earned));
+    setElText(document.getElementById('streams-summary-points-sub'), t('streams.summaryPointsSub', {
+      chests: formatInt(chests),
+      hours: formatElapsed(watchMs),
+    }));
+    setElText(document.getElementById('streams-summary-redeemed'), formatInt(redemptions));
+    setElText(document.getElementById('streams-summary-redeemed-sub'), t('streams.summaryRedeemedSub', {
+      mb: formatInt(appState?.memory?.streamsMB || 0),
+    }));
+    const hideChat = document.getElementById('streams-hide-chat');
+    if (hideChat && document.activeElement !== hideChat) hideChat.checked = farm.hideChat !== false;
+    const totalLimit = document.getElementById('streams-max-total');
+    if (totalLimit && document.activeElement !== totalLimit) {
+      const value = String(farm.maxTotalStreams ?? 12);
+      if (![...totalLimit.options].some((option) => option.value === value)) {
+        totalLimit.add(new Option(value === '0' ? t('streams.maxTotalNoLimit') : formatInt(value), value));
+      }
+      if (totalLimit.value !== value) totalLimit.value = value;
+    }
+
+    for (const slotId of ACCOUNT_IDS) {
+      const account = farm.accounts?.[slotId];
+      if (!account) continue;
+      const ref = ensureStreamAccountCard(host, slotId);
+      const slot = appState.slots?.[slotId] || {};
+      const status = slot.status || 'hibernated';
+      setElText(ref.roleEl, slotId === 'main' ? t('account.roleMain') : t('account.roleFarm'));
+      setElText(ref.nameEl, slotDisplayName(slotId));
+      const badgeClass = `status-badge ${status}`;
+      if (ref.badgeEl.className !== badgeClass) ref.badgeEl.className = badgeClass;
+      const dotClass = `status-dot ${status}`;
+      if (ref.dotEl.className !== dotClass) ref.dotEl.className = dotClass;
+      setElText(ref.statusTextEl, statusLabel(status));
+
+      for (const platform of STREAM_PLATFORMS) {
+        updateStreamPlatform(slotId, platform, ref.platforms[platform], account[platform] || {});
+      }
+    }
+
+    const logHost = document.getElementById('stream-log');
+    if (logHost) {
+      const entries = farm.log || [];
+      const html = entries.length
+        ? entries.map((entry) => `<li class="stream-log-entry ${entry.level === 'warn' ? 'warn' : ''}">
+            <time>${escapeHtml(formatClock(entry.at))}</time>
+            <span class="stream-log-who">${stationGlyph(entry.platform)}${escapeHtml(slotDisplayName(entry.slotId))}</span>
+            <span>${escapeHtml(streamLogText(entry))}</span>
+          </li>`).join('')
+        : `<li class="stream-log-empty">${escapeHtml(t('streams.activityEmpty'))}</li>`;
+      if (html !== streamUi.logHtml) {
+        logHost.innerHTML = html;
+        streamUi.logHtml = html;
+      }
+    }
+  }
+
+  function renderStreamViewerStage(gridSubbar, viewportStage) {
+    const viewer = appState?.streamFarm?.viewer;
+    if (gridSubbar) {
+      gridSubbar.hidden = false;
+      const html = `<div class="grid-subbar-slots"><span class="grid-bar-label">${escapeHtml(viewer
+        ? t('streams.viewerHint', { platform: platformLabel(viewer.platform), account: slotDisplayName(viewer.slotId) })
+        : t('streams.noStreams'))}</span></div>
+        <div class="grid-subbar-actions"><button class="grid-mini-btn" type="button" data-stream-action="close-viewer">${escapeHtml(t('streams.viewerBack'))}</button></div>`;
+      if (html !== lastGridSubbarHtml) {
+        gridSubbar.innerHTML = html;
+        lastGridSubbarHtml = html;
+      }
+    }
+    if (viewportStage) {
+      viewportStage.classList.remove('grid-mode');
+      const html = viewer && isBrowserPreview
+        ? `<div class="stage-placeholder preview-stage"><div class="placeholder-card">
+            ${slotIconHtml(viewer.slotId, 'placeholder-avatar')}
+            <h3>${escapeHtml(`${platformLabel(viewer.platform)} · ${slotDisplayName(viewer.slotId)}`)}</h3>
+            <p class="placeholder-status">${escapeHtml(t('station.previewGame'))}</p>
+            <p>${escapeHtml(t('streams.viewerHint', { platform: platformLabel(viewer.platform), account: slotDisplayName(viewer.slotId) }))}</p>
+          </div></div>`
+        : '<div class="stage-placeholder active-behind"></div>';
+      if (html !== lastViewportStageHtml) {
+        viewportStage.innerHTML = html;
+        lastViewportStageHtml = html;
+      }
+    }
+  }
+
+  function collectStreamOptions(slotId, platform) {
+    const form = document.querySelector(`[data-stream-form="${slotId}:${platform}"]`);
+    if (!form) return null;
+    const value = (option) => form.querySelector(`[data-stream-option="${option}"]`);
+    const bonuses = [...form.querySelectorAll('[data-bonus-row]')]
+      .map((row) => row.dataset.bonusRow)
+      .filter((type) => form.querySelector(`[data-stream-bonus="${type}"]`)?.checked);
+    return {
+      autoRedeem: Boolean(value('autoRedeem')?.checked),
+      redeemMode: value('redeemMode')?.value,
+      topUpMinutes: Number(value('topUpMinutes')?.value),
+      maxStackHours: Number(value('maxStackHours')?.value),
+      reservePoints: Number(value('reservePoints')?.value),
+      maxStreams: Number(value('maxStreams')?.value),
+      saveForPriority: Boolean(value('saveForPriority')?.checked),
+      preferredChannels: String(value('preferredChannels')?.value || '').split(/[\s,;]+/).filter(Boolean),
+      bonuses,
+    };
+  }
+
+  async function saveStreamOptions(slotId, platform, options, successMessage = null) {
+    if (!client.setStreamFarmOptions) return;
+    const key = `${slotId}:${platform}`;
+    streamUi.savingForms.add(key);
+    try {
+      const result = await client.setStreamFarmOptions(slotId, platform, options);
+      if (result?.status === 'wrong-game') {
+        showToast(t('automation.streamErrorWrongGame'), true);
+      } else if (successMessage) {
+        showToast(successMessage);
+      }
+    } catch (error) {
+      showToast(error?.message || t('error.requestFailed'), true);
+    } finally {
+      streamUi.savingForms.delete(key);
+    }
+  }
+
+  async function setStreamFarmEnabled(slotId, platform, enabled) {
+    await saveStreamOptions(slotId, platform, { enabled }, t(enabled ? 'automation.streamEnabled' : 'automation.streamDisabled', {
+      platform: platformLabel(platform),
+      account: slotDisplayName(slotId),
+    }));
+  }
+
+  async function handleStreamAction(btn) {
+    const action = btn.dataset.streamAction;
+    const slotId = btn.dataset.slotId;
+    const platform = btn.dataset.platform;
+    try {
+      if (action === 'close-viewer') {
+        applyIncomingState(await client.closeStreamViewer());
+        scheduleViewportBoundsSync(true);
+        return;
+      }
+      if (!ACCOUNT_IDS.includes(slotId) || !STREAM_PLATFORMS.includes(platform)) return;
+      if (action === 'viewer') {
+        applyIncomingState(await client.openStreamViewer(slotId, platform));
+        scheduleViewportBoundsSync(true);
+      } else if (action === 'reload') {
+        await client.reloadStreamFarm(slotId, platform);
+        showToast(t('streams.reload'));
+      } else if (action === 'redeem') {
+        const type = btn.dataset.bonus;
+        btn.disabled = true;
+        try {
+          const result = await client.redeemStreamBonus(slotId, platform, type);
+          const status = result?.status || 'failed';
+          const message = t(`streams.redeemResult.${status}`, {
+            bonus: bonusLabel(type),
+            reason: streamFailureText(result?.detail),
+            balance: formatInt(result?.balance ?? 0),
+            cost: formatInt(result?.cost ?? 0),
+          });
+          showToast(message, status !== 'sent');
+        } finally {
+          const acct = appState?.streamFarm?.accounts?.[slotId]?.[platform];
+          btn.disabled = Boolean(acct?.busy || acct?.pending || !(acct?.streams?.length));
+        }
+      } else if (action === 'bonus-up') {
+        const row = btn.closest('[data-bonus-row]');
+        const previous = row?.previousElementSibling;
+        if (row && previous) {
+          row.parentElement.insertBefore(row, previous);
+          const options = collectStreamOptions(slotId, platform);
+          if (options) await saveStreamOptions(slotId, platform, { bonuses: options.bonuses });
+        }
+      }
+    } catch (error) {
+      showToast(error?.message || t('error.requestFailed'), true);
+    }
+  }
+
+  function handleStreamOptionChange(input) {
+    const slotId = input.dataset.slotId;
+    const platform = input.dataset.platform;
+    if (!ACCOUNT_IDS.includes(slotId) || !STREAM_PLATFORMS.includes(platform)) return;
+    if (input.dataset.streamOption === 'enabled') {
+      void setStreamFarmEnabled(slotId, platform, input.checked);
+      return;
+    }
+    if (input.dataset.streamOption === 'redeemMode') {
+      const form = input.closest('[data-stream-form]');
+      const stack = input.value === 'stack';
+      const topUp = form?.querySelector('[data-stream-option="topUpMinutes"]')?.closest('label');
+      const maxStack = form?.querySelector('[data-stream-option="maxStackHours"]')?.closest('label');
+      if (topUp) topUp.hidden = stack;
+      if (maxStack) maxStack.hidden = !stack;
+    }
+    const options = collectStreamOptions(slotId, platform);
+    if (options) void saveStreamOptions(slotId, platform, options);
+  }
+
   // ---- Master Render & State Updates --------------------------------------------------------
   function renderAll() {
     if (!appState) return;
@@ -1739,6 +2414,7 @@
     renderTopbar();
     if (viewMode === 'dashboard') renderDashboard();
     if (viewMode === 'settings') renderSettings();
+    if (viewMode === 'streams') renderStreamFarm();
     renderStageAndPanels();
     renderAboutMetadata();
     if (scoutUi.open) {
@@ -1928,8 +2604,8 @@
         input.checked = false;
         return;
       }
-      if (key === 'autoHeal') {
-        void handleAutoHealToggle(automationUi.slotId, input, input.checked);
+      if (STREAM_AUTOMATION_OPTIONS[key]) {
+        void setStreamFarmEnabled(automationUi.slotId, STREAM_AUTOMATION_OPTIONS[key], input.checked);
         return;
       }
       if (key === 'autoCapture') {
@@ -1948,17 +2624,58 @@
         void handleAutoRestockToggle(automationUi.slotId, key, input, input.checked);
         return;
       }
+      if (key === 'autoPotion') {
+        const slotId = automationUi.slotId;
+        const nextChecked = input.checked;
+        automationUi.accounts[slotId][key] = nextChecked;
+        persistAutomationPreferences();
+        void client.setAutoPotion(slotId, nextChecked)
+          .then(() => {
+            scheduleScoutRefresh(true);
+          })
+          .catch((error) => {
+            automationUi.accounts[slotId][key] = !nextChecked;
+            persistAutomationPreferences();
+            input.checked = !nextChecked;
+            showToast(error?.message || t('error.requestFailed'), true);
+          });
+        return;
+      }
       automationUi.accounts[automationUi.slotId][key] = input.checked;
       persistAutomationPreferences();
-      if (key === 'autoPotion') {
-        void client.setAutoPotion(automationUi.slotId, input.checked).catch((error) => {
-          showToast(error?.message || t('error.requestFailed'), true);
-        });
-        scheduleScoutRefresh(true);
-      }
     });
 
     // Route Scout partner selection and route accessibility filter
+    const streamsPanel = document.getElementById('streams-panel');
+    streamsPanel?.addEventListener('change', (event) => {
+      if (event.target.id === 'streams-hide-chat') {
+        void Promise.resolve(client.setStreamFarmGlobal?.({ hideChat: event.target.checked })).catch((error) => {
+          showToast(error?.message || t('error.requestFailed'), true);
+        });
+        return;
+      }
+      if (event.target.id === 'streams-max-total') {
+        void Promise.resolve(client.setStreamFarmGlobal?.({ maxTotalStreams: Number(event.target.value) })).catch((error) => {
+          showToast(error?.message || t('error.requestFailed'), true);
+        });
+        return;
+      }
+      const input = event.target.closest('[data-stream-option], [data-stream-bonus]');
+      if (input) handleStreamOptionChange(input);
+    });
+    // <details> toggle events do not bubble; remember which option panels are open.
+    streamsPanel?.addEventListener('toggle', (event) => {
+      const key = event.target?.dataset?.streamOptions;
+      if (!key) return;
+      if (event.target.open) streamUi.openOptions.add(key);
+      else streamUi.openOptions.delete(key);
+    }, true);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && scoutUi.open && !scoutUi.result?.ready && !scoutUi.catalogRetryTimer) {
+        runScoutCalculation();
+      }
+    });
+
     document.getElementById('scout-pokemon-select')?.addEventListener('change', (ev) => {
       scoutUi.pokemonId = ev.target.value;
       scoutUi.partnerIds[scoutUi.slotId] = scoutUi.pokemonId;
@@ -1978,6 +2695,12 @@
     document.addEventListener('click', async (event) => {
       const btn = event.target.closest('button');
       if (!btn || btn.disabled) return;
+
+      // Stream Farm controls
+      if (btn.dataset.streamAction) {
+        await handleStreamAction(btn);
+        return;
+      }
 
       // Navigation tabs & Open Tab buttons
       if (btn.dataset.view) {
@@ -2142,6 +2865,7 @@
           await confirmResetSettings();
           break;
         case 'open-about':
+          renderAboutMetadata(true);
           await openModalDialog(aboutDialog);
           break;
         case 'close-about':
@@ -2196,9 +2920,6 @@
       applyIncomingState(initialState);
       scheduleViewportBoundsSync(true);
       await restoreAutoPotionSettings().catch((error) => {
-        showToast(error?.message || t('error.requestFailed'), true);
-      });
-      void restoreAutoHealSettings().catch((error) => {
         showToast(error?.message || t('error.requestFailed'), true);
       });
       void restoreAutoCaptureSettings().catch((error) => {

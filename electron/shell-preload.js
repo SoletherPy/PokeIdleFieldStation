@@ -10,7 +10,6 @@ contextBridge.exposeInMainWorld('pokeidleClient', {
   setViewportBounds: (rect) => ipcRenderer.invoke('client:set-viewport-bounds', rect),
   setOverlayOpen: (open) => ipcRenderer.invoke('client:set-overlay-open', Boolean(open)),
   slotAction: (slotId, action) => ipcRenderer.invoke('client:slot-action', { slotId, action }),
-  setAutoHeal: (slotId, enabled) => ipcRenderer.invoke('client:set-auto-heal', { slotId, enabled }),
   setAutoCapture: (slotId, enabled) => ipcRenderer.invoke('client:set-auto-capture', { slotId, enabled }),
   setAutoSwitchXp: (slotId, enabled) => ipcRenderer.invoke(
     'client:set-auto-switch-xp',
@@ -38,6 +37,18 @@ contextBridge.exposeInMainWorld('pokeidleClient', {
   resetConfig: () => ipcRenderer.invoke('client:reset-config'),
   openPath: (target) => ipcRenderer.invoke('client:open-path', target),
   evaluateScout: (params) => ipcRenderer.invoke('client:evaluate-scout', params),
+  setStreamFarmOptions: (slotId, platform, options) => ipcRenderer.invoke(
+    'client:stream-farm-set-options',
+    { slotId, platform, options },
+  ),
+  setStreamFarmGlobal: (options) => ipcRenderer.invoke('client:stream-farm-set-global', options),
+  redeemStreamBonus: (slotId, platform, type) => ipcRenderer.invoke(
+    'client:stream-farm-redeem',
+    { slotId, platform, type },
+  ),
+  reloadStreamFarm: (slotId, platform) => ipcRenderer.invoke('client:stream-farm-reload', { slotId, platform }),
+  openStreamViewer: (slotId, platform) => ipcRenderer.invoke('client:stream-farm-open-viewer', { slotId, platform }),
+  closeStreamViewer: () => ipcRenderer.invoke('client:stream-farm-close-viewer'),
   onStateChanged: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, state) => callback(state);

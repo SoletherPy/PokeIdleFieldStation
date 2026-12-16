@@ -1,7 +1,7 @@
 {
   "name": "pokeidle-farm-manager",
   "productName": "PokeIdle Field Station",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Field Station is a multi-account PokeIdle desktop client with isolated sessions and built-in Route Scout.",
   "author": "SoletherPy",
   "license": "MIT",

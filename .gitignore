@@ -20,4 +20,4 @@ release-assets/
 Thumbs.db
 .vscode/
 .idea/
-draw.py
+/draw.py

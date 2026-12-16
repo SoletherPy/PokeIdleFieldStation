@@ -40,8 +40,31 @@ function buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }) {
       }
     }
 
+    const isCurrentRevision = () => (Number(globalThis[POLICY_REVISION_KEY]) || 0) === policyRevision;
+
+    function waitForModalClose(onClosed) {
+      const modal = document.getElementById('modal');
+      if (!modal || modal.classList.contains('hidden')) {
+        onClosed();
+        return true;
+      }
+      if (typeof MutationObserver !== 'function') return false;
+      const observer = new MutationObserver(() => {
+        if (!isCurrentRevision()) {
+          observer.disconnect();
+          return;
+        }
+        if (modal.classList.contains('hidden')) {
+          observer.disconnect();
+          onClosed();
+        }
+      });
+      observer.observe(modal, { attributes: true, attributeFilter: ['class'] });
+      return true;
+    }
+
     function setUltra(target, onComplete, attempt = 0) {
-      if ((Number(globalThis[POLICY_REVISION_KEY]) || 0) !== policyRevision) return;
+      if (!isCurrentRevision()) return;
       if (readUltra() === target) {
         onComplete(true);
         return;
@@ -59,7 +82,7 @@ function buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }) {
           // The game may persist the toggle asynchronously; wait before deciding
           // whether a retry is needed so one attempt never clicks twice.
           setTimeout(() => {
-            if ((Number(globalThis[POLICY_REVISION_KEY]) || 0) !== policyRevision) return;
+            if (!isCurrentRevision()) return;
             if (readUltra() === target) {
               onComplete(true);
               return;
@@ -68,9 +91,15 @@ function buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }) {
           }, 250);
           return;
         }
-      } else if (attempt < 20) {
-        setTimeout(() => setUltra(target, onComplete, attempt + 1), 250);
-        return;
+      } else {
+        const modal = document.getElementById('modal');
+        if (modal && !modal.classList.contains('hidden') && !document.getElementById('cfg-corpo')) {
+          if (waitForModalClose(() => setUltra(target, onComplete, attempt))) return;
+        }
+        if (attempt < 20) {
+          setTimeout(() => setUltra(target, onComplete, attempt + 1), 250);
+          return;
+        }
       }
 
       console.warn('[Performance] Could not apply the Ultra Battery Saver preference.');

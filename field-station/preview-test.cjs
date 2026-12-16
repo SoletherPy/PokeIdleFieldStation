@@ -86,6 +86,22 @@ async function checkControls() {
     await until(() => document.documentElement.lang === language, 'Language did not change');
     expect(all('[data-i18n]').every(n => n.textContent.trim() && n.textContent !== n.dataset.i18n), 'Missing translation in ' + language);
   }
+  click('#topbar-nav [data-view="automation"]');
+  await until(() => !find('#automation-panel').hidden, 'Automation did not open');
+  for (const opt of ['autoCapture', 'refillPotions']) {
+    const sel = `[data-automation-option="${opt}"]`;
+    const prev = find(sel).checked;
+    click(sel);
+    await until(() => find(sel).checked === !prev, `Automation toggle ${opt} reverted`);
+    click(sel);
+    await until(() => find(sel).checked === prev, `Automation reset ${opt} failed`);
+  }
+  click('#topbar-nav [data-view="streams"]');
+  await until(() => !find('#streams-panel').hidden && all('.stream-account').length === 4, 'Streams panel did not open');
+  click('[data-stream-action="viewer"]:not([disabled])');
+  await until(() => !find('#stage-view').hidden && find('#viewport-stage .preview-stage'), 'Stream viewer did not open');
+  click('[data-stream-action="close-viewer"]');
+  await until(() => !find('#streams-panel').hidden, 'Stream viewer back button did not return to Streams');
   click('#open-about');
   await until(() => find('#about-dialog').open, 'About dialog failed');
   click('#close-about');
@@ -113,6 +129,22 @@ async function checkNarrowLayout(targetWidth) {
   const drawer = scout.getBoundingClientRect();
   if (scout.hidden || drawer.right > innerWidth + 1 || drawer.left < 0) throw new Error('Drawer clipped');
   document.querySelector('#scout-close').click();
+  document.querySelector('#topbar-nav [data-view="streams"]').click();
+  const streamsPanel = document.querySelector('#streams-panel');
+  const streamsWait = Date.now() + 2000;
+  while (streamsPanel.hidden && Date.now() < streamsWait) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  if (streamsPanel.hidden) throw new Error('Streams panel did not open in narrow layout');
+  if (document.documentElement.scrollWidth > innerWidth || streamsPanel.scrollWidth > streamsPanel.clientWidth + 1) {
+    throw new Error('Streams panel horizontal overflow at ' + innerWidth);
+  }
+  document.querySelector('#topbar-nav [data-view="dashboard"]').click();
+  const dashWait = Date.now() + 2000;
+  while (panel.hidden && Date.now() < dashWait) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  if (panel.hidden) throw new Error('Dashboard did not reopen after narrow streams check');
 }
 
 app.whenReady().then(async () => {

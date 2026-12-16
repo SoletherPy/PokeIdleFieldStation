@@ -223,7 +223,7 @@ test('time-to-kill and ETA labels are resolved through the locale bundle', () =>
 test('restoring wrong-game automation settings clears and persists the disabled preference', () => {
   const appJs = fs.readFileSync(path.join(UI_DIR, 'app.js'), 'utf8');
   const start = appJs.indexOf('function clearWrongGameAutomationPreference(');
-  const end = appJs.indexOf('\n  async function restoreAutoHealSettings()', start);
+  const end = appJs.indexOf('\n  async function restoreAutoCaptureSettings()', start);
   assert.notEqual(start, -1);
   assert.notEqual(end, -1);
 
@@ -231,8 +231,8 @@ test('restoring wrong-game automation settings clears and persists the disabled 
   const sandbox = {
     automationUi: {
       accounts: {
-        main: { autoHeal: true },
-        'farm-1': { autoHeal: true },
+        main: { autoCapture: true },
+        'farm-1': { autoCapture: true },
       },
     },
     persistAutomationPreferences: () => { persistCalls += 1; },
@@ -245,10 +245,10 @@ test('restoring wrong-game automation settings clears and persists the disabled 
   const cleared = sandbox.testFunction([
     { slotId: 'main', result: { status: 'wrong-game' } },
     { slotId: 'farm-1', result: { status: 'queued' } },
-  ], 'autoHeal');
+  ], 'autoCapture');
   assert.equal(cleared, true);
-  assert.equal(sandbox.automationUi.accounts.main.autoHeal, false);
-  assert.equal(sandbox.automationUi.accounts['farm-1'].autoHeal, true);
+  assert.equal(sandbox.automationUi.accounts.main.autoCapture, false);
+  assert.equal(sandbox.automationUi.accounts['farm-1'].autoCapture, true);
   assert.equal(persistCalls, 1);
 });
 
@@ -287,6 +287,7 @@ test('desktop client launchers include safe official repository update checks an
   const winLauncher = fs.readFileSync(path.join(ROOT_DIR, 'Launch_Client.bat'), 'utf8');
   const unixLauncher = fs.readFileSync(path.join(ROOT_DIR, 'launch_client.sh'), 'utf8');
   for (const script of [winLauncher, unixLauncher]) {
+    assert.match(script, /https:\/\/github\.com\/SoletherPy\/PokeIdleFieldStation\.git/);
     assert.match(script, /https:\/\/github\.com\/SoletherPy\/PokeIdleFarmManager\.git/);
     assert.match(script, /POKEIDLE_MANAGER_SKIP_UPDATE/);
     assert.match(script, /refs\/heads\/main/);
@@ -383,7 +384,7 @@ test(
       assert.equal(report.bountyCandidate, 'Venusaur');
       assert.equal(report.automationVisible, true);
       assert.equal(report.automationActive, true);
-      assert.equal(report.automationOptionCount, 11);
+      assert.equal(report.automationOptionCount, 10);
       assert.equal(report.automationAccountCount, 4);
       assert.equal(report.accountPreferencesIsolated, true);
       assert.deepEqual(report.rendererErrors, []);

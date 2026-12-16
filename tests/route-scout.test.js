@@ -342,3 +342,18 @@ test('telemetry serializes and restores partner IDs that coincide with object me
   assert.deepEqual(saved.zones.grove.pace.toString, { clears: 1, seconds: 600 });
   assert.equal(createFieldTelemetry(saved).getObservedClearsPerHour('grove', 'toString'), 6);
 });
+
+test('periodic wave flushes keep cumulative clearsPerHour accurate even without a valid clear sample', () => {
+  const telemetry = createFieldTelemetry();
+  telemetry.enterZone({ slug: 'grove', mobs: [] }, 0);
+  telemetry.recordFieldTick({ mobs: [{ s: 1, x: false }] }, 0, 1_000);
+  // 10-minute boundary flush with 0 completed bursts (commitVisitWave returns false).
+  telemetry.recordFieldTick({ mobs: [{ s: 1, x: false }] }, 0, 600_000);
+  // Two waves completed after the empty 10-minute window.
+  telemetry.recordFieldTick({ mobs: [{ s: 1, x: true }] }, 0, 610_000);
+  telemetry.recordFieldTick({ mobs: [{ s: 1, x: false }] }, 0, 620_000);
+  telemetry.recordFieldTick({ mobs: [{ s: 1, x: true }] }, 0, 630_000);
+  telemetry.finalizeVisit(0, 720_000);
+  // 2 waves over 720s (12 minutes) = 10 clears/hour, not inflated by a reset enteredAt.
+  assert.equal(telemetry.getObservedClearsPerHour('grove', 0), 10);
+});

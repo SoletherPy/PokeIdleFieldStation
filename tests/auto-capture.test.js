@@ -380,43 +380,10 @@ test('game socket bridge allows repeated supported commands and reports socket r
   window.postMessage({
     __pifmSecret: 'test-secret',
     kind: 'send-game-packet',
-    requestId: 15,
-    packet: { t: 'team.active', pokemonId: 245 },
-  }, window.location.origin);
-  assert.deepEqual(JSON.parse(socket.sent[3]), {
-    t: 'team.active',
-    pokemonId: 245,
-  });
-  assert.equal(messages.some((message) => (
-    message.kind === 'game-send-result' &&
-    message.requestId === 15 &&
-    message.packetType === 'team.active' &&
-    message.sent === true
-  )), true);
-
-  window.postMessage({
-    __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
     requestId: 16,
     packet: { t: 'hunt.select', slug: 'invalid/slug' },
   }, window.location.origin);
-  assert.equal(socket.sent.length, 4);
-
-  window.postMessage({
-    __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
-    requestId: 17,
-    packet: { t: 'centro.curar' },
-  }, window.location.origin);
-  assert.deepEqual(JSON.parse(socket.sent[4]), {
-    t: 'centro.curar',
-  });
-  assert.equal(messages.some((message) => (
-    message.kind === 'game-send-result' &&
-    message.requestId === 17 &&
-    message.packetType === 'centro.curar' &&
-    message.sent === true
-  )), true);
+  assert.equal(socket.sent.length, 3);
 
   window.postMessage({
     __pifmSecret: 'test-secret',
@@ -424,7 +391,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
     requestId: 18,
     packet: { t: 'passe.resgatar' },
   }, window.location.origin);
-  assert.deepEqual(JSON.parse(socket.sent[5]), { t: 'passe.resgatar' });
+  assert.deepEqual(JSON.parse(socket.sent[3]), { t: 'passe.resgatar' });
   assert.equal(messages.some((message) => (
     message.kind === 'game-send-result' &&
     message.requestId === 18 &&
@@ -438,7 +405,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
     requestId: 19,
     packet: { t: 'shop.buy', kind: 'ball', id: 2, qty: 3 },
   }, window.location.origin);
-  assert.deepEqual(JSON.parse(socket.sent[6]), {
+  assert.deepEqual(JSON.parse(socket.sent[4]), {
     t: 'shop.buy',
     kind: 'ball',
     id: 2,
@@ -457,7 +424,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
     requestId: 20,
     packet: { t: 'auto.set', autoPotion: true, potionIds: [11], hpLimiar: 0.2 },
   }, window.location.origin);
-  assert.deepEqual(JSON.parse(socket.sent[7]), {
+  assert.deepEqual(JSON.parse(socket.sent[5]), {
     t: 'auto.set',
     autoPotion: true,
     potionIds: [11],
@@ -476,11 +443,11 @@ test('game socket bridge allows repeated supported commands and reports socket r
     requestId: 21,
     packet: { t: 'shop.buy', kind: 'item', id: 11, qty: 10000 },
   }, window.location.origin);
-  assert.equal(socket.sent.length, 8);
+  assert.equal(socket.sent.length, 6);
   assert.equal(messages.some((message) => (
     message.kind === 'game-send-result' &&
     message.requestId === 21 &&
-    message.packetType === null &&
+    message.packetType === 'shop.buy' &&
     message.sent === false
   )), true);
 
@@ -492,4 +459,371 @@ test('game socket bridge allows repeated supported commands and reports socket r
   assert.equal(messages.some((message) => (
     message.kind === 'ws-packet' && message.packetType === 'batalha'
   )), true);
+});
+
+// ---- Coverage: every body on the ground gets a ball ----------------------------------------
+
+const {
+  MAX_THROW_ATTEMPTS,
+  PROCESSED_STILL_ON_GROUND_MS,
+  timeoutAutoCaptureThrow,
+  settleThrowsForEndedSlots,
+  recordExternalAutoCaptureBall,
+  autoCaptureStatsSnapshot,
+  isAutoCaptureThrowCurrent,
+  nextAutoCaptureRecheckDelay,
+} = require('../electron/auto-capture');
+
+function sendAndAccept(state, request) {
+  markAutoCaptureThrowSent(state, request.requestId);
+  reportAutoCaptureSendResult(state, request.requestId, true);
+}
+
+test('bodies about to vanish are thrown at first, and fresh bodies before retries', () => {
+  const state = createCaptureState({
+    bodies: [{ slot: 1, remaining: 25_000 }, { slot: 2, remaining: 5_000 }, { slot: 3, remaining: 15_000 }],
+    balls: { 1: 10 },
+  });
+  assert.deepEqual(collectAutoCaptureThrows(state).map((request) => request.slot), [2, 3, 1]);
+});
+
+test('an unconfirmed throw is retried while the body is still on the ground, a few times at most', () => {
+  const state = createCaptureState({ bodies: [{ slot: 4 }], balls: { 1: 10 } });
+  for (let attempt = 1; attempt <= MAX_THROW_ATTEMPTS; attempt += 1) {
+    const [request] = collectAutoCaptureThrows(state);
+    assert.ok(request, `attempt ${attempt} is thrown`);
+    sendAndAccept(state, request);
+    assert.equal(timeoutAutoCaptureThrow(state, request.requestId), true);
+    assert.equal(state.reservedBalls.get(1), 0);
+  }
+  assert.equal(collectAutoCaptureThrows(state).length, 0, 'gives up after the attempt limit');
+  assert.equal(autoCaptureStatsSnapshot(state).timeouts, MAX_THROW_ATTEMPTS);
+});
+
+test('a body leaving the ground after a throw counts as thrown; an untried body counts as missed', () => {
+  const state = createCaptureState({ bodies: [{ slot: 1 }, { slot: 2 }], balls: { 1: 10 } });
+  const requests = collectAutoCaptureThrows(state);
+  const first = requests.find((request) => request.slot === 1);
+  sendAndAccept(state, first);
+
+  // Slot 1 vanishes (caught or fled) before any battle event; slot 2 expires untried.
+  const ended = updateAutoCaptureField(state, { fora: [1, 2] });
+  assert.deepEqual(ended, [1, 2]);
+  assert.deepEqual(settleThrowsForEndedSlots(state, ended), [first.requestId]);
+  assert.equal(state.pending.has(first.requestId), false);
+
+  const stats = autoCaptureStatsSnapshot(state);
+  assert.equal(stats.bodies, 2);
+  assert.equal(stats.thrown, 1);
+  assert.equal(stats.missed, 1);
+  const queued = requests.find((request) => request.slot === 2);
+  assert.equal(isAutoCaptureThrowCurrent(state, queued, Date.now()), false, 'queued throws at vanished bodies are dropped');
+});
+
+test('the same body re-sent with a fresh timer is not thrown at twice, a reused slot is', () => {
+  const state = createCaptureState({ bodies: [{ slot: 5, remaining: 20_000 }], balls: { 1: 10 } });
+  const [request] = collectAutoCaptureThrows(state);
+  sendAndAccept(state, request);
+  confirmAutoCaptureThrow(state, request.requestId);
+
+  // Timer refreshed for the same body: no new encounter.
+  updateAutoCaptureField(state, { mobs: [{ s: 5, x: true, xr: 30_000 }] });
+  assert.equal(collectAutoCaptureThrows(state).length, 0);
+
+  // A new Pokemon spawned and fell in the same slot between two packets.
+  updateAutoCaptureField(state, { mobs: [{ s: 5, x: true, xr: 30_000, n: 'Pidgey', nv: 4 }] }, { now: Date.now() + 5_000 });
+  assert.equal(collectAutoCaptureThrows(state, Date.now() + 5_000).length, 1);
+});
+
+test('a body first seen in a battle event keeps its identity when the field timer arrives late', () => {
+  const state = createCaptureState({ balls: { 1: 10 } });
+  const t0 = Date.now();
+  updateAutoCaptureBattle(state, { ev: [{ k: 'morte', quem: 'selvagem', slot: 6 }] }, { now: t0 });
+  const [request] = collectAutoCaptureThrows(state, t0);
+  sendAndAccept(state, request);
+  confirmAutoCaptureThrow(state, request.requestId);
+  updateAutoCaptureField(state, { mobs: [{ s: 6, x: true, xr: 30_000 }] }, { now: t0 + 4_000 });
+  assert.equal(collectAutoCaptureThrows(state, t0 + 4_000).length, 0);
+  assert.equal(autoCaptureStatsSnapshot(state).bodies, 1);
+});
+
+test('balls are reserved only while a throw is in flight, so restocks cannot leak reservations', () => {
+  const state = createCaptureState({ bodies: [{ slot: 1 }], balls: { 1: 1 } });
+  const [request] = collectAutoCaptureThrows(state);
+  sendAndAccept(state, request);
+  assert.equal(state.reservedBalls.get(1), 1);
+  confirmAutoCaptureThrow(state, request.requestId);
+  assert.equal(state.reservedBalls.get(1), 0);
+
+  // The ball was spent and a restock arrived in the same state packet: 1 -> 11.
+  updateAutoCapturePlayer(state, { balls: { 1: 11 }, automation: { ballIds: [] } });
+  updateAutoCaptureField(state, { mobs: [{ s: 2, x: true, xr: 30_000 }] });
+  assert.equal(collectAutoCaptureThrows(state).length, 1);
+});
+
+test('bodies waiting for balls are reported', () => {
+  const state = createCaptureState({ bodies: [{ slot: 1 }, { slot: 2 }], balls: { 1: 1 } });
+  assert.equal(collectAutoCaptureThrows(state).length, 1);
+  assert.equal(autoCaptureStatsSnapshot(state).noBall, 1);
+  collectAutoCaptureThrows(state);
+  assert.equal(autoCaptureStatsSnapshot(state).noBall, 1, 'each body is reported once');
+});
+
+test('the main process keeps several throws in flight and refills as they settle or time out', () => {
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.js'), 'utf8');
+  const start = mainSource.indexOf('function dispatchAutoCaptureThrows(');
+  const end = mainSource.indexOf('\nfunction cancelAutoCaptureDispatch(', start);
+  assert.notEqual(start, -1);
+  assert.notEqual(end, -1);
+  const capture = require('../electron/auto-capture');
+  const timers = [];
+  const sandbox = {
+    ...capture,
+    AUTO_CAPTURE_CONFIRM_TIMEOUT_MS: 2500,
+    AUTO_CAPTURE_MAX_IN_FLIGHT: 3,
+    AUTO_CAPTURE_SEND_GAP_MS: 150,
+    AUTO_CAPTURE_STATS_LOG_MS: 300_000,
+    Date,
+    JSON,
+    console: { info() {}, error() {}, warn() {} },
+    isOfficialPokeIdleUrl: () => true,
+    setTimeout: (fn, delay) => {
+      const timer = { fn, delay, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout: (timer) => { if (timer) timer.cleared = true; },
+  };
+  vm.runInNewContext(
+    `${mainSource.slice(start, end)}\nglobalThis.dispatch = dispatchAutoCaptureThrows;\nglobalThis.settle = settleAutoCaptureInFlight;`,
+    sandbox,
+  );
+  const sent = [];
+  const state = createCaptureState({
+    bodies: [1, 2, 3, 4, 5].map((slot) => ({ slot })),
+    balls: { 1: 20 },
+  });
+  const runtime = {
+    autoCapture: state,
+    autoCaptureQueue: [],
+    autoCaptureDispatchTimer: null,
+    autoCaptureInFlight: new Map(),
+    autoCaptureStatsLoggedAt: 0,
+    autoCaptureStatsLogged: '',
+    view: {
+      webContents: {
+        isDestroyed: () => false,
+        getURL: () => 'https://pokeidle.io/app',
+        send: (_channel, request) => sent.push(request),
+      },
+    },
+  };
+  const runGapTimers = () => {
+    for (let guard = 0; guard < 20; guard += 1) {
+      const timer = timers.find((entry) => !entry.cleared && !entry.ran && entry.delay === 150);
+      if (!timer) return;
+      timer.ran = true;
+      timer.fn();
+    }
+  };
+
+  sandbox.dispatch('main', runtime);
+  runGapTimers();
+  assert.equal(sent.length, 3, 'three throws go out, spaced');
+  assert.equal(runtime.autoCaptureInFlight.size, 3);
+
+  // The first throw is confirmed by its battle event: the next body is thrown at.
+  reportAutoCaptureSendResult(state, sent[0].requestId, true);
+  confirmAutoCaptureThrow(state, sent[0].requestId);
+  sandbox.settle(runtime, [sent[0].requestId]);
+  sandbox.dispatch('main', runtime);
+  runGapTimers();
+  assert.equal(sent.length, 4);
+
+  // The second throw times out while its body stays on the ground: it is thrown at again.
+  const timeout = timers.find((entry) => entry.delay === 2500 && !entry.cleared && !entry.ran &&
+    runtime.autoCaptureInFlight.get(sent[1].requestId) === entry);
+  timeout.ran = true;
+  timeout.fn();
+  runGapTimers();
+  assert.equal(sent.length, 5);
+  assert.ok(sent.slice(4).some((request) => request.slot === sent[1].slot) ||
+    runtime.autoCaptureQueue.some((request) => request.slot === sent[1].slot),
+  'the timed-out body is queued again');
+});
+
+test('a delayed estado from an earlier confirmed catch does not falsely confirm a newer in-flight throw', () => {
+  const t0 = 100_000;
+  const state = createCaptureState({
+    bodies: [{ slot: 1 }],
+    balls: { 3: 50 },
+    selectedBallIds: [3],
+  });
+
+  // Catch #1 is sent and confirmed by battle event before its estado ball delta arrives.
+  const [req1] = collectAutoCaptureThrows(state, t0);
+  markAutoCaptureThrowSent(state, req1.requestId, t0);
+  reportAutoCaptureSendResult(state, req1.requestId, true, { now: t0 });
+  assert.equal(confirmAutoCaptureThrow(state, req1.requestId, { now: t0 + 80 }), true);
+
+  // While estado for catch #1 is still in transit, slot 2 dies and we throw at it.
+  updateAutoCaptureField(state, { fora: [1], mobs: [{ s: 2, x: true, xr: 30_000 }] }, { now: t0 + 100 });
+  const [req2] = collectAutoCaptureThrows(state, t0 + 100);
+  assert.equal(req2.slot, 2);
+  markAutoCaptureThrowSent(state, req2.requestId, t0 + 150);
+  reportAutoCaptureSendResult(state, req2.requestId, true, { now: t0 + 155 });
+
+  // Now estado for catch #1 arrives (balls[3]: 50 -> 49). It must be absorbed by catch #1,
+  // leaving slot 2 pending so slot 2 can retry if the server ignored it.
+  const confirmed = updateAutoCapturePlayer(state, {
+    balls: { 3: 49 },
+    automation: { ballIds: [3] },
+  }, null, { now: t0 + 160 });
+  assert.deepEqual(confirmed, []);
+  assert.equal(state.pending.has(req2.requestId), true);
+  assert.equal(state.processed.has('2:2'), false);
+
+  // If slot 2 was dropped by the server, it times out and retries cleanly.
+  assert.equal(timeoutAutoCaptureThrow(state, req2.requestId, { now: t0 + 2650 }), true);
+  const retry = collectAutoCaptureThrows(state, t0 + 2650);
+  assert.equal(retry.length, 1);
+  assert.equal(retry[0].slot, 2);
+});
+
+test('partial inventory consumption with multiple throws of the same ball in flight does not guess the wrong slot', () => {
+  const t0 = 200_000;
+  const state = createCaptureState({
+    bodies: [{ slot: 1 }, { slot: 2 }, { slot: 3 }],
+    balls: { 3: 50 },
+    selectedBallIds: [3],
+  });
+  const [req1, req2, req3] = collectAutoCaptureThrows(state, t0);
+  for (const req of [req1, req2, req3]) {
+    markAutoCaptureThrowSent(state, req.requestId, t0);
+    reportAutoCaptureSendResult(state, req.requestId, true, { now: t0 });
+  }
+
+  // Only 1 of 3 Ultra Balls left the bag (say slot 2 hit while slot 1 was dropped): must not
+  // guess slot 1 and mark it processed.
+  const partial = updateAutoCapturePlayer(state, {
+    balls: { 3: 49 },
+    automation: { ballIds: [3] },
+  }, null, { now: t0 + 100 });
+  assert.deepEqual(partial, []);
+  assert.equal(state.pending.size, 3);
+  assert.equal(state.processed.size, 0);
+
+  // Per-slot battle confirmation settles slot 2; slots 1 and 3 remain pending for their own
+  // confirmations or timeout retries.
+  assert.equal(confirmAutoCaptureThrow(state, findAutoCaptureThrowBySlot(state, 2), { now: t0 + 120 }), true);
+  assert.equal(state.pending.has(req1.requestId), true);
+  assert.equal(state.pending.has(req2.requestId), false);
+  assert.equal(state.pending.has(req3.requestId), true);
+});
+
+test('same-species slot reuse (via coordinates, omitted x, or battle morte) starts a new encounter', () => {
+  const t0 = 300_000;
+  const state = createCaptureState({
+    balls: { 3: 20 },
+    selectedBallIds: [3],
+  });
+  updateAutoCaptureField(state, {
+    mobs: [{ s: 4, x: true, xr: 30_000, n: 'Ancient Pupitar', nv: 150, c: 10, r: 10 }],
+  }, { reset: true, now: t0 });
+  const [req1] = collectAutoCaptureThrows(state, t0);
+  sendAndAccept(state, req1);
+  confirmAutoCaptureThrow(state, req1.requestId, { now: t0 + 50 });
+
+  // Same species reused slot 4 at a new tile (c/r) without clearing x first.
+  updateAutoCaptureField(state, {
+    mobs: [{ s: 4, xr: 30_000, c: 12, r: 9 }],
+  }, { now: t0 + 3_000 });
+  const [req2] = collectAutoCaptureThrows(state, t0 + 3_000);
+  assert.ok(req2, 'reused slot with omitted x and fresh coordinates is thrown at');
+  assert.equal(req2.slot, 4);
+  sendAndAccept(state, req2);
+  confirmAutoCaptureThrow(state, req2.requestId, { now: t0 + 3_050 });
+
+  // Another wild death on slot 4 reported by battle morte while mob.dead was still true.
+  updateAutoCaptureBattle(state, {
+    ev: [{ k: 'morte', quem: 'selvagem', slot: 4 }],
+  }, { now: t0 + 4_000 });
+  const [req3] = collectAutoCaptureThrows(state, t0 + 4_000);
+  assert.ok(req3, 'battle morte on an already-processed dead slot starts a new encounter');
+  assert.equal(req3.slot, 4);
+});
+
+test('a body still on the ground after the confirmation grace window is rechecked and thrown at again', () => {
+  const t0 = 400_000;
+  const state = createCaptureState({
+    bodies: [{ slot: 9, remaining: 30_000 }],
+    balls: { 3: 20 },
+    selectedBallIds: [3],
+  });
+  const [req1] = collectAutoCaptureThrows(state, t0);
+  markAutoCaptureThrowSent(state, req1.requestId, t0);
+  reportAutoCaptureSendResult(state, req1.requestId, true, { now: t0 });
+  // Suppose a manual click spent 1 ball and falsely confirmed req1 via inventory.
+  assert.deepEqual(
+    updateAutoCapturePlayer(state, { balls: { 3: 19 }, automation: { ballIds: [3] } }, null, { now: t0 + 100 }),
+    [req1.requestId],
+  );
+  assert.equal(collectAutoCaptureThrows(state, t0 + 1_000).length, 0);
+  const recheckDelay = nextAutoCaptureRecheckDelay(state, t0 + 1_000);
+  assert.equal(recheckDelay, PROCESSED_STILL_ON_GROUND_MS - 900);
+
+  // After the grace window, slot 9 is STILL dead in campo -> Auto Capture recovers and throws again.
+  const [retry] = collectAutoCaptureThrows(state, t0 + 100 + PROCESSED_STILL_ON_GROUND_MS);
+  assert.ok(retry, 'body still lying on the ground after grace period is retried');
+  assert.equal(retry.slot, 9);
+  assert.equal(autoCaptureStatsSnapshot(state).bodies, 1);
+});
+
+test('null or empty slot values cannot falsely match slot 0', () => {
+  const state = createCaptureState({ bodies: [{ slot: 0 }], balls: { 1: 5 } });
+  const [req] = collectAutoCaptureThrows(state);
+  sendAndAccept(state, req);
+  assert.equal(findAutoCaptureThrowBySlot(state, null), null);
+  assert.equal(findAutoCaptureThrowBySlot(state, ''), null);
+  assert.equal(findAutoCaptureThrowBySlot(state, 0), req.requestId);
+});
+
+test('external ball throws register unaccounted confirmations so inventory deltas do not resolve unrelated throws', () => {
+  const t0 = 500_000;
+  const state = createCaptureState({
+    bodies: [{ slot: 1, remaining: 25_000 }],
+    balls: { 1: 10 },
+    selectedBallIds: [1],
+  });
+  recordExternalAutoCaptureBall(state, 99, 1, { now: t0 });
+  const [req] = collectAutoCaptureThrows(state, t0 + 10);
+  sendAndAccept(state, req);
+  // First state drop (10 -> 9) is absorbed by the external ball throw instead of confirming req.
+  const confirmed = updateAutoCapturePlayer(state, { balls: { 1: 9 }, automation: { ballIds: [1] } }, null, { now: t0 + 50 });
+  assert.deepEqual(confirmed, []);
+  assert.equal(state.pending.has(req.requestId), true);
+});
+
+test('campo.init preserves unaccounted confirmations for delayed estado ball updates', () => {
+  const t0 = 600_000;
+  const state = createCaptureState({
+    bodies: [{ slot: 2, remaining: 25_000 }],
+    balls: { 1: 5 },
+    selectedBallIds: [1],
+  });
+  const [req] = collectAutoCaptureThrows(state, t0);
+  sendAndAccept(state, req);
+  confirmAutoCaptureThrow(state, req.requestId, { now: t0 + 20 });
+  updateAutoCaptureField(state, { mobs: [{ s: 3, x: true, xr: 25_000 }] }, { reset: true, now: t0 + 40 });
+  assert.equal(state.unaccountedConfirmations.get(1) > 0, true);
+});
+
+test('fora before settleThrowsForEndedSlots does not double-count stats.thrown', () => {
+  const state = createCaptureState({ bodies: [{ slot: 7 }], balls: { 1: 5 } });
+  const [req] = collectAutoCaptureThrows(state);
+  sendAndAccept(state, req);
+  const ended = updateAutoCaptureField(state, { fora: [7] });
+  assert.deepEqual(ended, [7]);
+  assert.deepEqual(settleThrowsForEndedSlots(state, ended), [req.requestId]);
+  assert.equal(autoCaptureStatsSnapshot(state).thrown, 1);
 });

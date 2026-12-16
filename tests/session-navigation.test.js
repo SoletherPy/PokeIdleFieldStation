@@ -404,53 +404,6 @@ test('game species catalog ignores IPC from non-slot renderers', async () => {
   assert.equal(after.catalogLoaded, before.catalogLoaded);
 });
 
-test('Auto Heal handles a wipe before the Center state and resumes on Nurse Joy confirmation with stale HP', async () => {
-  const slotId = 'main';
-  const wc = await startSlot(slotId);
-  harness.invoke('client:set-auto-heal', { slotId, enabled: true });
-  const pokemon = {
-    ...PLAYER.pokemons[0],
-    stats: { hp: 100, atk: 500, def: 500, spAtk: 500, spDef: 500, speed: 500 },
-  };
-  const hunt = { slug: 'route-one', level: 1, spawns: [{ pokeId: 3, weight: 10 }] };
-  const species = [
-    { pokeId: 6, type1: 'FIRE', attacks: [{ name: 'Ember', type: 'FIRE', category: 'SPECIAL', power: 40, learnLevel: 1 }] },
-    { pokeId: 3, type1: 'GRASS', baseHp: 40, baseAtk: 10, baseDef: 10, baseSpDef: 10 },
-  ];
-  harness.ipc.on.get('game:catalog')(mainFrameEvent(wc), { species });
-  sendPacket(wc, slotId, {
-    t: 'estado',
-    state: { ...PLAYER, full: true, pokemons: [pokemon], noCentro: false, huntSlug: hunt.slug },
-  });
-  sendPacket(wc, slotId, {
-    t: 'welcome',
-    hunts: [hunt],
-  });
-  const healActions = () => wc.sent
-    .filter(({ channel }) => ['game:center-heal', 'game:hunt-select'].includes(channel))
-    .map(({ channel }) => channel);
-
-  sendPacket(wc, slotId, { t: 'batalha', ev: [{ k: 'centro', motivo: 'morte' }] });
-  assert.deepEqual(healActions(), []);
-  sendPacket(wc, slotId, { t: 'estado', state: { noCentro: true } });
-  assert.deepEqual(healActions(), ['game:center-heal']);
-
-  sendPacket(wc, slotId, { t: 'estado', state: { pkMud: [{ ...pokemon, hp: 0 }] } });
-  assert.deepEqual(healActions(), ['game:center-heal']);
-  sendPacket(wc, slotId, { t: 'batalha', ev: [{ k: 'joy', fala: 'jaCurado' }] });
-  assert.deepEqual(healActions(), ['game:center-heal', 'game:hunt-select']);
-  assert.equal(wc.sent.find(({ channel }) => channel === 'game:hunt-select').payload.slug, hunt.slug);
-
-  // Another wipe while the resume is in flight starts healing again. This time
-  // the updated HP arrives without a Nurse Joy event.
-  sendPacket(wc, slotId, { t: 'batalha', ev: [{ k: 'centro', motivo: 'morte' }] });
-  assert.equal(healActions().at(-1), 'game:center-heal');
-  sendPacket(wc, slotId, { t: 'estado', state: { pkMud: [pokemon] } });
-  assert.deepEqual(healActions(), ['game:center-heal', 'game:hunt-select', 'game:center-heal', 'game:hunt-select']);
-  harness.invoke('client:set-auto-heal', { slotId, enabled: false });
-});
-
-
 test('dashboard IPC channels refuse renderers other than the main window', async () => {
   const wc = await startSlot('farm-2');
   await assert.rejects(
@@ -482,34 +435,109 @@ test('dashboard auto-potion preference is validated and scoped per account', asy
   );
 });
 
-test('capture dispatch releases stale reservations and advances on either battle event format', async (t) => {
+test('capture dispatch keeps several throws in flight, settles vanished bodies and retries rejected throws', async (t) => {
   const slotId = 'farm-3';
   const wc = await startSlot(slotId);
   t.after(() => harness.invoke('client:slot-action', { slotId, action: 'hibernate' }));
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
-  sendPacket(wc, slotId, { t: 'welcome', estado: { ...PLAYER, balls: { 1: 5 } }, ballCatalog: [{ id: 1 }] });
+  sendPacket(wc, slotId, { t: 'welcome', estado: { ...PLAYER, balls: { 1: 9 } }, ballCatalog: [{ id: 1 }] });
   await harness.invoke('client:set-auto-capture', { slotId, enabled: true });
   const throws = () => wc.sent.filter(message => message.channel === 'game:ball-throw').map(message => message.payload);
-  sendPacket(wc, slotId, { t: 'campo.init', mobs: [1, 2, 3, 4, 5].map(s => ({ s, x: true, xr: s === 4 ? 10 : 30000 })) });
-  assert.deepEqual(throws().map(request => request.slot), [1]);
+  const slots = () => throws().map(request => request.slot);
   const acceptThrow = (request) => harness.ipc.on.get('game:ball-throw-result')(
     mainFrameEvent(wc),
     { slotId, requestId: request.requestId, sent: true },
   );
-  acceptThrow(throws()[0]);
-  t.mock.timers.tick(20);
+
+  // The body about to vanish goes first; throws are spaced and at most three are in flight.
+  sendPacket(wc, slotId, { t: 'campo.init', mobs: [1, 2, 3, 4, 5].map(s => ({ s, x: true, xr: s === 4 ? 10 : 30000 })) });
+  assert.deepEqual(slots(), [4]);
+  t.mock.timers.tick(150);
+  assert.deepEqual(slots(), [4, 1]);
+  t.mock.timers.tick(150);
+  assert.deepEqual(slots(), [4, 1, 2]);
+  t.mock.timers.tick(150);
+  assert.equal(throws().length, 3, 'no more than three throws in flight');
+  throws().forEach(acceptThrow);
+
+  // Body 2 leaves the ground after its throw (settled), body 3 gets up untried, body 6 falls.
   sendPacket(wc, slotId, { t: 'campo', fora: [2], mobs: [{ s: 3, x: false }, { s: 6, x: true }] });
+  assert.deepEqual(slots(), [4, 1, 2, 5]);
+
+  // A battle event in either format confirms a throw and frees its place.
   sendPacket(wc, slotId, { t: 'batalha', ev: [{ k: 'bola', s: 1 }] });
-  assert.deepEqual(throws().map(request => request.slot), [1, 5]);
-  acceptThrow(throws()[1]);
+  t.mock.timers.tick(150);
+  assert.deepEqual(slots(), [4, 1, 2, 5, 6]);
+  acceptThrow(throws()[3]);
   sendPacket(wc, slotId, { t: 'batalha', ev: [{ t: 'bola', slot: 5 }] });
-  assert.deepEqual(throws().map(request => request.slot), [1, 5, 6]);
+
+  // A rejected socket write is retried with a new request.
   const rejected = throws().at(-1);
   harness.ipc.on.get('game:ball-throw-result')(mainFrameEvent(wc), { slotId, requestId: rejected.requestId, sent: false });
   t.mock.timers.tick(250);
-  assert.equal(throws().length, 4);
   assert.equal(throws().at(-1).slot, 6);
   assert.notEqual(throws().at(-1).requestId, rejected.requestId);
+
+  const state = await harness.invoke('client:get-state');
+  assert.equal(state.slots[slotId].autoCapture.bodies, 6);
+  assert.equal(state.slots[slotId].autoCapture.missed, 1, 'body 3 got up before its turn');
+  await harness.invoke('client:set-auto-capture', { slotId, enabled: false });
+});
+
+test('catching a body while more Pokemon die at once does not let delayed estado skip the new bodies', async (t) => {
+  const slotId = 'farm-3';
+  const wc = await startSlot(slotId);
+  t.after(() => harness.invoke('client:slot-action', { slotId, action: 'hibernate' }));
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  sendPacket(wc, slotId, { t: 'welcome', estado: { ...PLAYER, balls: { 3: 50 } }, ballCatalog: [{ id: 3, catchRate: 30 }] });
+  await harness.invoke('client:set-auto-capture', { slotId, enabled: true });
+  const throws = () => wc.sent.filter(message => message.channel === 'game:ball-throw').map(message => message.payload);
+  const acceptThrow = (request) => harness.ipc.on.get('game:ball-throw-result')(
+    mainFrameEvent(wc),
+    { slotId, requestId: request.requestId, sent: true },
+  );
+
+  // Body 1 dies; we throw at slot 1.
+  sendPacket(wc, slotId, { t: 'campo.init', mobs: [{ s: 1, x: true, xr: 30000, n: 'Ancient Pupitar', nv: 150 }] });
+  assert.equal(throws().length, 1);
+  acceptThrow(throws()[0]);
+
+  // Body 1 is confirmed by battle event, and at the same time bodies 2 and 3 die.
+  sendPacket(wc, slotId, { t: 'batalha', ev: [{ k: 'bola', slot: 1, ballId: 3 }] });
+  sendPacket(wc, slotId, {
+    t: 'campo',
+    fora: [1],
+    mobs: [
+      { s: 2, x: true, xr: 30000, n: 'Ancient Pupitar', nv: 150 },
+      { s: 3, x: true, xr: 30000, n: 'Ancient Pupitar', nv: 150 },
+    ],
+  });
+  t.mock.timers.tick(150);
+  assert.deepEqual(throws().map(request => request.slot), [1, 2]);
+  acceptThrow(throws()[1]);
+
+  // Delayed estado from body 1 arrives (50 -> 49) while body 2 is in flight.
+  sendPacket(wc, slotId, { t: 'estado', estado: { balls: { 3: 49 } } });
+  t.mock.timers.tick(150);
+  assert.deepEqual(throws().map(request => request.slot), [1, 2, 3]);
+  acceptThrow(throws()[2]);
+
+  // Body 3 succeeds, while body 2's first throw was ignored by the server and stays on the ground.
+  sendPacket(wc, slotId, { t: 'batalha', ev: [{ k: 'bola', slot: 3, ballId: 3 }] });
+  sendPacket(wc, slotId, { t: 'campo', fora: [3] });
+  sendPacket(wc, slotId, { t: 'estado', estado: { balls: { 3: 48 } } });
+
+  // Body 2 must NOT have been falsely confirmed by body 1's estado: it retries after the timeout.
+  t.mock.timers.tick(2500);
+  assert.equal(throws().at(-1).slot, 2, 'body 2 is retried instead of left on the ground');
+  acceptThrow(throws().at(-1));
+  sendPacket(wc, slotId, { t: 'batalha', ev: [{ k: 'bola', slot: 2, ballId: 3 }] });
+  sendPacket(wc, slotId, { t: 'campo', fora: [2] });
+
+  const state = await harness.invoke('client:get-state');
+  assert.equal(state.slots[slotId].autoCapture.bodies, 3);
+  assert.equal(state.slots[slotId].autoCapture.thrown, 3);
+  assert.equal(state.slots[slotId].autoCapture.missed, 0);
   await harness.invoke('client:set-auto-capture', { slotId, enabled: false });
 });
 

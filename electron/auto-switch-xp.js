@@ -24,8 +24,12 @@ function resolveBestXpRoute(report) {
   }, null);
 }
 
-function getHuntSwitchLockDelayMs(player, now = Date.now()) {
-  const deadlines = [player?.centroLivreEm, player?.trocaHuntLivreEm]
+function getHuntSwitchLockDelayMs(player, now = Date.now(), extraDeadlines = []) {
+  const deadlines = [
+    player?.centroLivreEm,
+    player?.trocaHuntLivreEm,
+    ...(Array.isArray(extraDeadlines) ? extraDeadlines : []),
+  ]
     .map(Number)
     .filter(Number.isFinite);
   return Math.max(0, ...deadlines.map((deadline) => deadline - now));
@@ -40,49 +44,6 @@ function resolveEquippedMoveList(active) {
     ?? null;
 }
 
-function buildAutoSwitchXpSignature(player, catalogVersion, currentZone, pokedexRevision = 0) {
-  if (!player) return '';
-
-  const active = Array.isArray(player.pokemons)
-    ? player.pokemons.find((pokemon) => String(pokemon.id) === String(player.activeId))
-    : null;
-  const shop = player.shop ?? player.loja ?? {};
-  const signature = {
-    catalogVersion,
-    currentZone,
-    pokedexRevision,
-    activeId: player.activeId,
-    trainerLevel: player.level,
-    partner: active && {
-      id: active.id,
-      speciesId: active.speciesId,
-      level: active.level,
-      stats: active.stats,
-      types: active.types ?? active.tipos,
-      moves: resolveEquippedMoveList(active),
-      tmAoe: active.tmAoe,
-      demoralized: active.demoralized ?? active.desmoralizado,
-    },
-    dailyElement: player.seasonalDay?.type ?? player.diaSazonal?.tipo,
-    xpBonus: player.xpBonus ?? player.bonusXp,
-    shop: {
-      vipUntil: shop.vipUntil ?? shop.vipAte,
-      boosts: shop.boosts,
-      catchUp: shop.catchUp ?? shop.atrasados,
-    },
-    guildBonusPct: player.guildBonusPct,
-    guildBoostUntil: player.guild?.boostUntil ?? player.guild?.boostAte,
-    twitch: player.twitch,
-    kick: player.kick,
-    event: player.event ?? player.evento,
-    bike: player.bike ?? player.bicicleta,
-    bounties: player.bountyBoard ?? player.bounties ?? player.recompensas,
-    automation: player.automation,
-    gymPodium: player.gymPodium ?? player.ginasioPodium,
-  };
-  return JSON.stringify(signature);
-}
-
 /**
  * Splits the Route Scout inputs into two signatures:
  * - `major`: inputs that can change which route is best (active partner identity and
@@ -92,20 +53,21 @@ function buildAutoSwitchXpSignature(player, catalogVersion, currentZone, pokedex
  * The current zone is deliberately excluded: Route Scout does not use it, and including it
  * caused a redundant full re-evaluation right after every successful switch.
  */
-function buildAutoSwitchXpSignatures(player, catalogVersion, pokedexRevision = 0) {
+function buildAutoSwitchXpSignatures(player, catalogVersion, pokedexRevision = 0, options = {}) {
   if (!player) return { major: '', minor: '' };
 
   const active = Array.isArray(player.pokemons)
     ? player.pokemons.find((pokemon) => String(pokemon.id) === String(player.activeId))
     : null;
   const shop = player.shop ?? player.loja ?? {};
-  const major = JSON.stringify({
+  const majorObj = {
     catalogVersion,
     activeId: player.activeId,
     partner: active && {
       id: active.id,
       speciesId: active.speciesId,
       types: active.types ?? active.tipos,
+      ivs: active.ivs,
       moves: resolveEquippedMoveList(active),
       tmAoe: active.tmAoe,
       demoralized: active.demoralized ?? active.desmoralizado,
@@ -116,21 +78,33 @@ function buildAutoSwitchXpSignatures(player, catalogVersion, pokedexRevision = 0
       vipUntil: shop.vipUntil ?? shop.vipAte,
       boosts: shop.boosts,
       catchUp: shop.catchUp ?? shop.atrasados,
+      serverMedianLevel: shop.serverMedianLevel ?? shop.medianaServidor,
     },
     guildBonusPct: player.guildBonusPct,
     guildBoostUntil: player.guild?.boostUntil ?? player.guild?.boostAte,
-    twitch: player.twitch,
-    kick: player.kick,
+    twitch: player.twitch ? { pct: player.twitch.pct, xp: player.twitch.bonus?.xp } : null,
+    kick: player.kick ? { pct: player.kick.pct, xp: player.kick.bonus?.xp } : null,
     event: player.event ?? player.evento,
     bike: player.bike ?? player.bicicleta,
     bounties: player.bountyBoard ?? player.bounties ?? player.recompensas,
-    automation: player.automation,
-    gymPodium: player.gymPodium ?? player.ginasioPodium,
-  });
+    automation: player.automation
+      ? {
+          prey: player.automation.prey,
+          bounties: player.automation.bounties,
+          autoPotion: player.automation.autoPotion,
+        }
+      : null,
+    gymPodium: player.gymPodium ?? player.gyms ?? player.ginasiosPodio ?? player.ginasios,
+  };
+  if (typeof options.effectiveAutoPotion === 'boolean') {
+    majorObj.effectiveAutoPotion = options.effectiveAutoPotion;
+  }
+  const major = JSON.stringify(majorObj);
   const minor = JSON.stringify({
     pokedexRevision,
     trainerLevel: player.level,
     partnerLevel: active?.level,
+    maxHp: active?.maxHp,
     stats: active?.stats,
   });
   return { major, minor };
@@ -140,6 +114,5 @@ module.exports = {
   isValidHuntSlug,
   resolveBestXpRoute,
   getHuntSwitchLockDelayMs,
-  buildAutoSwitchXpSignature,
   buildAutoSwitchXpSignatures,
 };

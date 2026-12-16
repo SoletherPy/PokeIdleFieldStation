@@ -5,8 +5,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { firstTeamPokemon } = require('../electron/team');
-const { isAtPokemonCenter } = require('../electron/auto-heal');
 
 const mainSource = fs.readFileSync(
   path.join(__dirname, '..', 'electron', 'main.js'),
@@ -245,91 +243,6 @@ test('performance policy applies Ultra only to detached profile views', () => {
   runtime.attached = false;
   sendPerformancePolicy(runtime, 'farm-1', webContents, { lowRamMode: true });
   assert.equal(sent[1].script, 'fps:0\n{"lowRamMode":true,"ultraSaver":true}');
-});
-
-test('Auto Heal activates the first party slot at the Center and retries the cached route until arrival', () => {
-  const sent = [];
-  const scoutRequests = [];
-  const webContents = {
-    isDestroyed: () => false,
-    getURL: () => 'https://pokeidle.io/app',
-    send(channel, payload) {
-      sent.push({ channel, payload });
-    },
-  };
-  const { fn: dispatchAutoHealResume } = runMainFunction(
-    'function dispatchAutoHealResume(',
-    '\nfunction beginAutoHealResume(',
-    {
-      AUTO_HEAL_RESUME_ROUTE_CACHE_MS: 30_000,
-      scheduleAutoHealResumeRetry: () => {},
-      isAtPokemonCenter,
-      firstTeamPokemon,
-      isOfficialPokeIdleUrl: () => true,
-      evaluateSlotScout: (request) => {
-        scoutRequests.push(request);
-        return { ready: true, report: { routes: [] } };
-      },
-      resolveBestXpRoute: () => ({ slug: 'best-xp-route' }),
-      resolveAutoPotionPreference: () => false,
-      clearAutoHealResume: (runtime) => {
-        runtime.autoHeal.resumePending = false;
-      },
-      applyAutoSwitchXp: () => {},
-      console: { warn() {}, error() {} },
-    },
-  );
-  const runtime = {
-    autoHeal: {
-      enabled: true,
-      resumePending: true,
-      resumeFieldSlug: null,
-      resumeRequestId: 0,
-      resumeRequestType: null,
-      resumeLastWarning: null,
-    },
-    player: {
-      noCentro: true,
-      activeId: 8,
-      huntSlug: 'best-xp-route',
-      pokemons: [
-        { id: 8, slot: 1, level: 45 },
-        { id: 7, slot: 0, level: 20 },
-      ],
-    },
-    welcome: {},
-    currentZone: 'Pokemon Center',
-    view: { webContents },
-    status: 'running',
-    nextGameRequestId: 0,
-  };
-
-  // The saved hunt already matches, but the player is still at the Center.
-  dispatchAutoHealResume('main', runtime);
-  assert.equal(sent[0].channel, 'game:team-active');
-  assert.equal(sent[0].payload.requestId, 1);
-  assert.equal(sent[0].payload.pokemonId, 7);
-
-  runtime.player.activeId = 7;
-  dispatchAutoHealResume('main', runtime);
-  assert.equal(scoutRequests[0].partnerId, 7);
-  assert.equal(sent[1].channel, 'game:hunt-select');
-  assert.equal(sent[1].payload.requestId, 2);
-  assert.equal(sent[1].payload.slug, 'best-xp-route');
-  assert.equal(scoutRequests[0].includeBountyBoard, false);
-
-  // A retry while the map is still loading reuses the chosen route instead of re-running
-  // the full Route Scout every second.
-  dispatchAutoHealResume('main', runtime);
-  assert.equal(scoutRequests.length, 1);
-  assert.equal(sent[2].channel, 'game:hunt-select');
-  assert.equal(sent[2].payload.slug, 'best-xp-route');
-
-  runtime.autoHeal.resumeFieldSlug = 'best-xp-route';
-  runtime.player.huntSlug = 'old-route';
-  runtime.player.noCentro = false;
-  dispatchAutoHealResume('main', runtime);
-  assert.equal(runtime.autoHeal.resumePending, false);
 });
 
 test('Auto Restock reuses Scout route results for 60 seconds and invalidates on key changes', () => {

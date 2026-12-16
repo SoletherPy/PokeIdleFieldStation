@@ -2,6 +2,41 @@
 
 All notable changes to PokeIdle Field Station are documented in this file.
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- **Stream Farm** (new sidebar page, plus the Twitch/Kick toggles in Automation): for every account with a linked Twitch or Kick account, Field Station watches the official PokeIdle channels in hidden, muted, offscreen players and spends the channel points on the game's stream bonuses.
+  - Lowest quality: the player's HLS master playlist is rewritten before the page sees it, so Twitch and Kick only ever get the smallest video rendition (160p). Hidden players paint at 1 FPS.
+  - Follows the game's list of live partner channels with the PokeIdle rewards (never your own channel): by default every live channel gets a player, a player opens when a channel goes live and closes or moves when it goes offline (from the game list or the stream page itself). Players already open stay put; preferred channels and the largest balances come first when places are limited. Per-platform channel cap (1–24 or all) and a farm-wide stream limit (default 12, shared fairly between accounts); new players open three at a time.
+  - Collects the Twitch bonus chest and passes mature-content gates and cookie banners with real clicks.
+  - Redemption options per account and platform: auto-redeem on/off, bonus priority (XP, Capture, Shiny), "keep active" (top up before the bonus ends) or "stack hours" (up to a cap), points reserve, and saving points for the top bonus. "Redeem now" buttons for manual redemptions.
+  - Redemptions are confirmed from the game (bonus event or bonus timer) or the balance; failures back off from 5 minutes up to an hour.
+  - Dashboard with points earned, bonus chests, watch time, redemptions, active bonus timers, per-channel balances, farm memory use and an activity log. "Show stream" opens the player in the main window to sign in to Twitch/Kick or check a stream.
+  - Each account's own session partition is reused, so the Twitch/Kick login made while linking the account in-game carries over. Farm statistics are kept in `stream-farm-state.json`; preferences are saved with the client settings and survive a settings reset.
+
+### Changed
+
+- Lowered Stream Farm offscreen player viewport to 960x540 with disabled image animation, blocked third-party ad/tracker/stylesheet requests via CDP, `disk-cache-size` (64 MB) and `media-cache-size` (24 MB) limits, and automatic fallback to idle paint-stopping when the main window or stream viewer is hidden.
+- Dashboard, topbar, and Stream Farm cards patch DOM nodes incrementally without full innerHTML rebuilds, pause catalog-retry timers while the window is hidden, reduce background memory polling intervals outside dashboard/streams views, and keep `lastStageLayoutSig` gated so native view bounds IPC only fires when layout changes.
+- Official source launchers (`Launch_Client.bat`, `launch_client.sh`) now recognize both `PokeIdleFieldStation` and legacy `PokeIdleFarmManager` origin URLs.
+
+### Removed
+
+- Removed the **Auto Heal** automation toggle, main-process handler, and socket commands (`centro.curar` / `team.active`) since PokeIdle includes automatic healing natively.
+
+### Fixed
+
+- Auto Capture left some downed Pokémon on the ground untried, especially when catching a Pokémon while more died at the same time. Previously it sent one throw at a time with a 5-second timeout; delayed `estado` ball-count updates from an already-confirmed catch (or ambiguous inventory deltas with multiple throws in flight) could falsely mark a different body as processed; same-species slot reuse without full spawn fields (or with omitted `x` / battle `morte` on a dead slot) could keep the old processed state; and giving up after 3 timeouts abandoned bodies that still had 20+ seconds on the ground. Now up to three throws at different bodies are in flight, inventory deltas absorb already-confirmed catches and never guess between multiple in-flight throws of the same ball, same-species slot reuse is tracked across coordinates, omitted `x`, and `morte`, unconfirmed throws retry up to 10 attempts while the body remains on the ground, and any body still lying on the ground 5 seconds after confirmation is automatically rechecked and thrown at again.
+- The dashboard's Captures metric shows Auto Capture coverage ("thrown at X of Y bodies"), and `logs/main.log` records it every few minutes with untried, no-ball and unconfirmed counts.
+- Fixed Auto Capture accounting edge cases (`packetType` forwarding on failed bridge validation, `campo.init` preserving `unaccountedConfirmations`, `fora` before settle avoiding `stats.thrown` double-counting, and external ball throws via `recordExternalAutoCaptureBall`).
+- Fixed Auto Switch XP falsely disabling during temporary OAuth login redirects, blocked involuntary hunt-switching in Safari/Tower/Boss/House scenes, avoided signature invalidation on `twitch.oficiais` viewer count updates, and added `ginasiosPodio` and `effectiveAutoPotion` signature inputs plus attack/switch lock tracking.
+- Fixed Auto Restock packet validation when `player.automation` contains `null` fields and prevented unfunded potion/revive plans from replacing configured item IDs with out-of-stock items.
+- Fixed Route Scout telemetry 10-minute periodic flushes corrupting cumulative `clearsPerHour` (`waveWindowStartedAt`), capped `burstHistory`, cleared scout combat memoization when catalogs reload, and fixed non-purchasable balls (e.g. Beast Ball) and non-NPC heal items leaving session `spendComplete` false.
+- Fixed Stream Farm HLS master playlist parsing (`#EXT-X-I-FRAME-STREAM-INF`, audio-only codec selection, relative URIs), compact number parsing (`mill.`, `1.250K`), `@handle`/URL channel normalization, synchronous point-deduction race before confirm click (`watcher.pending`), raid/SPA URL drift detection, hibernated-slot skip cleanup, `hideChat` style cleanup, and main-window viewer detach ordering.
+
 ## [0.2.2] - 2026-12-15
 
 ### Changed
