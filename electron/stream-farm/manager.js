@@ -881,10 +881,7 @@ function createStreamFarm({
   }
 
   // ---- Redemption ------------------------------------------------------------------------------
-  const delay = (ms) => new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    timer.unref?.();
-  });
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   async function locate(stream, options) {
     if (!isAlive(stream)) return { found: false, detail: 'stream-closed' };
