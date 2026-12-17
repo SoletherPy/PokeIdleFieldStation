@@ -19,12 +19,17 @@ const {
   readPlatformInfo,
   normalizePlatformPreferences,
   normalizeStreamFarmConfig,
+  effectiveChannelBudget,
+  filterFreshBalances,
   eligibleChannels,
   pickChannels,
   planRedemption,
   affordableRedemptions,
 } = require('./planner');
 const { buildProbeScript, buildLocateScript } = require('./page-scripts');
+const { createBalanceHistory } = require('./lite/balance-history');
+const { createRedemptionBroker } = require('./lite/redemption-broker');
+const { createLiteScheduler } = require('./lite/scheduler');
 
 const TICK_MS = 20_000;
 const MAX_NEW_STREAMS_PER_TICK = 3;
@@ -51,6 +56,10 @@ const STATE_FILE = 'stream-farm-state.json';
 const STREAM_BLOCKED_URLS = Object.freeze([
   '*://*.ext-twitch.tv/*',
   '*://*.imasdk.googleapis.com/*',
+  '*://*.googlesyndication.com/*',
+  '*://*.doubleclick.net/*',
+  '*://*.adtrafficquality.google/*',
+  '*://*.tiktok.com/*',
   '*://static-cdn.jtvnw.net/emoticons/*',
   '*://static-cdn.jtvnw.net/badges/*',
   '*://static-cdn.jtvnw.net/previews-ttv/*',
@@ -106,6 +115,7 @@ function createStreamFarm({
   dataDir,
   logger = console,
   now = () => Date.now(),
+  liteOptions = {},
 }) {
   const watchers = new Map();
   const log = [];
@@ -127,6 +137,7 @@ function createStreamFarm({
   let viewer = null;
   const statePath = dataDir ? path.join(dataDir, STATE_FILE) : null;
   const store = loadStore();
+  const history = createBalanceHistory({ dataDir, logger, now });
 
   function markDirty() {
     publicStateRevision += 1;
@@ -257,6 +268,7 @@ function createStreamFarm({
         offlineUntil: {},
         localBonusUntil: {},
         redemptions: [],
+        fallbackReason: null,
       };
       watchers.set(key, watcher);
     }
@@ -410,7 +422,7 @@ function createStreamFarm({
     });
   }
 
-  function createStream(watcher, index, channel) {
+  function createStream(watcher, index, channel, { silent = false } = {}) {
     const partition = prepareSession(watcher.slotId);
     const win = new BrowserWindow({
       show: false,
@@ -497,7 +509,9 @@ function createStreamFarm({
       stream.win = null;
     });
     wc.loadURL(channelUrl(watcher.platform, channel.login)).catch(() => {});
-    addLog(watcher.slotId, watcher.platform, 'info', 'watch-start', { channel: stream.name });
+    if (!silent) {
+      addLog(watcher.slotId, watcher.platform, 'info', 'watch-start', { channel: stream.name });
+    }
     return stream;
   }
 
@@ -515,6 +529,8 @@ function createStreamFarm({
     stream.playing = false;
     stream.balance = null;
     stream.balanceAt = 0;
+    stream.earned = 0;
+    stream.chests = 0;
     stream.stallStrikes = 0;
     stream.offlineStrikes = 0;
     stream.raidStrikes = 0;
@@ -586,30 +602,54 @@ function createStreamFarm({
     return null;
   }
 
+  function effectiveModeFor(watcher, prefs = preferencesFor(watcher.slotId, watcher.platform)) {
+    return prefs?.mode === 'lite' && !watcher.fallbackReason ? 'lite' : 'browser';
+  }
+
+  function activeStreamsFor(watcher, prefs = preferencesFor(watcher.slotId, watcher.platform)) {
+    return effectiveModeFor(watcher, prefs) === 'lite'
+      ? liteScheduler.getStreams(watcher.slotId, watcher.platform)
+      : watcher.streams;
+  }
+
+  function teardownWatcherAllModes(watcher) {
+    destroyStreams(watcher);
+    liteScheduler.stopWatcher(watcher.slotId, watcher.platform);
+  }
+
   // Works out what a watcher wants this tick. Watchers that cannot farm close their players;
   // the others report how many live partner channels they could watch.
   function prepareWatcher(watcher) {
     const prefs = preferencesFor(watcher.slotId, watcher.platform);
+    const mode = effectiveModeFor(watcher, prefs);
     if (paused) {
-      destroyStreams(watcher);
+      teardownWatcherAllModes(watcher);
       watcher.status = prefs.enabled ? 'paused' : 'disabled';
-      return { watcher, prefs: { ...prefs, enabled: false }, active: false, keep: 0 };
+      return { watcher, prefs: { ...prefs, enabled: false }, mode, active: false, keep: 0 };
     }
     if (!prefs.enabled || !isAllowed()) {
-      destroyStreams(watcher);
+      teardownWatcherAllModes(watcher);
       watcher.status = prefs.enabled ? 'wrong-game' : 'disabled';
-      return { watcher, prefs, active: false, keep: 0 };
+      return { watcher, prefs, mode, active: false, keep: 0 };
     }
     if (isSlotHibernated(watcher.slotId)) {
-      destroyStreams(watcher);
+      teardownWatcherAllModes(watcher);
+      broker.cancelSlot(watcher.slotId, 'hibernated');
       watcher.status = 'waiting-game';
-      return { watcher, prefs, active: false, keep: 0 };
+      return { watcher, prefs, mode, active: false, keep: 0 };
     }
     const info = currentInfo(watcher);
     if (!info) {
+      const t0 = now();
+      if (mode === 'lite') {
+        destroyStreams(watcher);
+        const currentLite = liteScheduler.getStreams(watcher.slotId, watcher.platform);
+        watcher.status = currentLite.length ? watcher.status : 'waiting-game';
+        return { watcher, prefs, mode, active: false, keep: currentLite.length };
+      }
+      liteScheduler.stopWatcher(watcher.slotId, watcher.platform);
       // Without fresh game data the current players keep farming; closed/crashed players or
       // channels the page itself reported offline are removed.
-      const t0 = now();
       for (const stream of [...watcher.streams]) {
         if (!isAlive(stream) || stream.status === 'crashed' || (watcher.offlineUntil[stream.login] || 0) > t0) {
           if ((watcher.offlineUntil[stream.login] || 0) > t0) {
@@ -620,20 +660,23 @@ function createStreamFarm({
         }
       }
       watcher.status = watcher.streams.length ? watcher.status : 'waiting-game';
-      return { watcher, prefs, active: false, keep: watcher.streams.length };
+      return { watcher, prefs, mode, active: false, keep: watcher.streams.length };
     }
     if (!info.available || !info.linked) {
-      destroyStreams(watcher);
+      teardownWatcherAllModes(watcher);
       watcher.status = info.available ? 'not-linked' : 'unavailable';
-      return { watcher, prefs, active: false, keep: 0 };
+      return { watcher, prefs, mode, active: false, keep: 0 };
     }
+    if (mode === 'lite') destroyStreams(watcher);
+    else liteScheduler.stopWatcher(watcher.slotId, watcher.platform);
+
     const t = now();
     for (const [login, until] of Object.entries(watcher.offlineUntil)) {
       if (until <= t) delete watcher.offlineUntil[login];
     }
     const eligible = eligibleChannels(info, { offlineUntil: watcher.offlineUntil, now: t, platform: watcher.platform });
-    const cap = prefs.maxStreams > 0 ? prefs.maxStreams : Infinity;
-    return { watcher, prefs, info, active: true, keep: 0, wanted: Math.min(cap, eligible.length) };
+    const cap = effectiveChannelBudget({ ...prefs, mode }, watcher.platform);
+    return { watcher, prefs, info, mode, active: true, keep: 0, wanted: Math.min(cap, eligible.length) };
   }
 
   // Shares the farm-wide stream limit fairly: one channel per watcher per round, so every
@@ -657,13 +700,40 @@ function createStreamFarm({
   }
 
   function applyWatcher(plan, count, ctx) {
-    const { watcher, info } = plan;
+    const { watcher, info, mode } = plan;
     if (watcher.busy) return;
     const t = now();
     watcher.wanted = plan.wanted;
     watcher.limited = count < plan.wanted;
-    const balances = Object.fromEntries(Object.entries(balancesFor(watcher.slotId, watcher.platform))
-      .map(([login, entry]) => [login, Number(entry?.balance) || 0]));
+    const balances = filterFreshBalances(balancesFor(watcher.slotId, watcher.platform), { now: t });
+    const eligibleList = eligibleChannels(info, { offlineUntil: watcher.offlineUntil, now: t, platform: watcher.platform });
+    const liveLogins = new Set(eligibleList.map((channel) => channel.login));
+    const stopReason = (stream) => (liveLogins.has(stream.login) ? 'limit' : 'offline');
+
+    if (mode === 'lite') {
+      const currentLite = liteScheduler.getStreams(watcher.slotId, watcher.platform);
+      const desired = pickChannels(info, {
+        count,
+        current: currentLite.map((stream) => stream.login),
+        preferred: plan.prefs.preferredChannels,
+        balances,
+        offlineUntil: watcher.offlineUntil,
+        now: t,
+        platform: watcher.platform,
+      });
+      plan.liteDesired = desired;
+      plan.liteEligible = [...liveLogins];
+      if (!desired.length) {
+        const hadStreams = currentLite.length > 0;
+        liteScheduler.stopWatcher(watcher.slotId, watcher.platform, { logStops: true, stopReason });
+        if (hadStreams && !plan.wanted) addLog(watcher.slotId, watcher.platform, 'info', 'no-live');
+        watcher.status = plan.wanted ? 'limited' : 'no-live';
+        return;
+      }
+      if (!currentLite.some((stream) => stream.status === 'watching')) watcher.status = 'loading';
+      return;
+    }
+
     const desired = pickChannels(info, {
       count,
       current: watcher.streams.map((stream) => stream.login),
@@ -673,8 +743,6 @@ function createStreamFarm({
       now: t,
       platform: watcher.platform,
     });
-    const liveLogins = new Set(eligibleChannels(info, { offlineUntil: watcher.offlineUntil, now: t, platform: watcher.platform }).map((channel) => channel.login));
-    const stopReason = (stream) => (liveLogins.has(stream.login) ? 'limit' : 'offline');
     if (!desired.length) {
       for (const stream of watcher.streams) {
         addLog(watcher.slotId, watcher.platform, 'info', 'watch-stop', { channel: stream.name, reason: stopReason(stream) });
@@ -860,6 +928,7 @@ function createStreamFarm({
       stream.balance = result.balance;
       stream.balanceAt = t;
       recordStoredBalance(stream.slotId, stream.platform, stream.login, result.balance, t);
+      history.recordBalance(stream.slotId, stream.platform, stream.login, result.balance, t);
       if (result.balance !== prevBalance) scheduleSave();
     }
 
@@ -904,8 +973,8 @@ function createStreamFarm({
     }
   }
 
-  function deriveStatus(watcher) {
-    const streams = watcher.streams;
+  function deriveStatus(watcher, prefs = preferencesFor(watcher.slotId, watcher.platform)) {
+    const streams = activeStreamsFor(watcher, prefs);
     if (!streams.length) return;
     if (streams.some((stream) => stream.status === 'watching')) watcher.status = 'watching';
     else if (streams.some((stream) => stream.status === 'signed-out')) watcher.status = 'signed-out';
@@ -996,6 +1065,7 @@ function createStreamFarm({
       watcher.localBonusUntil[pending.type] = { until, at: now() };
     }
     totalsFor(watcher.slotId, watcher.platform).redemptions += 1;
+    history.recordSpend(watcher.slotId, watcher.platform, pending.login || cleanLogin(pending.channel), pending.cost, now());
     scheduleSave();
     addLog(watcher.slotId, watcher.platform, 'info', 'redeemed', { type: pending.type, channel: pending.channel, cost: pending.cost, ...extra });
     emitChange();
@@ -1031,7 +1101,159 @@ function createStreamFarm({
     emitChange();
   }
 
+  // ---- Lite mode RedemptionBroker & LiteScheduler ---------------------------------------------
+  const broker = createRedemptionBroker({
+    openChannelWindow: ({ slotId, platform, channel }) => {
+      const watcher = watcherFor(slotId, platform);
+      const stream = createStream(watcher, 0, channel, { silent: true });
+      markDirty();
+      return stream;
+    },
+    probeChannelWindow: async (stream) => {
+      if (!isAlive(stream)) return { loggedIn: null, balance: null, clicks: [] };
+      try {
+        const res = await stream.wc.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{
+          code: buildProbeScript({ platform: stream.platform, hideChat: true, autoplay: true }),
+        }]);
+        if (res && typeof res === 'object' && Number.isFinite(res.balance) && res.loggedIn !== false) {
+          const t = now();
+          stream.balance = res.balance;
+          recordStoredBalance(stream.slotId, stream.platform, stream.login, res.balance, t);
+          history.recordBalance(stream.slotId, stream.platform, stream.login, res.balance, t);
+          scheduleSave();
+        }
+        return res || { loggedIn: null, balance: null, clicks: [] };
+      } catch {
+        return { loggedIn: null, balance: null, clicks: [] };
+      }
+    },
+    runRedeemSteps,
+    destroyChannelWindow: (stream) => {
+      destroyStream(stream);
+      markDirty();
+    },
+    clickPoint: (stream, click) => trustedClick(stream, click),
+    logger,
+    now,
+    ...(liteOptions.brokerOptions || {}),
+  });
+
+  const liteScheduler = createLiteScheduler({
+    BrowserWindow,
+    prepareSession,
+    broker,
+    history,
+    workerBuilders: liteOptions.workerBuilders,
+    createHost: liteOptions.createHost,
+    nextStreamId: () => nextStreamId++,
+    notLiveCooldownMs: NOT_LIVE_COOLDOWN_MS,
+    tickCapMs: TICK_MS * 3,
+    logger,
+    now,
+    onBalance: (slotId, platform, login, balance, at, gained) => {
+      const prev = balancesFor(slotId, platform)[login]?.balance;
+      if (gained > 0) {
+        totalsFor(slotId, platform).earned += gained;
+      }
+      recordStoredBalance(slotId, platform, login, balance, at);
+      history.recordBalance(slotId, platform, login, balance, at);
+      if (balance !== prev || gained > 0) scheduleSave();
+      markDirty();
+    },
+    onWatchTime: (slotId, platform, deltaMs) => {
+      totalsFor(slotId, platform).watchMs += deltaMs;
+      scheduleSave();
+    },
+    onChest: (slotId, platform, channelName) => {
+      totalsFor(slotId, platform).chests += 1;
+      addLog(slotId, platform, 'info', 'chest', { channel: channelName });
+      scheduleSave();
+    },
+    onNotLive: (slotId, platform, login, channelName, until, { quiet = false } = {}) => {
+      const watcher = watcherFor(slotId, platform);
+      watcher.offlineUntil[login] = until;
+      if (!quiet) {
+        addLog(slotId, platform, 'warn', 'channel-not-live', { channel: channelName });
+      }
+      scheduleSync(500);
+    },
+    onFallback: (slotId, platform, reason) => {
+      const watcher = watcherFor(slotId, platform);
+      if (watcher.fallbackReason) return;
+      watcher.fallbackReason = reason;
+      addLog(slotId, platform, 'warn', 'lite-fallback', { reason });
+      emitChange();
+      scheduleSync(250);
+    },
+    onLog: (slotId, platform, level, code, params) => addLog(slotId, platform, level, code, params),
+    onChange: () => emitChange(),
+  });
+
   async function executeRedemption(watcher, plan, { manual = false } = {}) {
+    const prefs = preferencesFor(watcher.slotId, watcher.platform);
+    const mode = effectiveModeFor(watcher, prefs);
+
+    if (mode === 'lite') {
+      const vStream = liteScheduler.getStreams(watcher.slotId, watcher.platform).find((entry) => entry.login === plan.login);
+      if (!vStream) return { status: 'no-stream' };
+      watcher.busy = true;
+      const info = watcher.info;
+      const balanceBefore = vStream.balance;
+      const channelName = vStream.name || vStream.login;
+      let pendingSet = false;
+      addLog(watcher.slotId, watcher.platform, 'info', 'redeem-start', { type: plan.type, channel: channelName, cost: plan.cost, manual });
+      addLog(watcher.slotId, watcher.platform, 'info', 'broker-redeem', { type: plan.type, channel: channelName, cost: plan.cost });
+      emitChange();
+      try {
+        const outcome = await broker.redeem({
+          slotId: watcher.slotId,
+          platform: watcher.platform,
+          login: vStream.login,
+          name: channelName,
+          plan,
+          onConfirmClick: (title) => {
+            pendingSet = true;
+            watcher.pending = {
+              type: plan.type,
+              channel: channelName,
+              login: vStream.login,
+              cost: plan.cost,
+              title,
+              manual,
+              at: now(),
+              bonusBefore: Number(info?.bonusUntil?.[plan.type]) || 0,
+              balanceBefore,
+            };
+          },
+        });
+        if (!outcome.ok) {
+          if (!pendingSet || watcher.pending) {
+            recordFailure(watcher, outcome.detail, { ...outcome, type: plan.type, channel: channelName, manual });
+            return { status: 'failed', detail: outcome.detail };
+          }
+          return { status: 'sent' };
+        }
+        if (!pendingSet) {
+          watcher.pending = {
+            type: plan.type,
+            channel: channelName,
+            login: vStream.login,
+            cost: plan.cost,
+            title: outcome.title,
+            manual,
+            at: now(),
+            bonusBefore: Number(info?.bonusUntil?.[plan.type]) || 0,
+            balanceBefore,
+          };
+        }
+        emitChange();
+        return { status: 'sent' };
+      } finally {
+        watcher.busy = false;
+        markDirty();
+      }
+    }
+
     const stream = watcher.streams.find((entry) => entry.login === plan.login && isAlive(entry));
     if (!stream) return { status: 'no-stream' };
     if (stream.wc.getURL && !matchesExpectedChannel(stream.wc.getURL(), stream)) {
@@ -1095,7 +1317,7 @@ function createStreamFarm({
       return;
     }
     if (now() - pending.at < PENDING_TIMEOUT_MS) return;
-    const stream = watcher.streams.find((entry) => entry.login === pending.login);
+    const stream = activeStreamsFor(watcher).find((entry) => entry.login === pending.login);
     if (stream && Number.isFinite(pending.balanceBefore) && Number.isFinite(stream.balance) &&
         stream.balance <= pending.balanceBefore - pending.cost * 0.9) {
       recordSuccess(watcher, 'balance');
@@ -1115,10 +1337,13 @@ function createStreamFarm({
       if (local.until <= t || watcher.infoAt > local.at + 60_000) delete watcher.localBonusUntil[type];
       else bonusUntil[type] = Math.max(Number(bonusUntil[type]) || 0, local.until);
     }
-    const plan = planRedemption({ ...watcher.info, bonusUntil }, prefs, watcher.streams.map((stream) => ({
+    const mode = effectiveModeFor(watcher, prefs);
+    const streams = activeStreamsFor(watcher, prefs);
+    const plan = planRedemption({ ...watcher.info, bonusUntil }, prefs, streams.map((stream) => ({
       login: stream.login,
       balance: stream.balance,
-      redeemable: stream.loggedIn !== false && stream.status !== 'loading' && stream.status !== 'error' && isAlive(stream),
+      redeemable: stream.loggedIn !== false && stream.status !== 'loading' && stream.status !== 'error' &&
+        (mode === 'lite' ? stream.live !== false : isAlive(stream)),
     })), { now: t, blockedUntil: watcher.blockedUntil });
     if (plan) await executeRedemption(watcher, plan);
   }
@@ -1136,10 +1361,25 @@ function createStreamFarm({
     try {
       const config = normalizeStreamFarmConfig(getConfig(), accountIds);
       const plans = reconcileAll(config);
-      await Promise.all(plans.filter((plan) => plan.prefs.enabled).map(async ({ watcher, prefs }) => {
+      await Promise.all(plans.filter((plan) => plan.prefs.enabled).map(async (plan) => {
+        const { watcher, prefs } = plan;
         if (watcher.busy) return;
+        if (plan.mode === 'lite') {
+          if (plan.active && plan.liteDesired?.length) {
+            await liteScheduler.syncWatcher({
+              slotId: watcher.slotId,
+              platform: watcher.platform,
+              info: plan.info,
+              desiredLogins: plan.liteDesired,
+              eligibleLogins: plan.liteEligible,
+            });
+          }
+          deriveStatus(watcher, prefs);
+          await maybeRedeem(watcher, prefs);
+          return;
+        }
         await Promise.all(watcher.streams.map((stream) => probeStream(stream, prefs, config.hideChat)));
-        deriveStatus(watcher);
+        deriveStatus(watcher, prefs);
         await maybeRedeem(watcher, prefs);
       }));
     } catch (error) {
@@ -1177,7 +1417,13 @@ function createStreamFarm({
     if (tickTimer || disposed) return;
     tickTimer = setInterval(() => {
       if (paused) return;
-      if (anyEnabled() || [...watchers.values()].some((watcher) => watcher.streams.length)) void tick();
+      if (
+        anyEnabled() ||
+        [...watchers.values()].some((watcher) => watcher.streams.length) ||
+        liteScheduler.listWebContents().length > 0
+      ) {
+        void tick();
+      }
     }, TICK_MS);
     tickTimer.unref?.();
     scheduleSync(3_000);
@@ -1256,15 +1502,20 @@ function createStreamFarm({
     if (opts.enabled === true && !isAllowed()) return { status: 'wrong-game' };
     const config = normalizeStreamFarmConfig(getConfig(), accountIds);
     const current = config.accounts[slotId][platform];
-    const next = normalizePlatformPreferences({ ...current, ...opts });
+    const next = normalizePlatformPreferences({ ...current, ...opts }, platform);
     config.accounts[slotId][platform] = next;
     updateConfig(config);
     const watcher = watcherFor(slotId, platform);
     if (next.enabled && !current.enabled) addLog(slotId, platform, 'info', 'farm-enabled');
     if (!next.enabled && current.enabled) addLog(slotId, platform, 'info', 'farm-disabled');
-    if (opts.autoRedeem === true || opts.enabled === true) {
+    if (next.mode !== current.mode) {
+      watcher.fallbackReason = null;
+      addLog(slotId, platform, 'info', next.mode === 'lite' ? 'lite-enabled' : 'lite-disabled');
+    }
+    if (opts.autoRedeem === true || opts.enabled === true || opts.mode !== undefined) {
       watcher.blockedUntil = 0;
       watcher.failures = 0;
+      if (opts.enabled === true) watcher.fallbackReason = null;
     }
     markDirty();
     scheduleSync(150);
@@ -1292,8 +1543,14 @@ function createStreamFarm({
     const info = currentInfo(watcher);
     const reward = info?.rewards.find((entry) => entry.type === type);
     if (!reward) return { status: 'no-reward' };
-    const candidates = watcher.streams
-      .filter((stream) => isAlive(stream) && stream.status !== 'crashed' && stream.status !== 'error')
+    const prefs = preferencesFor(slotId, platform);
+    const mode = effectiveModeFor(watcher, prefs);
+    const candidates = activeStreamsFor(watcher, prefs)
+      .filter((stream) => (
+        (mode === 'lite' ? stream.live !== false : isAlive(stream)) &&
+        stream.status !== 'crashed' &&
+        stream.status !== 'error'
+      ))
       .sort((left, right) => (
         Number(right.loggedIn !== false) - Number(left.loggedIn !== false) ||
         (right.balance ?? -1) - (left.balance ?? -1)
@@ -1311,7 +1568,9 @@ function createStreamFarm({
     assertTarget(slotId, platform);
     const watcher = watcherFor(slotId, platform);
     watcher.offlineUntil = {};
+    watcher.fallbackReason = null;
     for (const stream of watcher.streams) reloadStream(stream, 'manual');
+    liteScheduler.reloadWatcher(slotId, platform);
     markDirty();
     scheduleSync(1_000);
     return { status: 'ok' };
@@ -1335,7 +1594,9 @@ function createStreamFarm({
     view.webContents.setAudioMuted(true);
     guardNavigation(view.webContents, platform, { interactive: true, partition });
     const watcher = watcherFor(slotId, platform);
-    const stream = watcher.streams.find((entry) => isAlive(entry));
+    const stream = watcher.streams.find((entry) => isAlive(entry))
+      || liteScheduler.getStreams(slotId, platform)[0]
+      || null;
     const url = stream ? channelUrl(platform, stream.login) : LOGIN_URLS[platform];
     view.webContents.loadURL(url).catch(() => {});
     viewer = { slotId, platform, view };
@@ -1357,6 +1618,7 @@ function createStreamFarm({
       for (const stream of watcher.streams) {
         if (stream.loggedIn !== true) reloadStream(stream, 'viewer-closed');
       }
+      liteScheduler.reloadWatcher(slotId, platform);
       scheduleSync(4_000);
     }
   }
@@ -1367,10 +1629,16 @@ function createStreamFarm({
   }
 
   // ---- Public state ------------------------------------------------------------------------------
-  function streamSnapshot(stream, info, reservePoints = 0) {
+  function streamSnapshot(stream, info, reservePoints = 0, currentNow = now()) {
     const reward = (type) => info?.rewards.find((entry) => entry.type === type);
+    const watchingSince = stream.playing ? stream.watchStartedAt : null;
+    const metrics = history.getChannelMetrics(stream.slotId, stream.platform, stream.login, {
+      now: currentNow,
+      watchingSince,
+    });
     return {
       id: stream.id,
+      mode: stream.mode || 'browser',
       login: stream.login,
       name: stream.name,
       url: channelUrl(stream.platform, stream.login),
@@ -1385,7 +1653,10 @@ function createStreamFarm({
       balanceAt: stream.balanceAt || null,
       earned: stream.earned,
       chests: stream.chests,
-      watchingSince: stream.playing ? stream.watchStartedAt : null,
+      heartbeats: stream.heartbeats || 0,
+      ptsPerHour: metrics.ptsPerHour,
+      counted: metrics.counted,
+      watchingSince,
       affordable: Object.fromEntries(BONUS_TYPES.map((type) => [
         type,
         affordableRedemptions(stream.balance, reward(type)?.cost ?? 0, reservePoints),
@@ -1409,23 +1680,31 @@ function createStreamFarm({
     const config = normalizeStreamFarmConfig(getConfig(), accountIds);
     const accounts = {};
     let watching = 0;
+    let openStreams = 0;
     let enabledCount = 0;
     let nextExpiryAt = 0;
     for (const slotId of accountIds) {
       accounts[slotId] = {};
       const player = getPlayer(slotId);
       cachedPlayerRefs.set(slotId, player);
+      const slotBrokerBusy = broker.isBusy(slotId);
       for (const platform of PLATFORMS) {
         const watcher = watcherFor(slotId, platform);
         const prefs = config.accounts[slotId][platform];
+        const mode = effectiveModeFor(watcher, prefs);
+        const activeStreams = activeStreamsFor(watcher, prefs);
         if (prefs.enabled) enabledCount += 1;
         const info = player ? readPlatformInfo(player, platform) : watcher.info;
         const eligible = info ? eligibleChannels(info, { offlineUntil: watcher.offlineUntil, now: currentNow, platform }) : [];
-        watching += watcher.streams.filter((stream) => stream.playing).length;
+        openStreams += activeStreams.length;
+        watching += activeStreams.filter((stream) => stream.playing).length;
         const blockedUntil = watcher.blockedUntil > currentNow ? watcher.blockedUntil : null;
         if (blockedUntil && (!nextExpiryAt || blockedUntil < nextExpiryAt)) nextExpiryAt = blockedUntil;
         accounts[slotId][platform] = {
           prefs,
+          mode,
+          fallbackReason: watcher.fallbackReason,
+          brokerBusy: slotBrokerBusy,
           status: prefs.enabled ? watcher.status : 'disabled',
           gameConnected: Boolean(player),
           available: Boolean(info?.available),
@@ -1439,12 +1718,12 @@ function createStreamFarm({
             login: channel.login,
             name: channel.name,
             viewers: channel.viewers,
-            watched: watcher.streams.some((stream) => stream.login === channel.login),
+            watched: activeStreams.some((stream) => stream.login === channel.login),
           })),
           limited: Boolean(prefs.enabled && watcher.limited),
           wanted: watcher.wanted ?? 0,
           channelCount: info?.channels?.length ?? 0,
-          streams: watcher.streams.map((stream) => streamSnapshot(stream, info, prefs.reservePoints)),
+          streams: activeStreams.map((stream) => streamSnapshot(stream, info, prefs.reservePoints, currentNow)),
           pending: watcher.pending ? { type: watcher.pending.type, channel: watcher.pending.channel, at: watcher.pending.at } : null,
           busy: watcher.busy,
           blockedUntil,
@@ -1462,7 +1741,7 @@ function createStreamFarm({
     cachedPublicState = {
       hideChat: config.hideChat,
       maxTotalStreams: config.maxTotalStreams,
-      openStreams: [...watchers.values()].reduce((sum, watcher) => sum + watcher.streams.length, 0),
+      openStreams,
       watching,
       enabledCount,
       viewer: activeViewer ? { slotId: activeViewer.slotId, platform: activeViewer.platform } : null,
@@ -1481,6 +1760,12 @@ function createStreamFarm({
         if (isAlive(stream)) entries.push({ slotId: stream.slotId, platform: stream.platform, webContents: stream.wc });
       }
     }
+    for (const entry of liteScheduler.listWebContents()) {
+      entries.push(entry);
+    }
+    for (const entry of broker.listWebContents()) {
+      entries.push(entry);
+    }
     if (viewer && !viewer.view.webContents.isDestroyed()) {
       entries.push({ slotId: viewer.slotId, platform: viewer.platform, webContents: viewer.view.webContents, viewer: true });
     }
@@ -1489,6 +1774,8 @@ function createStreamFarm({
 
   function stopAll() {
     for (const watcher of watchers.values()) destroyStreams(watcher);
+    liteScheduler.stopAll();
+    for (const slotId of accountIds) broker.cancelSlot(slotId, 'stopped');
     closeViewer({ reload: false });
     markDirty();
   }
@@ -1505,6 +1792,7 @@ function createStreamFarm({
     clearTimeout(saveTimer);
     saveTimer = null;
     flushStore();
+    history.flush();
   }
 
   function resume() {
@@ -1524,7 +1812,10 @@ function createStreamFarm({
     tickTimer = null;
     syncTimer = null;
     saveTimer = null;
+    liteScheduler.dispose();
+    broker.dispose();
     flushStore();
+    history.dispose();
   }
 
   return {

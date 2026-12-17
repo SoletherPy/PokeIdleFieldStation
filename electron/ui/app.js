@@ -1893,6 +1893,13 @@
     return text === key ? String(detail) : text;
   }
 
+  function streamFallbackReasonText(reason) {
+    if (!reason) return '';
+    const key = `streams.fallbackReason.${reason}`;
+    const text = t(key);
+    return text === key ? String(reason) : text;
+  }
+
   function streamStatusClass(status) {
     if (status === 'watching') return 'running';
     if (status === 'loading' || status === 'stalled' || status === 'waiting-game') return 'loading';
@@ -1902,14 +1909,17 @@
 
   function streamLogText(entry) {
     const params = entry.params || {};
+    const stopKey = params.reason ? `streams.stopReason.${params.reason}` : '';
+    const stopText = stopKey ? t(stopKey) : '';
     const values = {
       ...params,
-      bonus: params.type ? bonusLabel(params.type) : '',
-      channel: params.channel || '',
+      bonus: params.type ? bonusLabel(params.type) : (params.bonus || ''),
+      channel: params.channel || params.login || '',
       cost: params.cost != null ? formatInt(params.cost) : '',
       minutes: params.retryMinutes != null ? formatInt(params.retryMinutes) : '',
       reason: streamFailureText(params.detail),
-      reasonText: params.reason ? t(`streams.stopReason.${params.reason}`) : '',
+      reasonText: stopKey ? (stopText === stopKey ? String(params.reason) : stopText) : '',
+      fallbackReason: streamFallbackReasonText(params.reason || params.fallbackReason),
     };
     const key = `streams.log.${entry.code}`;
     const text = t(key, values);
@@ -1928,6 +1938,11 @@
       </li>`;
     }).join('');
     const number = (option, value, min, max) => `<input type="number" inputmode="numeric" min="${min}" max="${max}" step="1" value="${escapeHtml(value)}" data-stream-option="${option}" ${attrs}>`;
+    const concurrencyCap = Number.isFinite(Number(prefs.concurrencyCap)) ? Number(prefs.concurrencyCap) : 2;
+    const concurrencyChoices = [1, 2, 3, 4, 6, 8, 12, 24, 0];
+    if (!concurrencyChoices.includes(concurrencyCap)) {
+      concurrencyChoices.splice(concurrencyChoices.length - 1, 0, concurrencyCap);
+    }
     return `<label class="check-row"><span class="option-copy"><strong>${escapeHtml(t('streams.autoRedeem'))}</strong><small>${escapeHtml(t('streams.autoRedeemHint'))}</small></span><input class="switch" type="checkbox" data-stream-option="autoRedeem" ${attrs}${prefs.autoRedeem ? ' checked' : ''}></label>
       <div class="stream-option-grid">
         <div class="field-label"><span>${escapeHtml(t('streams.bonusOrder'))}</span><ol class="stream-bonus-order">${bonusRows}</ol></div>
@@ -1938,6 +1953,9 @@
           <label class="field-label"${prefs.redeemMode === 'stack' ? ' hidden' : ''}><span>${escapeHtml(t('streams.topUpMinutes'))}</span>${number('topUpMinutes', prefs.topUpMinutes, 1, 240)}</label>
           <label class="field-label"${prefs.redeemMode === 'stack' ? '' : ' hidden'}><span>${escapeHtml(t('streams.maxStackHours'))}</span>${number('maxStackHours', prefs.maxStackHours, 1, 168)}</label>
           <label class="field-label"><span>${escapeHtml(t('streams.reservePoints'))}</span>${number('reservePoints', prefs.reservePoints, 0, 10000000)}</label>
+          <label class="field-label"><span>${escapeHtml(t('streams.concurrencyCap'))}</span><select data-stream-option="concurrencyCap" ${attrs}>
+            ${concurrencyChoices.map((count) => `<option value="${count}"${concurrencyCap === count ? ' selected' : ''}>${escapeHtml(count ? formatInt(count) : t('streams.maxStreamsAll'))}</option>`).join('')}
+          </select><small class="field-hint">${escapeHtml(t('streams.concurrencyCapHint'))}</small></label>
           <label class="field-label"><span>${escapeHtml(t('streams.maxStreams'))}</span><select data-stream-option="maxStreams" ${attrs}>
             ${[0, 1, 2, 3, 4, 6, 8, 12, 16, 24].map((count) => `<option value="${count}"${prefs.maxStreams === count ? ' selected' : ''}>${escapeHtml(count ? formatInt(count) : t('streams.maxStreamsAll'))}</option>`).join('')}
           </select><small class="field-hint">${escapeHtml(t('streams.maxStreamsHint'))}</small></label>
@@ -1963,6 +1981,7 @@
       return `<section class="stream-platform" data-stream-platform="${platform}">
         <header class="stream-platform-head">
           <h4>${stationGlyph(platform)}<span></span></h4>
+          <span class="stream-mode-pill" hidden></span>
           <span class="status-badge"><span class="status-dot" aria-hidden="true"></span><span class="status-text"></span></span>
           <label class="stream-enable"><span class="sr-only"></span><input class="switch" type="checkbox" data-stream-option="enabled" ${attrs}></label>
         </header>
@@ -1973,6 +1992,10 @@
           <span class="stream-actions-spacer"></span>
           ${redeemButtons}
         </div>
+        <label class="check-row stream-lite-row">
+          <span class="option-copy"><strong class="stream-lite-title"></strong><small class="stream-lite-hint"></small></span>
+          <input class="switch" type="checkbox" data-stream-option="liteMode" ${attrs}>
+        </label>
         <details class="stream-options" data-stream-options="${key}"${streamUi.openOptions.has(key) ? ' open' : ''}>
           <summary class="session-summary-heading"><strong></strong>${stationGlyph('chevron')}</summary>
           <div class="stream-options-body" data-stream-form="${key}"></div>
@@ -1997,6 +2020,7 @@
       platforms[platform] = {
         section: sec,
         titleEl: sec.querySelector('.stream-platform-head h4 > span:last-child'),
+        modePillEl: sec.querySelector('.stream-mode-pill'),
         badgeEl: sec.querySelector('.status-badge'),
         dotEl: sec.querySelector('.status-badge .status-dot'),
         statusTextEl: sec.querySelector('.status-text'),
@@ -2008,6 +2032,9 @@
         viewerLabelEl: sec.querySelector('[data-stream-action="viewer"] > span:last-child'),
         reloadBtn: sec.querySelector('[data-stream-action="reload"]'),
         redeemBtns,
+        liteTitleEl: sec.querySelector('.stream-lite-title'),
+        liteHintEl: sec.querySelector('.stream-lite-hint'),
+        liteInput: sec.querySelector('[data-stream-option="liteMode"]'),
         optionsDetails: sec.querySelector('.stream-options'),
         optionsSummaryEl: sec.querySelector('.stream-options summary strong'),
         optionsBodyEl: sec.querySelector('.stream-options-body'),
@@ -2056,14 +2083,24 @@
     const streamRows = streams.map((stream) => {
       const quality = stream.quality?.height
         ? t('streams.quality', { height: stream.quality.height })
-        : (stream.rendition?.height ? t('streams.quality', { height: stream.rendition.height }) : '—');
+        : stream.rendition?.height
+          ? t('streams.quality', { height: stream.rendition.height })
+          : stream.mode === 'lite'
+            ? t('streams.liteTag')
+            : '—';
       const balance = stream.balance != null ? t('streams.balance', { points: formatInt(stream.balance) }) : t('streams.balanceUnknown');
       const meta = [
         quality,
+        stream.ptsPerHour != null ? t('streams.ratePerHour', { rate: formatInt(stream.ptsPerHour) }) : '',
         stream.earned ? t('streams.earned', { points: formatInt(stream.earned) }) : '',
         stream.chests ? t('streams.chests', { count: formatInt(stream.chests) }) : '',
         stream.watchingSince ? t('streams.watchingSince', { time: formatDurationShort(now - stream.watchingSince) }) : '',
       ].filter(Boolean).join(' · ');
+      const countedBadge = stream.counted === true
+        ? `<span class="stream-counted-badge counted">${escapeHtml(t('streams.counted'))}</span>`
+        : stream.counted === false
+          ? `<span class="stream-counted-badge uncounted" title="${escapeHtml(t('streams.notCountedHint'))}">${escapeHtml(t('streams.notCounted'))}</span>`
+          : '';
       const cheapest = STREAM_BONUS_TYPES
         .map((type) => ({ type, count: stream.affordable?.[type] || 0 }))
         .filter((entry) => entry.count > 0 && (prefs.bonuses || []).includes(entry.type))[0];
@@ -2072,7 +2109,7 @@
       return `<li class="stream-row">
         <span class="status-dot ${streamStatusClass(stream.status)}" aria-hidden="true"></span>
         <div class="stream-row-main">
-          <strong>${escapeHtml(stream.name || stream.login)}</strong>
+          <div class="stream-row-head"><strong>${escapeHtml(stream.name || stream.login)}</strong>${countedBadge}</div>
           <small>${escapeHtml(`${streamStatusText !== streamStatusKey ? streamStatusText : stream.status} · ${meta}`)}</small>
           ${cheapest ? `<small class="stream-affordable">${escapeHtml(t('streams.affordable', { count: formatInt(cheapest.count), bonus: bonusLabel(cheapest.type) }))}</small>` : ''}
         </div>
@@ -2090,6 +2127,18 @@
       ? (status === 'no-live' || status === 'waiting-game' ? t(`streams.status.${status}`) : t('streams.noStreams'))
       : '';
     const notes = [];
+    if (prefs.mode === 'lite') {
+      notes.push(`<p class="stream-note">${escapeHtml(t('streams.liteTosNotice'))}</p>`);
+      if (prefs.concurrencyCap > 0) {
+        notes.push(`<p class="stream-note">${escapeHtml(t('streams.concurrencyCapInfo', { cap: formatInt(prefs.concurrencyCap) }))}</p>`);
+      }
+    }
+    if (data.fallbackReason) {
+      notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.liteFallbackNote', { reason: streamFallbackReasonText(data.fallbackReason) }))}</p>`);
+    }
+    if (data.brokerBusy) {
+      notes.push(`<p class="stream-note">${escapeHtml(t('streams.brokerActive'))}</p>`);
+    }
     if (data.limited) {
       notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.limited', { watching: formatInt(streams.length), live: formatInt(data.wanted || liveCount) }))}</p>`);
     }
@@ -2114,6 +2163,9 @@
     const rewards = new Map((data.rewards || []).map((reward) => [reward.type, reward]));
 
     setElText(pRef.titleEl, platformLabel(platform));
+    const isLiteActive = data.mode === 'lite';
+    pRef.modePillEl.hidden = !isLiteActive;
+    if (isLiteActive) setElText(pRef.modePillEl, t('streams.liteTag'));
     const badgeClass = `status-badge ${statusClass}`.trim();
     if (pRef.badgeEl.className !== badgeClass) pRef.badgeEl.className = badgeClass;
     const dotClass = `status-dot ${statusClass}`.trim();
@@ -2124,6 +2176,13 @@
     setElText(pRef.enableSrText, `${t('streams.enable')} · ${platformLabel(platform)}`);
     if (document.activeElement !== pRef.enableInput && pRef.enableInput.checked !== Boolean(prefs.enabled)) {
       pRef.enableInput.checked = Boolean(prefs.enabled);
+    }
+
+    setElText(pRef.liteTitleEl, t('streams.liteMode'));
+    setElText(pRef.liteHintEl, t('streams.liteModeHint'));
+    const wantLite = prefs.mode === 'lite';
+    if (document.activeElement !== pRef.liteInput && pRef.liteInput.checked !== wantLite) {
+      pRef.liteInput.checked = wantLite;
     }
 
     const telemetryHtml = buildStreamTelemetryHtml(platform, data);
@@ -2139,12 +2198,12 @@
     }
 
     setElText(pRef.viewerLabelEl, t('streams.showStream'));
-    pRef.reloadBtn.hidden = streams.length === 0;
+    pRef.reloadBtn.hidden = !(streams.length > 0 || Boolean(data.fallbackReason) || (prefs.enabled && prefs.mode === 'lite'));
     const reloadTitle = t('streams.reload');
     setElTitle(pRef.reloadBtn, reloadTitle);
     setElAttr(pRef.reloadBtn, 'aria-label', `${reloadTitle} · ${platformLabel(platform)}`);
 
-    const busy = Boolean(data.busy || data.pending);
+    const busy = Boolean(data.busy || data.brokerBusy || data.pending);
     for (const type of STREAM_BONUS_TYPES) {
       const btn = pRef.redeemBtns[type];
       const hasReward = rewards.has(type);
@@ -2290,6 +2349,7 @@
       topUpMinutes: Number(value('topUpMinutes')?.value),
       maxStackHours: Number(value('maxStackHours')?.value),
       reservePoints: Number(value('reservePoints')?.value),
+      concurrencyCap: Number(value('concurrencyCap')?.value),
       maxStreams: Number(value('maxStreams')?.value),
       saveForPriority: Boolean(value('saveForPriority')?.checked),
       preferredChannels: String(value('preferredChannels')?.value || '').split(/[\s,;]+/).filter(Boolean),
@@ -2354,7 +2414,7 @@
           showToast(message, status !== 'sent');
         } finally {
           const acct = appState?.streamFarm?.accounts?.[slotId]?.[platform];
-          btn.disabled = Boolean(acct?.busy || acct?.pending || !(acct?.streams?.length));
+          btn.disabled = Boolean(acct?.busy || acct?.brokerBusy || acct?.pending || !(acct?.streams?.length));
         }
       } else if (action === 'bonus-up') {
         const row = btn.closest('[data-bonus-row]');
@@ -2376,6 +2436,10 @@
     if (!ACCOUNT_IDS.includes(slotId) || !STREAM_PLATFORMS.includes(platform)) return;
     if (input.dataset.streamOption === 'enabled') {
       void setStreamFarmEnabled(slotId, platform, input.checked);
+      return;
+    }
+    if (input.dataset.streamOption === 'liteMode') {
+      void saveStreamOptions(slotId, platform, { mode: input.checked ? 'lite' : 'browser' });
       return;
     }
     if (input.dataset.streamOption === 'redeemMode') {

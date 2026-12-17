@@ -7,6 +7,9 @@
 const PLATFORMS = Object.freeze(['twitch', 'kick']);
 const BONUS_TYPES = Object.freeze(['xp', 'captura', 'shiny']);
 const REDEEM_MODES = Object.freeze(['keep-active', 'stack']);
+const FARM_MODES = Object.freeze(['browser', 'lite']);
+const DEFAULT_LITE_CONCURRENCY = Object.freeze({ twitch: 2, kick: 2 });
+const BALANCE_RANK_MAX_AGE_MS = 60 * 60_000;
 const DEFAULT_REDEMPTION_MINUTES = 60;
 const MAX_STREAMS_PER_PLATFORM = 24;
 const MAX_TOTAL_STREAMS = 48;
@@ -110,9 +113,11 @@ function readPlatformInfo(player, platform) {
   };
 }
 
-function defaultPlatformPreferences() {
+function defaultPlatformPreferences(platform = null) {
   return {
     enabled: false,
+    mode: 'browser',
+    concurrencyCap: DEFAULT_LITE_CONCURRENCY[platform] ?? 2,
     autoRedeem: true,
     bonuses: [...BONUS_TYPES],
     redeemMode: 'keep-active',
@@ -125,10 +130,13 @@ function defaultPlatformPreferences() {
   };
 }
 
-function normalizePlatformPreferences(raw) {
-  const defaults = defaultPlatformPreferences();
+function normalizePlatformPreferences(raw, platform = null) {
+  const defaults = defaultPlatformPreferences(platform);
   const source = raw && typeof raw === 'object' ? raw : {};
   const clamp = (value, min, max, fallback) => {
+    if (value == null || typeof value === 'boolean' || (typeof value === 'string' && !value.trim())) {
+      return fallback;
+    }
     const number = Math.round(Number(value));
     return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
   };
@@ -140,6 +148,8 @@ function normalizePlatformPreferences(raw) {
     : [];
   return {
     enabled: typeof source.enabled === 'boolean' ? source.enabled : defaults.enabled,
+    mode: FARM_MODES.includes(source.mode) ? source.mode : defaults.mode,
+    concurrencyCap: clamp(source.concurrencyCap, 0, MAX_STREAMS_PER_PLATFORM, defaults.concurrencyCap),
     autoRedeem: typeof source.autoRedeem === 'boolean' ? source.autoRedeem : defaults.autoRedeem,
     bonuses,
     redeemMode: REDEEM_MODES.includes(source.redeemMode) ? source.redeemMode : defaults.redeemMode,
@@ -160,7 +170,7 @@ function normalizeStreamFarmConfig(raw, accountIds) {
   for (const slotId of accountIds) {
     const entry = accountsSource[slotId] && typeof accountsSource[slotId] === 'object' ? accountsSource[slotId] : {};
     accounts[slotId] = Object.fromEntries(
-      PLATFORMS.map((platform) => [platform, normalizePlatformPreferences(entry[platform])]),
+      PLATFORMS.map((platform) => [platform, normalizePlatformPreferences(entry[platform], platform)]),
     );
   }
   return {
@@ -172,6 +182,51 @@ function normalizeStreamFarmConfig(raw, accountIds) {
       return Number.isFinite(number) ? Math.min(MAX_TOTAL_STREAMS, Math.max(0, number)) : DEFAULT_MAX_TOTAL_STREAMS;
     })(),
   };
+}
+
+/**
+ * Per-account × platform stream budget combining the manual `maxStreams` cap and Lite mode's
+ * `concurrencyCap` (`0` = unlimited / all live channels).
+ */
+function effectiveChannelBudget(prefs, platform = 'twitch') {
+  const manualCap = prefs?.maxStreams > 0 ? prefs.maxStreams : Infinity;
+  const concurrencyCap = prefs?.concurrencyCap ?? DEFAULT_LITE_CONCURRENCY[platform] ?? 0;
+  const liteCap = prefs?.mode === 'lite' && concurrencyCap > 0 ? concurrencyCap : Infinity;
+  return Math.min(manualCap, liteCap);
+}
+
+/**
+ * Filters stored channel balances down to fresh entries (`<= maxAgeMs` old, or plain numeric
+ * maps) so stale offline balances do not bias channel ranking.
+ */
+function filterFreshBalances(storedBalances, { now = Date.now(), maxAgeMs = BALANCE_RANK_MAX_AGE_MS } = {}) {
+  if (!storedBalances || typeof storedBalances !== 'object' || Array.isArray(storedBalances)) return {};
+  const fresh = {};
+  const seenAt = new Map();
+  for (const [rawLogin, entry] of Object.entries(storedBalances)) {
+    const login = cleanLogin(rawLogin);
+    if (!login) continue;
+    if (typeof entry === 'number') {
+      if (!Number.isFinite(entry)) continue;
+      if (!seenAt.has(login)) {
+        fresh[login] = entry;
+        seenAt.set(login, Infinity);
+      }
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
+    const at = Number(entry.at);
+    if (!Number.isFinite(at) || !(at > 0) || (now - at) > maxAgeMs) continue;
+    if (entry.balance == null || typeof entry.balance === 'boolean') continue;
+    const balance = Number(entry.balance);
+    if (!Number.isFinite(balance)) continue;
+    const prevAt = seenAt.get(login);
+    if (prevAt === undefined || at >= prevAt) {
+      fresh[login] = balance;
+      seenAt.set(login, at);
+    }
+  }
+  return fresh;
 }
 
 /** Channels that can earn redeemable points right now. */
@@ -344,6 +399,9 @@ module.exports = {
   PLATFORMS,
   BONUS_TYPES,
   REDEEM_MODES,
+  FARM_MODES,
+  DEFAULT_LITE_CONCURRENCY,
+  BALANCE_RANK_MAX_AGE_MS,
   BONUS_KEYWORDS,
   DEFAULT_REDEMPTION_MINUTES,
   MAX_STREAMS_PER_PLATFORM,
@@ -357,6 +415,8 @@ module.exports = {
   defaultPlatformPreferences,
   normalizePlatformPreferences,
   normalizeStreamFarmConfig,
+  effectiveChannelBudget,
+  filterFreshBalances,
   eligibleChannels,
   pickChannels,
   planRedemption,

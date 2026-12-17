@@ -4,8 +4,22 @@ All notable changes to PokeIdle Field Station are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Stream Farm Lite mode (opt-in per platform)**: replaces one full browser renderer per stream (~350–450 MB each) with a single lightweight same-origin worker per active account × platform (~22–25 MB private RAM, +0.15 MB per extra stream, <1 MB GPU overhead) running inside the account's isolated Chromium partition (`electron/stream-farm/lite/`).
+  - **Twitch Lite worker**: uses hash-rotation-proof raw web GraphQL (`LitePointsAndLiveContext`, `PlaybackAccessToken_Template`), 60-second `minute-watched` Rufio/Spade heartbeats with 0-byte `160p30` media playlist `HEAD` touches, and Hermes v1 realtime notifications (`points-earned`, `claim-available`, `stream-down`).
+  - **Kick Lite worker**: verifies live status via `/api/v2/channels/<slug>/info` (ignoring stale offline `playback_url` values), tracks balances via `/api/v2/channels/<slug>/points`, and maintains dedicated `websockets.kick.com/viewer/v1/connect` presence/watch-time sockets (`channel_handshake` every 15 s, `tracking.user.watch.livestream` every 120 s).
+  - **On-demand `RedemptionBroker`**: opens at most one temporary full channel page (`≤ 45 s`) per account slot when redeeming PokeIdle bonuses or claiming integrity-gated Twitch bonus chests, then destroys it immediately.
+  - **Per-channel `BalanceHistory`, `pts/h` & Counted badge**: 7-day 5-minute ring buffer (`stream-farm-history.json`) with post-redemption spend compensation, displaying rolling `pts/h` and **Counted / Not counted** badges in both Browser and Lite modes, plus automatic session fallback to Browser mode on anti-bot challenges, repeated worker crashes, or 25 minutes without point accrual.
+  - **Configurable Lite concurrency cap** (default 2 concurrent channels per platform) and standalone Windows RAM benchmark (`scripts/benchmark-stream-farm-lite.cjs`).
+
+### Changed
+
+- **Stream Farm channel ranking & memory**: channel picking now ignores stale stored balances older than 1 hour so offline channels with old points do not outrank active ones; blocked third-party ad/tracker OOPIF domains (`googlesyndication`, `doubleclick`, `adtrafficquality.google`, `tiktok`) on full stream pages; and Windows memory accounting prefers `privateBytes` over shared-DLL-inflated `workingSetSize`.
+
 ### Fixed
 
+- **Stream Farm per-channel earned counter**: retargeting a Browser-mode player window to a new channel now resets its per-channel `+N` earned points and chest counters instead of carrying over the previous channel's session delta.
 - **Stream Farm live check**: a player only counts as watching once the channel's live HLS master playlist went through the quality guard (or the page shows its LIVE badge). Channels the game still lists as live but that are offline on Kick/Twitch (their page autoplays a VOD or preview, often at 1080p) are no longer reported as "Watching", earn no watch time, and are rested for 15 minutes so the player moves to a channel that is actually live. New "Not live" status and activity-log entry.
 - **Twitch lowest-quality guard**: Twitch's player now requests the live master playlist from `usher.ttvnw.net/api/v2/channel/hls/`, which the guard did not intercept (players ran at 360p–720p instead of 160p). Both usher endpoints are intercepted again; VOD playlists stay untouched.
 

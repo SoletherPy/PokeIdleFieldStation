@@ -603,7 +603,10 @@ function collectMemorySnapshot() {
   try {
     const metrics = app.getAppMetrics();
     for (const proc of metrics) {
-      const kb = Number(proc?.memory?.workingSetSize) || 0;
+      // On Windows, workingSetSize includes ~120 MB of shared read-only Electron/OS DLL image
+      // pages per process; prefer privateBytes when available so lightweight workers report
+      // their actual private physical footprint.
+      const kb = Number(proc?.memory?.privateBytes) || Number(proc?.memory?.workingSetSize) || 0;
       totalKB += kb;
       const ownerSlot = pidToSlot.get(proc.pid);
       if (ownerSlot) {

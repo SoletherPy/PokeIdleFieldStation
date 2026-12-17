@@ -28,7 +28,15 @@ function createPreviewClient() {
     const bySlot = Object.fromEntries(ids.map((id, i) => [id, slots[id].connected ? 114 + 8 * i : 0]));
     const sharedMB = 72;
     const sf = streamFarmState();
-    const streamsMB = sf.watching * 145;
+    let streamsMB = 0;
+    for (const account of Object.values(sf.accounts)) {
+      for (const platformData of Object.values(account)) {
+        if (!platformData.streams.length && !(platformData.prefs?.enabled && platformData.mode === 'lite' && platformData.gameConnected && platformData.linked)) {
+          continue;
+        }
+        streamsMB += platformData.mode === 'lite' ? 24 : platformData.streams.length * 145;
+      }
+    }
     return structuredClone({
       version: 'preview', dataDirectory: '—', viewMode, activeSlot, config, slots, catalogLoaded: true,
       memory: { sharedMB, bySlot, streamsMB, totalMB: Object.values(bySlot).reduce((sum, n) => sum + n, sharedMB) + streamsMB },
@@ -58,7 +66,8 @@ function createPreviewClient() {
   }
   // Stream farm fixture: Main watches a Twitch channel, everything else is off.
   const streamPrefs = () => ({
-    enabled: false, autoRedeem: true, bonuses: ['xp', 'captura', 'shiny'], redeemMode: 'keep-active',
+    enabled: false, mode: 'browser', concurrencyCap: 2, autoRedeem: true,
+    bonuses: ['xp', 'captura', 'shiny'], redeemMode: 'keep-active',
     topUpMinutes: 10, maxStackHours: 6, reservePoints: 0, saveForPriority: true, preferredChannels: [], maxStreams: 0,
   });
   const streamFarm = { hideChat: true, maxTotalStreams: 12, prefs: Object.fromEntries(ids.map(id => [id, { twitch: streamPrefs(), kick: streamPrefs() }])) };
@@ -68,27 +77,39 @@ function createPreviewClient() {
     const rewards = [{ type: 'xp', cost: 1000 }, { type: 'captura', cost: 1500 }, { type: 'shiny', cost: 3000 }];
     const accounts = Object.fromEntries(ids.map(id => [id, Object.fromEntries(['twitch', 'kick'].map(platform => {
       const prefs = streamFarm.prefs[id][platform];
+      const activeMode = prefs.mode === 'lite' ? 'lite' : 'browser';
       const linked = id === 'main' || (id === 'farm-1' && platform === 'kick');
       const watching = prefs.enabled && linked && slots[id].connected;
+      const manualCap = prefs.maxStreams > 0 ? prefs.maxStreams : Infinity;
+      const liteCap = activeMode === 'lite' && prefs.concurrencyCap > 0 ? prefs.concurrencyCap : Infinity;
+      const streamCap = Math.min(manualCap, liteCap);
+      const fixtureStreams = [{
+        id: 1, login: 'meadowcast', name: 'MeadowCast', status: 'watching', playing: true,
+        mode: activeMode, quality: activeMode === 'lite' ? null : { width: 284, height: 160 },
+        ptsPerHour: 180, counted: true, heartbeats: activeMode === 'lite' ? 64 : 0,
+        loggedIn: true, balance: 2140, earned: 380, chests: 3, watchingSince: now - 64 * 60_000,
+        affordable: { xp: 2, captura: 1, shiny: 0 },
+      }, {
+        id: 2, login: 'tidepooltv', name: 'TidepoolTV', status: 'watching', playing: true,
+        mode: activeMode, quality: activeMode === 'lite' ? null : { width: 284, height: 160 },
+        ptsPerHour: 120, counted: true, heartbeats: activeMode === 'lite' ? 38 : 0,
+        loggedIn: true, balance: 640, earned: 220, chests: 2, watchingSince: now - 38 * 60_000,
+        affordable: { xp: 0, captura: 0, shiny: 0 },
+      }];
+      const streams = watching ? fixtureStreams.slice(0, streamCap) : [];
+      const watchedLogins = new Set(streams.map(s => s.login));
       return [platform, {
-        prefs, status: !prefs.enabled ? 'disabled' : !slots[id].connected ? 'waiting-game' : linked ? 'watching' : 'not-linked',
+        prefs, mode: activeMode, fallbackReason: null, brokerBusy: false,
+        status: !prefs.enabled ? 'disabled' : !slots[id].connected ? 'waiting-game' : linked ? 'watching' : 'not-linked',
         gameConnected: slots[id].connected, available: true, linked, login: linked ? `${partners[ids.indexOf(id)].toLowerCase()}_tv` : null,
         pct: 25, minutes: 60, rewards, bonusUntil: { xp: watching ? now + 42 * 60_000 : 0, captura: 0, shiny: 0 },
         liveChannels: linked ? [
-          { login: 'meadowcast', name: 'MeadowCast', viewers: 412, watched: watching },
-          { login: 'tidepooltv', name: 'TidepoolTV', viewers: 133, watched: watching },
+          { login: 'meadowcast', name: 'MeadowCast', viewers: 412, watched: watchedLogins.has('meadowcast') },
+          { login: 'tidepooltv', name: 'TidepoolTV', viewers: 133, watched: watchedLogins.has('tidepooltv') },
           { login: 'emberfield', name: 'Emberfield', viewers: 58, watched: false },
         ] : [],
-        channelCount: 6, limited: watching, wanted: watching ? 3 : 0,
-        streams: watching ? [{
-          id: 1, login: 'meadowcast', name: 'MeadowCast', status: 'watching', playing: true, quality: { width: 284, height: 160 },
-          loggedIn: true, balance: 2140, earned: 380, chests: 3, watchingSince: now - 64 * 60_000,
-          affordable: { xp: 2, captura: 1, shiny: 0 },
-        }, {
-          id: 2, login: 'tidepooltv', name: 'TidepoolTV', status: 'watching', playing: true, quality: { width: 284, height: 160 },
-          loggedIn: true, balance: 640, earned: 220, chests: 2, watchingSince: now - 38 * 60_000,
-          affordable: { xp: 0, captura: 0, shiny: 0 },
-        }] : [],
+        channelCount: 6, limited: watching && streams.length < 3, wanted: watching ? 3 : 0,
+        streams,
         pending: null, busy: false, blockedUntil: null, lastFailure: null, redemptions: [],
         totals: { earned: watching ? 380 : 0, chests: watching ? 3 : 0, redemptions: watching ? 1 : 0, watchMs: watching ? 64 * 60_000 : 0 },
         knownBalances: [],
