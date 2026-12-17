@@ -111,7 +111,7 @@ function rewriteMasterPlaylist(text, baseUrl = null) {
     .map((entry) => {
       if (!baseUrl || !entry.attrs.URI) return entry.line;
       const resolved = resolvePlaylistUri(entry.attrs.URI, baseUrl);
-      return entry.line.replace(/URI="([^"]*)"/, `URI="${resolved}"`);
+      return entry.line.replace(/URI="([^"]*)"/, () => `URI="${resolved}"`);
     });
   const chosenUri = resolvePlaylistUri(chosen.uri, baseUrl);
 

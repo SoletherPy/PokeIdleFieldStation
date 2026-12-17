@@ -7,7 +7,7 @@ const {
 } = require('./constants');
 
 function normalizeRankingMode(mode) {
-  return RANKING_METRICS[mode] ? mode : 'xp';
+  return typeof mode === 'string' && Object.hasOwn(RANKING_METRICS, mode) ? mode : 'xp';
 }
 
 function readZoneLevel(zone) {

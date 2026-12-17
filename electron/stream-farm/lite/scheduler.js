@@ -444,7 +444,7 @@ function createLiteScheduler({
           continue;
         }
 
-        if (ch?.live === true) {
+        if (ch?.live === true && ch?.watching === true) {
           vStream.live = true;
           vStream.heartbeats = ch.heartbeats || 0;
           vStream.lastHeartbeatAt = ch.lastHeartbeatAt || 0;
@@ -471,6 +471,15 @@ function createLiteScheduler({
               await handleAvailableChest(entry, host, vStream, ch, claimId, syncAt);
             }
           }
+        } else if (ch?.live === true) {
+          vStream.live = true;
+          vStream.heartbeats = ch.heartbeats || 0;
+          vStream.lastHeartbeatAt = ch.lastHeartbeatAt || 0;
+          vStream.lastError = ch.error || null;
+          accrueWatchTime(vStream, syncAt);
+          vStream.playing = false;
+          vStream.accruedAt = null;
+          vStream.status = syncAt - vStream.loadedAt < STALL_GRACE_MS ? 'loading' : 'stalled';
         } else {
           vStream.live = null;
           vStream.lastError = ch?.error || envelope.detail || null;
@@ -494,7 +503,7 @@ function createLiteScheduler({
           entry.streams.map((s) => ({
             login: s.login,
             live: s.live,
-            watchingSince: s.playing ? s.watchStartedAt : null,
+            watchingSince: s.playing ? s.watchStartedAt : (s.live === true ? s.loadedAt : null),
           })),
           { now: syncAt },
         )

@@ -4,18 +4,20 @@
 
 Field Station is the interface for PokeIdle Farm Manager. The Electron desktop client embeds four isolated sessions (**Main**, **Farm 1**, **Farm 2**, and **Farm 3**) inside one native window using separate persistent Chromium storage partitions, and includes the built-in passive **Route Scout** plus opt-in per-account automation and **Stream Farm**.
 
-Current version: **0.3.1**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current release: **0.4.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Highlights
 
 - Four fixed account slots: Main, Farm 1, Farm 2, and Farm 3 with 100% isolated cookies, storage, and logins
-- Single-window embedded Electron desktop client with instant tabs, **2x2 Grid** mode, per-slot **Hibernate** (0 MB renderer RAM when idle), a configurable Farm FPS cap in Low-RAM Grid mode, and a live RAM monitor. Low-RAM mode defaults the game's Optimized setting on when unset; hidden or minimized profiles temporarily use Ultra Battery Saver and restore their previous preference when shown again.
+- Single-window embedded Electron desktop client with custom integrated titlebar, instant tabs, **2x2**, **Focus**, and **1x2** Grid layouts, per-slot **Hibernate** (0 MB renderer RAM when idle), and live **Resource Monitor** (process/storage breakdown, RAM sparkline, *Trim RAM now*, *Clear all caches*)
+- **Performance Profiles & RAM Guard**: selectable **`performance`**, **`balanced`** (default), and **`ultra-eco`** profiles with unfocused/minimized FPS caps, hidden-slot trim pipeline, configurable **RAM Guard**, and opt-in **Anti-OOM Watchdog**
+- **Themes, Motion & UX**: 4 built-in themes (`lookout`, `midnight`, `pine-contrast`, `amber-dusk`), GPU-composited **`motionMode`** (`full` / `subtle` / `off`) + living pixel-art hero (`heroCycle`), `Ctrl+K` / `Cmd+K` **Command Palette**, global + stage-forwarded shortcuts, **System Tray** (`minimizeToTray` / `closeToTray`), configurable OS notifications (including passive shiny catch), and in-app **Auto-Update** controls
 - Built-in passive **Route Scout** (route rewards, combat estimates, Shiny and Shard rates, and Bounty Board comparisons) plus optional per-account **Auto Switch XP**, **Auto Capture**, **Auto Restock**, and **Auto Redeem Pass** controls
-- **Stream Farm**: watches the official PokeIdle Twitch and Kick channels in hidden, muted players at the lowest quality (160p) or in opt-in **Lite mode** (~22–25 MB per platform worker instead of one browser renderer per stream), tracks per-channel point rates (`pts/h`) and **Counted** status, collects Twitch bonus chests and redeems channel points for the in-game XP, Capture and Shiny bonuses you choose
+- **Stream Farm**: **Lite mode is now the default** (~22 MB per platform worker instead of one browser renderer per stream, with automatic fallback to Browser mode and manual per-platform toggle), tracks per-channel point rates (`pts/h`) and **Counted** status, collects Twitch bonus chests and redeems channel points for the in-game XP, Capture and Shiny bonuses you choose
 - Active account sessions automatically maintain at least one basic Revive, buying one when the stock is empty
 - Shared Chromium process for all four account sessions
 - Windows, macOS, and Linux support
-- English, Brazilian Portuguese, and Spanish interface languages
+- English (`en`), Brazilian Portuguese (`pt-BR`), Spanish (`es`), and Italian (`it`) interface languages
 - Local-only settings and account-partition data with safe settings reset
 
 ## Field Station dashboard
@@ -63,8 +65,8 @@ Running `npm start` opens Field Station with your existing Farm Manager logins, 
 
 With the desktop client open, you can use the following controls.
 
-- Switch instantly between **Dashboard**, **Main**, **Farm 1–3**, **2×2 Grid**, **Automation**, **Stream Farm**, and **Settings**.
-- Click **Hibernate** on any idle slot (or **Hibernate Farms**) to unload its renderer and free RAM while preserving its saved login on disk.
+- Switch instantly between **Dashboard**, **Main**, **Farm 1–3**, **Grid** (`2×2`, `Focus`, `1×2`), **Automation**, **Stream Farm**, and **Settings**—or press **`Ctrl+K`** (**`Cmd+K`** on macOS) to open the **Command Palette**.
+- Click **Hibernate** on any idle slot (or **Hibernate Farms**) to unload its renderer and free RAM while preserving its saved login on disk, or open **Resource Monitor** for per-process RAM, partition storage usage, and **Trim RAM now** / **Clear all caches**.
 - Click **Route Scout** to open its dockable route rankings and Bounty Board for any active account.
 
 ## Stream Farm
@@ -80,11 +82,11 @@ The farm follows the game's list of live partner channels: a player opens for ev
 
 The players are forced to the smallest rendition (160p) by rewriting the stream's master playlist, run in a compact `960x540` viewport with idle frame throttling and blocked third-party ad/tracker requests, and reuse disk/media cache caps. Each full browser stream typically uses about 180–380 MB of memory; the dashboard and Stream Farm views show the total, per-channel earn rate (`pts/h`), and whether a watched channel is currently **Counted** by the platform.
 
-Each platform card also offers an opt-in **Lite mode** toggle: instead of keeping one full browser player open per stream, Field Station runs a single lightweight same-origin worker (~22–25 MB private RAM, <1 MB per extra channel) inside the account's isolated session partition to verify live status, send watch-time heartbeats, and track balances, opening a temporary full channel page (`≤ 45 s`, at most one per account at a time) only when claiming an integrity-gated chest or redeeming a PokeIdle bonus. Lite mode enforces a configurable per-account concurrent-channel cap (default 2) and automatically falls back to Browser mode for the session if an anti-bot challenge occurs or no points accrue across live watched channels for 25 minutes. Credentials never leave the account's own browser origin context. Both Browser mode and Lite mode are automation that Twitch or Kick may detect, stop counting, or restrict under their terms of service; Lite mode is opt-in and used at your own risk.
+**Lite mode is now the default** for both Twitch and Kick (with automatic fallback to Browser mode and a manual **Browser / Lite** mode toggle per platform): instead of keeping one full browser player open per stream, Field Station runs a single lightweight same-origin worker (`~22 MB` private RAM, `<1 MB` per extra channel, with automatic post-load CDP detach) inside the account's isolated session partition to verify live status, send watch-time heartbeats, and track balances, opening a temporary full channel page (`≤ 45 s`, at most one per account at a time) only when claiming an integrity-gated chest or redeeming a PokeIdle bonus. Lite mode enforces a configurable per-account concurrent-channel cap (default 2) and automatically falls back to Browser mode for the session if an anti-bot challenge occurs or no points accrue across live watched channels for 25 minutes. Credentials never leave the account's own browser origin context. If needed, you can switch any platform back to Browser mode in one click. Both Browser mode and Lite mode are automation that Twitch or Kick may detect, stop counting, or restrict under their terms of service, and are used at your own risk.
 
 ## Automatic updates
 
-Installed Windows and Linux AppImage releases check GitHub Releases on startup and every six hours until an update is downloaded. They install it when the app exits. macOS packages are unsigned and require manual updates. Releases are published together when a matching `v*` version tag is pushed.
+Installed Windows and Linux AppImage releases check GitHub Releases on startup and every six hours until an update is downloaded, with in-app Settings & status controls to check manually, track download progress, and install on restart. macOS packages are unsigned and require manual updates (the UI notes manual-only updates). Releases are published together when a matching `v*` version tag is pushed.
 
 The source launchers can fast-forward a clean `main` checkout from the official origin before starting. Set `POKEIDLE_MANAGER_SKIP_UPDATE=1` to launch the current checkout without fetching changes. Both launchers check for Electron and the updater dependency.
 
@@ -116,7 +118,7 @@ Do not remove the application's data folder if you want to retain account sessio
 
 - Report bugs or propose features through [GitHub Issues](https://github.com/SoletherPy/PokeIdleFieldStation/issues). Do not post passwords, cookies, session data, or personal data.
 - Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
-- Help translate the project through [LOCALIZATION.md](LOCALIZATION.md). Brazilian Portuguese (`pt-BR`), Spanish (`es`), and additional locales are welcome.
+- Help translate the project through [LOCALIZATION.md](LOCALIZATION.md). Brazilian Portuguese (`pt-BR`), Spanish (`es`), Italian (`it`), and additional locales are welcome.
 - Browse the setup and safety pages in the [project Wiki](https://github.com/SoletherPy/PokeIdleFieldStation/wiki); source Markdown is kept in [wiki/](wiki/).
 - Report security concerns privately as described in [SECURITY.md](SECURITY.md).
 

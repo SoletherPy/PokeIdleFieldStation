@@ -18,8 +18,9 @@ function runMainFunction(startMarker, endMarker, globals = {}) {
   assert.notEqual(start, -1, `Missing main-process function: ${startMarker}`);
   assert.notEqual(end, -1, `Missing end marker: ${endMarker}`);
   const sandbox = { ...globals };
+  const fnName = startMarker.replace(/^async\s+/, '').slice('function '.length).split('(')[0];
   vm.runInNewContext(
-    `${mainSource.slice(start, end)}\nglobalThis.testFunction = ${startMarker.slice('function '.length).split('(')[0]};`,
+    `${mainSource.slice(start, end)}\nglobalThis.testFunction = ${fnName};`,
     sandbox,
   );
   return { sandbox, fn: sandbox.testFunction };
@@ -169,7 +170,7 @@ test('refreshing a slot catalog reconciles session spending', () => {
 function loadApplyAutoRestock(worldRules) {
   const warnings = [];
   const catalogRequests = [];
-  const { fn } = runMainFunction('function applyAutoRestock(', '\nfunction handleAutomationPacketResult(', {
+  const { fn } = runMainFunction('async function applyAutoRestock(', '\nfunction handleAutomationPacketResult(', {
     planAutoRestock: () => ({ orders: [], automationPacket: { t: 'auto.set' }, pokemon: null, revive: null }),
     isOfficialPokeIdleUrl: () => true,
     clearAutoRestockTimer: () => {},
@@ -198,19 +199,19 @@ function loadApplyAutoRestock(worldRules) {
   };
 }
 
-test('Auto Restock waits for the base item catalog and asks the view to extract it again', () => {
+test('Auto Restock waits for the base item catalog and asks the view to extract it again', async () => {
   const harness = loadApplyAutoRestock({ itemCatalog: [], ballCatalog: [], baseItemCatalogLoaded: false });
-  assert.equal(harness.apply().status, 'queued');
+  assert.equal((await harness.apply()).status, 'queued');
   assert.equal(harness.warnings.length, 0);
   assert.equal(harness.catalogRequests.length, 1);
 });
 
-test('Auto Restock reports a genuinely missing Revive only once and requests a catalog refresh', () => {
+test('Auto Restock reports a genuinely missing Revive only once and requests a catalog refresh', async () => {
   const harness = loadApplyAutoRestock({ itemCatalog: [], ballCatalog: [], baseItemCatalogLoaded: true });
   for (let i = 0; i < 5; i += 1) {
     harness.runtime.autoRestock.lastAttemptSignature = null;
     harness.runtime.player = { ...harness.runtime.player, gold: 100 + i };
-    assert.equal(harness.apply().status, 'missing-basic-revive');
+    assert.equal((await harness.apply()).status, 'missing-basic-revive');
   }
   assert.equal(harness.warnings.length, 1);
   assert.equal(harness.catalogRequests.length, 5);

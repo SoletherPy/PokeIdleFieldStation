@@ -6,6 +6,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+const {
+  computeSlotExtraSpawns: computeSlotExtraSpawnsFromModule,
+} = require('../electron/slot-trim');
+const {
+  farmFrameRateCap: farmFrameRateCapFromModule,
+  sendPerformancePolicy: sendPerformancePolicyFromModule,
+} = require('../electron/performance-profiles');
+
 const mainSource = fs.readFileSync(
   path.join(__dirname, '..', 'electron', 'main.js'),
   'utf8',
@@ -17,8 +25,9 @@ function runMainFunction(startMarker, endMarker, globals = {}) {
   assert.notEqual(start, -1, `Missing main-process function: ${startMarker}`);
   assert.notEqual(end, -1, `Missing end marker: ${endMarker}`);
   const sandbox = { ...globals };
+  const fnName = startMarker.replace(/^async\s+/, '').slice('function '.length).split('(')[0];
   vm.runInNewContext(
-    `${mainSource.slice(start, end)}\nglobalThis.testFunction = ${startMarker.slice('function '.length).split('(')[0]};`,
+    `${mainSource.slice(start, end)}\nglobalThis.testFunction = ${fnName};`,
     sandbox,
   );
   return { sandbox, fn: sandbox.testFunction };
@@ -27,21 +36,17 @@ function runMainFunction(startMarker, endMarker, globals = {}) {
 test('main-process caches bounty extra-spawn calculations until zone or bounty state changes', () => {
   let resolveCalls = 0;
   let spawnCalls = 0;
-  const { fn: computeExtraSpawns } = runMainFunction(
-    'function computeSlotExtraSpawns(',
-    '\nfunction partitionNameForSlot(',
-    {
-      resolveCycleDateKey: () => 'cycle-day',
-      resolveActiveBountyEffects: () => {
-        resolveCalls += 1;
-        return [{}];
-      },
-      bountyExtraSpawnCount: (_effects, pokeId) => {
-        spawnCalls += 1;
-        return pokeId === 1 ? 2 : 0;
-      },
+  const deps = {
+    resolveCycleDateKey: () => 'cycle-day',
+    resolveActiveBountyEffects: () => {
+      resolveCalls += 1;
+      return [{}];
     },
-  );
+    bountyExtraSpawnCount: (_effects, pokeId) => {
+      spawnCalls += 1;
+      return pokeId === 1 ? 2 : 0;
+    },
+  };
   const runtime = {
     player: { automation: { bounties: { slots: [{ activeSpeciesId: 1 }] } } },
     welcome: { zones: [{ slug: 'route-a', spawns: [{ pokeId: 1 }, { pokeId: 2 }] }] },
@@ -49,64 +54,60 @@ test('main-process caches bounty extra-spawn calculations until zone or bounty s
     extraSpawnCache: null,
   };
 
-  assert.equal(computeExtraSpawns(runtime), 2);
-  assert.equal(computeExtraSpawns(runtime), 2);
+  assert.equal(computeSlotExtraSpawnsFromModule(runtime, deps), 2);
+  assert.equal(computeSlotExtraSpawnsFromModule(runtime, deps), 2);
   assert.equal(resolveCalls, 1);
   assert.equal(spawnCalls, 2);
 
   runtime.player.automation = { bounties: { slots: [{ activeSpeciesId: 2 }] } };
-  assert.equal(computeExtraSpawns(runtime), 2);
+  assert.equal(computeSlotExtraSpawnsFromModule(runtime, deps), 2);
   assert.equal(resolveCalls, 2);
   assert.equal(spawnCalls, 4);
 });
 
-test('bounty cache detects in-place automation mutations while reusing the spawn walk', () => {
-  let stringifyCalls = 0;
+test('bounty cache detects in-place automation mutations while reusing the spawn walk without JSON.stringify', () => {
   let resolveCalls = 0;
-  const testJson = {
-    ...JSON,
-    stringify(...args) {
-      stringifyCalls += 1;
-      return JSON.stringify(...args);
-    },
+  const originalStringify = JSON.stringify;
+  let stringifyCalls = 0;
+  JSON.stringify = (...args) => {
+    stringifyCalls += 1;
+    return originalStringify(...args);
   };
-  const { fn: computeExtraSpawns } = runMainFunction(
-    'function computeSlotExtraSpawns(',
-    '\nfunction partitionNameForSlot(',
-    {
-      JSON: testJson,
+  try {
+    const deps = {
       resolveCycleDateKey: () => 'cycle-day',
       resolveActiveBountyEffects: () => {
         resolveCalls += 1;
         return [{}];
       },
       bountyExtraSpawnCount: () => 1,
-    },
-  );
-  const runtime = {
-    player: { automation: { bounties: { slots: [{ activeSpeciesId: 1 }] } } },
-    welcome: { zones: [{ slug: 'route-a', spawns: [{ pokeId: 1 }] }] },
-    currentZone: 'route-a',
-    extraSpawnCache: null,
-  };
+    };
+    const runtime = {
+      player: { automation: { bounties: { slots: [{ activeSpeciesId: 1 }] } } },
+      welcome: { zones: [{ slug: 'route-a', spawns: [{ pokeId: 1 }] }] },
+      currentZone: 'route-a',
+      extraSpawnCache: null,
+    };
 
-  assert.equal(computeExtraSpawns(runtime), 1);
-  const firstSignatureCalls = stringifyCalls;
-  assert.equal(computeExtraSpawns(runtime), 1);
-  assert.equal(stringifyCalls, firstSignatureCalls + 1);
-  assert.equal(resolveCalls, 1);
+    assert.equal(computeSlotExtraSpawnsFromModule(runtime, deps), 1);
+    assert.equal(computeSlotExtraSpawnsFromModule(runtime, deps), 1);
+    assert.equal(stringifyCalls, 0);
+    assert.equal(resolveCalls, 1);
 
-  // A later estado can mutate the same automation object in place; the serialized board
-  // must invalidate the cache even though the object identity is unchanged.
-  runtime.player.automation.bounties.slots[0].activeSpeciesId = 2;
-  assert.equal(computeExtraSpawns(runtime), 1);
-  assert.equal(stringifyCalls, firstSignatureCalls + 2);
-  assert.equal(resolveCalls, 2);
+    // A later estado can mutate the same automation object in place; the scalar/reference
+    // snapshot must invalidate the cache even though the object identity is unchanged.
+    runtime.player.automation.bounties.slots[0].activeSpeciesId = 2;
+    assert.equal(computeSlotExtraSpawnsFromModule(runtime, deps), 1);
+    assert.equal(stringifyCalls, 0);
+    assert.equal(resolveCalls, 2);
+  } finally {
+    JSON.stringify = originalStringify;
+  }
 });
 
 test('Auto Restock owns and clears its follow-up timer', () => {
   const start = mainSource.indexOf('function clearAutoRestockTimer(');
-  const end = mainSource.indexOf('\nfunction applyAutoRestock(', start);
+  const end = mainSource.indexOf('\nasync function applyAutoRestock(', start);
   assert.notEqual(start, -1);
   assert.notEqual(end, -1);
   let nextTimerId = 0;
@@ -182,9 +183,12 @@ test('memory metrics are sampled at most every five seconds and skipped when the
       MEMORY_SNAPSHOT_INTERVAL_MS: 5000,
       memorySnapshot: cachedSnapshot,
       memorySnapshotAt: 0,
-      collectMemorySnapshot: () => {
-        samples += 1;
-        return { totalMB: 120 + samples, sharedMB: 20, bySlot: {} };
+      memoryMonitor: {
+        collectMemorySnapshot: () => {
+          samples += 1;
+          return { totalMB: 120 + samples, sharedMB: 20, bySlot: {} };
+        },
+        evaluatePolicies: () => {},
       },
       mainWindow: { isDestroyed: () => false, isVisible: () => true },
     },
@@ -202,17 +206,10 @@ test('memory metrics are sampled at most every five seconds and skipped when the
 });
 
 test('farm FPS cap is active only for farm slots in low-RAM grid mode', () => {
-  const { sandbox, fn: getFarmFrameRateCap } = runMainFunction(
-    'function farmFrameRateCap(',
-    '\nfunction sendPerformancePolicy(',
-    { viewMode: 'grid' },
-  );
-
-  assert.equal(getFarmFrameRateCap('farm-1', { lowRamMode: true, farmFpsCap: 12 }), 12);
-  assert.equal(getFarmFrameRateCap('main', { lowRamMode: true, farmFpsCap: 12 }), 0);
-  assert.equal(getFarmFrameRateCap('farm-1', { lowRamMode: false, farmFpsCap: 12 }), 0);
-  sandbox.viewMode = 'dashboard';
-  assert.equal(getFarmFrameRateCap('farm-1', { lowRamMode: true, farmFpsCap: 12 }), 0);
+  assert.equal(farmFrameRateCapFromModule('farm-1', { lowRamMode: true, farmFpsCap: 12 }, true, 'grid'), 12);
+  assert.equal(farmFrameRateCapFromModule('main', { lowRamMode: true, farmFpsCap: 12 }, true, 'grid'), 0);
+  assert.equal(farmFrameRateCapFromModule('farm-1', { lowRamMode: false, farmFpsCap: 12 }, true, 'grid'), 0);
+  assert.equal(farmFrameRateCapFromModule('farm-1', { lowRamMode: true, farmFpsCap: 12 }, true, 'dashboard'), 0);
 });
 
 test('performance policy applies Ultra only to detached profile views', () => {
@@ -222,30 +219,26 @@ test('performance policy applies Ultra only to detached profile views', () => {
       sent.push(payload);
     },
   };
-  const { fn: sendPerformancePolicy } = runMainFunction(
-    'function sendPerformancePolicy(',
-    '\nfunction applyFpsAndThrottlePolicy(',
-    {
-      farmFrameRateCap: () => 0,
-      buildFrameRateThrottleScript: (fpsCap) => `fps:${fpsCap}`,
-      buildProfilePerformancePolicyScript: (policy) => JSON.stringify(policy),
-    },
-  );
+  const policyOpts = {
+    viewMode: 'dashboard',
+    buildFrameRateThrottleScript: (fpsCap) => `fps:${fpsCap}`,
+    buildProfilePerformancePolicyScript: (policy) => JSON.stringify(policy),
+  };
   const runtime = {
     attached: true,
     performancePolicyWebContents: null,
     appliedPerformancePolicyKey: null,
   };
 
-  sendPerformancePolicy(runtime, 'main', webContents, { lowRamMode: true });
+  sendPerformancePolicyFromModule(runtime, 'main', webContents, { lowRamMode: true }, policyOpts);
   assert.equal(sent[0].script, 'fps:0\n{"lowRamMode":true,"ultraSaver":false}');
 
   runtime.attached = false;
-  sendPerformancePolicy(runtime, 'farm-1', webContents, { lowRamMode: true });
+  sendPerformancePolicyFromModule(runtime, 'farm-1', webContents, { lowRamMode: true }, policyOpts);
   assert.equal(sent[1].script, 'fps:0\n{"lowRamMode":true,"ultraSaver":true}');
 });
 
-test('Auto Restock reuses Scout route results for 60 seconds and invalidates on key changes', () => {
+test('Auto Restock reuses Scout route results for 60 seconds and invalidates on key changes', async () => {
   const cacheDuration = mainSource.match(
     /const AUTO_RESTOCK_SCOUT_CACHE_MS = [\d_]+;\r?\n/,
   );
@@ -255,24 +248,39 @@ test('Auto Restock reuses Scout route results for 60 seconds and invalidates on 
   const expectedRoute = { slug: 'route-a' };
   const { sandbox, fn: invalidateCache } = runMainFunction(
     'function invalidateAutoRestockScoutCache(',
-    '\nfunction applyAutoRestock(',
+    '\nfunction autoRestockNeedsPlanning(',
     {
       sharedCatalog: { version: 'catalog-1' },
-      evaluateSlotScout: () => {
+      scoutWorker: {},
+      prepareSlotScout: () => ({
+        ready: true,
+        request: {
+          slotId: 'main',
+          catalogVersion: 'catalog-1',
+          trainerLevel: 20,
+          partner: { id: 7 },
+          preferences: {},
+        },
+      }),
+      evaluateAutoScoutAsync: async () => {
         scoutCalls += 1;
-        return { ready: true, report: { routes: [expectedRoute] } };
+        return { status: 'ok', stale: false, result: { ready: true, report: { routes: [expectedRoute] } } };
       },
+      evaluatePreparedSlotScout: () => ({ ready: true, report: { routes: [expectedRoute] } }),
       resolveBestXpRoute: (report) => report.routes[0] ?? null,
     },
   );
   let effectiveAutoPotion = false;
   const { fn: getRoute } = runMainFunction(
-    'function getAutoRestockRoute(',
-    '\nfunction applyAutoRestock(',
+    'async function getAutoRestockRoute(',
+    '\nfunction autoRestockNeedsPlanning(',
     {
       AUTO_RESTOCK_SCOUT_CACHE_MS: cacheDurationMs,
       sharedCatalog: sandbox.sharedCatalog,
-      evaluateSlotScout: sandbox.evaluateSlotScout,
+      scoutWorker: sandbox.scoutWorker,
+      prepareSlotScout: sandbox.prepareSlotScout,
+      evaluateAutoScoutAsync: sandbox.evaluateAutoScoutAsync,
+      evaluatePreparedSlotScout: sandbox.evaluatePreparedSlotScout,
       resolveBestXpRoute: sandbox.resolveBestXpRoute,
       resolveEffectiveAutoPotion: () => effectiveAutoPotion,
     },
@@ -280,6 +288,7 @@ test('Auto Restock reuses Scout route results for 60 seconds and invalidates on 
   const runtime = {
     currentZone: 'route-a',
     player: { activeId: 7, level: 20 },
+    telemetry: { toJSON: () => ({}) },
     autoRestock: {
       scoutRoute: null,
       scoutRouteCacheKey: null,
@@ -287,27 +296,27 @@ test('Auto Restock reuses Scout route results for 60 seconds and invalidates on 
     },
   };
 
-  assert.equal(getRoute('main', runtime, 1000), expectedRoute);
-  assert.equal(getRoute('main', runtime, 2000), expectedRoute);
+  assert.equal(await getRoute('main', runtime, 1000), expectedRoute);
+  assert.equal(await getRoute('main', runtime, 2000), expectedRoute);
   assert.equal(scoutCalls, 1);
-  assert.equal(getRoute('main', runtime, 61_000), expectedRoute);
+  assert.equal(await getRoute('main', runtime, 61_000), expectedRoute);
   assert.equal(scoutCalls, 2);
   runtime.currentZone = 'route-b';
-  assert.equal(getRoute('main', runtime, 62_000), expectedRoute);
+  assert.equal(await getRoute('main', runtime, 62_000), expectedRoute);
   assert.equal(scoutCalls, 3);
   effectiveAutoPotion = true;
-  assert.equal(getRoute('main', runtime, 62_500), expectedRoute);
+  assert.equal(await getRoute('main', runtime, 62_500), expectedRoute);
   assert.equal(scoutCalls, 4);
   invalidateCache(runtime);
-  assert.equal(getRoute('main', runtime, 63_000), expectedRoute);
+  assert.equal(await getRoute('main', runtime, 63_000), expectedRoute);
   assert.equal(scoutCalls, 5);
 });
 
-test('Auto Restock maintains the basic Revive even when every option is disabled', () => {
+test('Auto Restock maintains the basic Revive even when every option is disabled', async () => {
   const plans = [];
   const pendingPackets = [];
   const { fn: applyAutoRestock } = runMainFunction(
-    'function applyAutoRestock(',
+    'async function applyAutoRestock(',
     '\nfunction handleAutomationPacketResult(',
     {
       planAutoRestock: (options) => {
@@ -348,7 +357,7 @@ test('Auto Restock maintains the basic Revive even when every option is disabled
     sessionSummary: { snapshot: () => ({}) },
   };
 
-  const result = applyAutoRestock('farm-1', runtime);
+  const result = await applyAutoRestock('farm-1', runtime);
   assert.equal(result.status, 'restocking');
   assert.equal(plans[0].ensureBasicRevive, true);
   assert.deepEqual(pendingPackets, [

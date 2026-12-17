@@ -937,7 +937,7 @@ test('Browser mode retargetStream resets per-channel stream.earned and stream.ch
     },
   });
 
-  let config = { accounts: { main: { twitch: { enabled: true, autoRedeem: false } } } };
+  let config = { accounts: { main: { twitch: { enabled: true, mode: 'browser', autoRedeem: false } } } };
   let player = sampleTwitchPlayer([{ login: 'alpha', nome: 'Alpha', aoVivo: true, ativo: true }]);
 
   const farm = createStreamFarm({
@@ -1891,7 +1891,7 @@ async function settleWithFakeTimers(t, promise, stepMs = 250, maxSteps = 50) {
   return tracked;
 }
 
-test('createStreamFarm defaults to Browser mode, switches cleanly to Lite mode (concurrencyCap: 2, limited, ptsPerHour, counted)', async () => {
+test('createStreamFarm defaults to Lite mode, switches cleanly to Browser mode and back to Lite mode (concurrencyCap: 2, limited, ptsPerHour, counted)', async () => {
   let now = 10_000_000;
   let videoTime = 0;
   const liteBalances = { a1: 400, a2: 300, a3: 200, a4: 100 };
@@ -1950,16 +1950,31 @@ test('createStreamFarm defaults to Browser mode, switches cleanly to Lite mode (
     },
   });
 
-  // Default mode is Browser mode: opens full-page 960x540 offscreen windows (3 + 1 staggered).
+  // Default mode is Lite mode: opens 1 tiny 64x64 origin-host window, enforces concurrencyCap: 2, watches 2 streams.
   await farm.tick();
-  await farm.tick();
+  const liteHostWindowsInitial = fake.windows.filter((w) => w.options.width === 64 && !w.isDestroyed());
+  assert.equal(liteHostWindowsInitial.length, 1, 'only 1 tiny 64x64 origin-host window open by default');
+
   let state = farm.getPublicState();
+  let tw = state.accounts.main.twitch;
+  assert.equal(tw.mode, 'lite');
+  assert.equal(tw.prefs.concurrencyCap, 2);
+  assert.equal(tw.streams.length, 2, 'watching 2 of 4 live partner channels');
+  assert.equal(tw.liveChannels.length, 4);
+  assert.equal(tw.liveChannels.filter((c) => c.watched).length, 2);
+
+  // Switch to Browser mode: tears down Lite worker and opens 4 full-page 960x540 offscreen windows (3 + 1 staggered).
+  farm.setOptions('main', 'twitch', { enabled: true, mode: 'browser' });
+  await farm.tick();
+  await farm.tick();
+  assert.equal(liteHostWindowsInitial.every((w) => w.isDestroyed()), true, 'Lite origin-host window destroyed');
+  state = farm.getPublicState();
   assert.equal(state.accounts.main.twitch.mode, 'browser');
   assert.equal(state.accounts.main.twitch.streams.length, 4);
   const fullWindowsBefore = fake.windows.filter((w) => w.options.width === 960 && !w.isDestroyed());
   assert.equal(fullWindowsBefore.length, 4);
 
-  // Switch to Lite mode: destroys all 4 full-page windows, logs lite-enabled, enforces concurrencyCap: 2.
+  // Switch back to Lite mode: destroys all 4 full-page windows, logs lite-enabled, enforces concurrencyCap: 2.
   farm.setOptions('main', 'twitch', { enabled: true, mode: 'lite' });
   await farm.tick();
 
@@ -1968,7 +1983,7 @@ test('createStreamFarm defaults to Browser mode, switches cleanly to Lite mode (
   assert.equal(liteHostWindows.length, 1, 'only 1 tiny 64x64 origin-host window open');
 
   state = farm.getPublicState();
-  let tw = state.accounts.main.twitch;
+  tw = state.accounts.main.twitch;
   assert.equal(tw.mode, 'lite');
   assert.equal(tw.prefs.concurrencyCap, 2);
   assert.equal(tw.streams.length, 2, 'watching 2 of 4 live partner channels');

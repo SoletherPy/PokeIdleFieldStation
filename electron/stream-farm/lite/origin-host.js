@@ -427,6 +427,17 @@ function createOriginHost({
           throw new Error(`Origin host for ${slotId}/${platform} stopped during load`);
         }
 
+        // Gate 0 S2a: synthetic document is fulfilled; detach CDP immediately so the origin
+        // worker runs without an attached debugger while keeping will-navigate/will-redirect guards.
+        if (currentWc.debugger) {
+          try {
+            if (currentWc.debugger.isAttached?.()) {
+              await Promise.resolve(currentWc.debugger.sendCommand?.('Fetch.disable')).catch(() => {});
+              currentWc.debugger.detach?.();
+            }
+          } catch {}
+        }
+
         if (typeof buildWorkerBootstrapScript === 'function') {
           const bootstrapCode = buildWorkerBootstrapScript({ slotId, platform });
           if (typeof bootstrapCode === 'string' && bootstrapCode.trim()) {

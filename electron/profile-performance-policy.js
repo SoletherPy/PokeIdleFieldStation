@@ -14,6 +14,7 @@ function buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }) {
     const policyRevision = (Number(globalThis[POLICY_REVISION_KEY]) || 0) + 1;
     globalThis[POLICY_REVISION_KEY] = policyRevision;
     let openedSettings = false;
+    let savedModalStyle = null;
 
     function readUltra() {
       return localStorage.getItem(ULTRA_KEY) === '1';
@@ -25,18 +26,35 @@ function buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }) {
 
       const modal = document.getElementById('modal');
       if (!modal || modal.classList.contains('hidden')) {
-        document.getElementById('btn-config')?.click();
+        const btnConfig = document.getElementById('btn-config');
+        if (!btnConfig || typeof btnConfig.click !== 'function') return null;
+        if (modal && modal.style && !savedModalStyle) {
+          savedModalStyle = {
+            visibility: modal.style.visibility ?? '',
+            pointerEvents: modal.style.pointerEvents ?? '',
+          };
+          modal.style.visibility = 'hidden';
+          modal.style.pointerEvents = 'none';
+        }
         openedSettings = true;
+        btnConfig.click();
       }
       host = document.getElementById('cfg-corpo');
       return host && typeof host.onclick === 'function' ? host : null;
     }
 
     function closeOpenedSettings() {
-      if (!openedSettings) return;
       const modal = document.getElementById('modal');
-      if (modal && !modal.classList.contains('hidden')) {
-        document.getElementById('modal-fechar')?.click();
+      try {
+        if (openedSettings && modal && !modal.classList.contains('hidden')) {
+          document.getElementById('modal-fechar')?.click();
+        }
+      } finally {
+        if (openedSettings && savedModalStyle && modal && modal.style) {
+          modal.style.visibility = savedModalStyle.visibility;
+          modal.style.pointerEvents = savedModalStyle.pointerEvents;
+          savedModalStyle = null;
+        }
       }
     }
 
@@ -52,6 +70,7 @@ function buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }) {
       const observer = new MutationObserver(() => {
         if (!isCurrentRevision()) {
           observer.disconnect();
+          closeOpenedSettings();
           return;
         }
         if (modal.classList.contains('hidden')) {
@@ -64,7 +83,10 @@ function buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }) {
     }
 
     function setUltra(target, onComplete, attempt = 0) {
-      if (!isCurrentRevision()) return;
+      if (!isCurrentRevision()) {
+        closeOpenedSettings();
+        return;
+      }
       if (readUltra() === target) {
         onComplete(true);
         return;
@@ -82,7 +104,10 @@ function buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }) {
           // The game may persist the toggle asynchronously; wait before deciding
           // whether a retry is needed so one attempt never clicks twice.
           setTimeout(() => {
-            if (!isCurrentRevision()) return;
+            if (!isCurrentRevision()) {
+              closeOpenedSettings();
+              return;
+            }
             if (readUltra() === target) {
               onComplete(true);
               return;

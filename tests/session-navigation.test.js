@@ -28,6 +28,10 @@ function loadMainWithMockElectron() {
       send(channel, payload) { this.sent.push({ channel, payload }); },
       on(event, fn) { listeners.set(event, [...(listeners.get(event) || []), fn]); return this; },
       once(event, fn) { return this.on(event, fn); },
+      removeListener(event, fn) {
+        listeners.set(event, (listeners.get(event) || []).filter((listener) => listener !== fn));
+        return this;
+      },
       emit(event, ...args) { for (const fn of listeners.get(event) || []) fn(...args); },
       isDestroyed: () => destroyed,
       getURL: () => url,
@@ -37,6 +41,15 @@ function loadMainWithMockElectron() {
       setAudioMuted() {},
       setWindowOpenHandler(handler) { this.windowOpenHandler = handler; },
       setBackgroundThrottling() {},
+      setImageAnimationPolicy() {},
+      sendInputEvent() {},
+      capturePage: async () => null,
+      debugger: {
+        isAttached: () => false,
+        attach() {},
+        detach() {},
+        sendCommand: async () => ({}),
+      },
       getOSProcessId: () => 1000,
       getUserAgent: () => 'Mozilla/5.0 Chrome/140 Electron/45',
       setUserAgent() {},
@@ -78,13 +91,18 @@ function loadMainWithMockElectron() {
 
     isVisible() { return this.visible; }
     isMinimized() { return this.minimized; }
+    isFocused() { return this.focused; }
     show() { this.visible = true; }
     focus() { this.focused = true; }
     restore() { this.minimized = false; }
+    hide() { this.visible = false; }
+    setBackgroundColor() {}
+    setTitleBarOverlay() {}
 
     isMaximized() { return false; }
 
     getBounds() { return { x: 0, y: 0, width: 1440, height: 900 }; }
+    getContentBounds() { return this.getBounds(); }
   }
 
   class WebContentsView {
@@ -97,6 +115,22 @@ function loadMainWithMockElectron() {
     setVisible() {}
 
     setBounds() {}
+
+    setBackgroundColor() {}
+  }
+
+  class Tray {
+    on() { return this; }
+    setContextMenu() {}
+    setToolTip() {}
+    isDestroyed() { return false; }
+    destroy() {}
+  }
+
+  class Notification {
+    static isSupported() { return false; }
+    on() { return this; }
+    show() {}
   }
 
   const electronMock = {
@@ -109,10 +143,22 @@ function loadMainWithMockElectron() {
       on(event, fn) { appEvents.set(event, fn); },
       whenReady: () => Promise.resolve(),
       getAppMetrics: () => [],
+      disableHardwareAcceleration() {},
+      commandLine: { appendSwitch() {} },
+      setAppUserModelId() {},
+      dock: { setIcon() {} },
       quit() {},
     },
     BrowserWindow,
     WebContentsView,
+    Tray,
+    Menu: { buildFromTemplate: (template) => ({ template }) },
+    nativeImage: {
+      createFromPath: () => ({ isEmpty: () => false, resize: () => ({}) }),
+      createEmpty: () => ({}),
+    },
+    Notification,
+    dialog: { showErrorBox() {} },
     ipcMain: {
       on: (channel, fn) => ipc.on.set(channel, fn),
       handle: (channel, fn) => ipc.handle.set(channel, fn),

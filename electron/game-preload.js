@@ -255,13 +255,25 @@ function buildCatalogExtractorScript() {
 
     try { outland?.aplicarRemapOutlandLista?.(list); } catch {}
 
+    const listById = new Map();
+    const listGroupById = new Map();
+    for (const item of list) {
+      if (!listById.has(item.pokeId)) listById.set(item.pokeId, item);
+      let group = listGroupById.get(item.pokeId);
+      if (!group) {
+        group = [];
+        listGroupById.set(item.pokeId, group);
+      }
+      group.push(item);
+    }
+
     for (const patch of spritesLab?.patches ?? []) {
-      const target = list.find((item) => item.pokeId === patch.pokeId);
+      const target = listById.get(patch.pokeId);
       if (target && patch.looktype) target.looktype = patch.looktype;
     }
 
     for (const ov of overrides?.overrides ?? []) {
-      const target = list.find((item) => item.pokeId === ov.pokeId);
+      const target = listById.get(ov.pokeId);
       if (!target) continue;
       for (const statKey of ['baseHp', 'baseAtk', 'baseDef', 'baseSpAtk', 'baseSpDef', 'baseSpeed']) {
         if (typeof ov[statKey] === 'number') target[statKey] = ov[statKey];
@@ -271,12 +283,12 @@ function buildCatalogExtractorScript() {
       }
     }
 
-    try { ajustes?.aplicarAjustesTipos?.((id) => list.filter((c) => c.pokeId === id)); } catch {}
-    try { planilhas?.aplicarGolpesDasPlanilhas?.((id) => list.filter((c) => c.pokeId === id)); } catch {}
+    try { ajustes?.aplicarAjustesTipos?.((id) => listGroupById.get(id) ?? []); } catch {}
+    try { planilhas?.aplicarGolpesDasPlanilhas?.((id) => listGroupById.get(id) ?? []); } catch {}
     try { baseOutland?.herdarBaseOutland?.(list); } catch {}
     try { evolucoes?.aplicarCadeiasTruncadas?.(list); } catch {}
     try { evolucoes?.normalizarEvolveLevel600?.(list); } catch {}
-    try { ajustes?.aplicarAjustesHuntLevel?.((id) => list.find((c) => c.pokeId === id)); } catch {}
+    try { ajustes?.aplicarAjustesHuntLevel?.((id) => listById.get(id)); } catch {}
 
     const speciesMap = new Map();
     for (const creature of list) {
@@ -402,7 +414,10 @@ async function ensureCatalogSynced() {
   catalogSyncInFlight = true;
   let synced = false;
   try {
-    const needed = await ipcRenderer.invoke('game:needs-catalog');
+    const pageVersion = (typeof document !== 'undefined' && typeof document?.querySelector === 'function'
+      ? document.querySelector('link[href*="estilo.css?v="]')?.getAttribute('href')?.split('v=')[1]
+      : null) || 'live';
+    const needed = await ipcRenderer.invoke('game:needs-catalog', pageVersion);
     const needSpecies = needed === true || needed?.species === true;
     const needItems = needed?.items === true;
     let speciesOk = !needSpecies;
@@ -546,6 +561,41 @@ if (shouldObserveCurrentOrigin()) {
       console.warn(`[Performance] Failed to apply the profile policy for ${slotId}:`, error);
     });
   });
+
+  const HIDDEN_TRIM_STYLE_ID = '__pifm_hidden_trim';
+  function setHiddenTrimState(hidden) {
+    if (typeof document === 'undefined' || !document) return;
+    const existing = typeof document.getElementById === 'function'
+      ? document.getElementById(HIDDEN_TRIM_STYLE_ID)
+      : null;
+    if (hidden === true) {
+      if (existing) return;
+      const parent = document.documentElement || document.head;
+      if (!parent || typeof document.createElement !== 'function') return;
+      const style = document.createElement('style');
+      style.id = HIDDEN_TRIM_STYLE_ID;
+      style.textContent = '* { animation-play-state: paused !important; transition-duration: 0s !important; } body { content-visibility: hidden !important; }';
+      parent.appendChild(style);
+    } else if (existing && typeof existing.remove === 'function') {
+      existing.remove();
+    }
+  }
+
+  if (typeof ipcRenderer?.on === 'function') {
+    ipcRenderer.on('client:trim-memory', () => {
+      if (!shouldObserveCurrentOrigin()) return;
+      if (typeof webFrame?.clearCache === 'function') {
+        try {
+          webFrame.clearCache();
+        } catch {}
+      }
+    });
+
+    ipcRenderer.on('client:hidden-state', (_event, hidden) => {
+      if (!shouldObserveCurrentOrigin()) return;
+      setHiddenTrimState(hidden === true);
+    });
+  }
 
   // The main process asks for a fresh extraction when Route Scout or Auto Restock reports a
   // missing catalog. Reset the backoff so the request runs immediately.

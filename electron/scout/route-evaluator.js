@@ -931,28 +931,60 @@ function evaluateSingleBountySlot(
   );
   const benchmarkScore = readRouteScore(benchmarkRoute);
 
-  const zoneByPokeId = new Map();
-  const positiveSpawns = new Set();
-  for (const zone of allZones) {
+  const isZoneAccessible = (zone) => trainerLevel >= readZoneLevel(zone);
+  const candidateIdSet = new Set(slotData.candidateIds);
+  const zoneIndexByZone = new Map();
+  const accessiblePositiveZonesByPokeId = new Map();
+  const lockedPositiveZoneByPokeId = new Map();
+  const fallbackAccessibleZeroZoneByPokeId = new Map();
+  const fallbackLockedZeroZoneByPokeId = new Map();
+
+  allZones.forEach((zone, zoneIndex) => {
+    zoneIndexByZone.set(zone, zoneIndex);
+    const zoneAccessible = isZoneAccessible(zone);
+    const maxWeightByCandidate = new Map();
     for (const spawn of readZoneSpawns(zone)) {
       const id = Number(spawn?.pokeId);
-      if (!Number.isFinite(id) || positiveSpawns.has(id)) continue;
-      if (readSpawnWeight(spawn) > 0) {
-        positiveSpawns.add(id);
-        zoneByPokeId.set(id, zone);
-      } else if (!zoneByPokeId.has(id)) {
-        zoneByPokeId.set(id, zone);
+      if (!Number.isFinite(id) || !candidateIdSet.has(id)) continue;
+      const weight = readSpawnWeight(spawn);
+      const prevWeight = maxWeightByCandidate.get(id);
+      if (prevWeight === undefined || weight > prevWeight) {
+        maxWeightByCandidate.set(id, weight);
       }
     }
-  }
+
+    for (const [id, maxWeight] of maxWeightByCandidate.entries()) {
+      if (maxWeight > 0) {
+        if (zoneAccessible) {
+          let zonesForId = accessiblePositiveZonesByPokeId.get(id);
+          if (!zonesForId) {
+            zonesForId = [];
+            accessiblePositiveZonesByPokeId.set(id, zonesForId);
+          }
+          zonesForId.push(zone);
+        } else if (!lockedPositiveZoneByPokeId.has(id)) {
+          lockedPositiveZoneByPokeId.set(id, zone);
+        }
+      } else if (zoneAccessible) {
+        if (!fallbackAccessibleZeroZoneByPokeId.has(id)) {
+          fallbackAccessibleZeroZoneByPokeId.set(id, zone);
+        }
+      } else if (!fallbackLockedZeroZoneByPokeId.has(id)) {
+        fallbackLockedZeroZoneByPokeId.set(id, zone);
+      }
+    }
+  });
 
   const simulationCache = new Map();
+  const bestMatchCache = new Map();
   const categoryHasNoMetricImpact = (category) => category === 'capture' && metricField !== 'shiniesPerHour';
-  const readUnboostedRoute = (zone) => baselineBySlug.get(zone.slug) ?? null;
-  const readBoostedRoute = (id, category, stars = slotData.stars) => {
-    const zone = zoneByPokeId.get(id);
-    if (!positiveSpawns.has(id) || categoryHasNoMetricImpact(category)) return readUnboostedRoute(zone);
-    const key = `${id}|${category}|${stars}`;
+  const readUnboostedRoute = (zone) => (zone ? baselineBySlug.get(zone.slug) ?? null : null);
+  const readBoostedZoneRoute = (zone, id, category, stars) => {
+    if (categoryHasNoMetricImpact(category)) {
+      return readUnboostedRoute(zone);
+    }
+    const zoneIndex = zoneIndexByZone.get(zone);
+    const key = `${zoneIndex}|${id}|${category}|${stars}`;
     if (!simulationCache.has(key)) {
       const effect = { slotIndex, pokeId: id, category, stars, amount: getBountyBonusAmount(category, stars) };
       const { routes } = evaluateRoutes(partner, { ...context, zones: [zone], allZones }, {
@@ -962,18 +994,67 @@ function evaluateSingleBountySlot(
     }
     return simulationCache.get(key);
   };
-  const isZoneAccessible = (zone) => trainerLevel >= readZoneLevel(zone);
+
+  const resolveCandidateMatch = (id, category, stars = slotData.stars) => {
+    const accessiblePositiveZones = accessiblePositiveZonesByPokeId.get(id);
+    if (accessiblePositiveZones && accessiblePositiveZones.length > 0) {
+      const cacheKey = `${id}|${category}|${stars}`;
+      if (!bestMatchCache.has(cacheKey)) {
+        let bestZone = accessiblePositiveZones[0];
+        let bestRoute = readBoostedZoneRoute(bestZone, id, category, stars);
+        let bestScore = readRouteScore(bestRoute);
+
+        for (let idx = 1; idx < accessiblePositiveZones.length; idx += 1) {
+          const candidateZone = accessiblePositiveZones[idx];
+          const candidateRoute = readBoostedZoneRoute(candidateZone, id, category, stars);
+          const candidateScore = readRouteScore(candidateRoute);
+          if (
+            candidateScore > bestScore ||
+            (candidateScore === bestScore && Boolean(candidateRoute?.defeatable) && !bestRoute?.defeatable)
+          ) {
+            bestZone = candidateZone;
+            bestRoute = candidateRoute;
+            bestScore = candidateScore;
+          }
+        }
+
+        bestMatchCache.set(cacheKey, { zone: bestZone, route: bestRoute, accessible: true });
+      }
+      return bestMatchCache.get(cacheKey);
+    }
+
+    const lockedPositiveZone = lockedPositiveZoneByPokeId.get(id);
+    if (lockedPositiveZone) {
+      return { zone: lockedPositiveZone, route: null, accessible: false };
+    }
+
+    const fallbackAccessibleZeroZone = fallbackAccessibleZeroZoneByPokeId.get(id);
+    if (fallbackAccessibleZeroZone) {
+      return {
+        zone: fallbackAccessibleZeroZone,
+        route: readUnboostedRoute(fallbackAccessibleZeroZone),
+        accessible: true,
+      };
+    }
+
+    const fallbackLockedZeroZone = fallbackLockedZeroZoneByPokeId.get(id);
+    if (fallbackLockedZeroZone) {
+      return { zone: fallbackLockedZeroZone, route: null, accessible: false };
+    }
+
+    return { zone: null, route: null, accessible: false };
+  };
+
   const deltaAgainstBenchmark = (score) => (
     benchmarkRoute && benchmarkScore > 0 ? score / benchmarkScore - 1 : null
   );
 
   const scoreCandidatesForCategory = (category) => {
     return slotData.candidateIds.map((id) => {
-      const zone = zoneByPokeId.get(id) ?? null;
+      const { zone, route: boostedRoute, accessible } = resolveCandidateMatch(id, category);
       const species = lookupSpecies(context.speciesCatalog, id);
       const name = species?.name ?? `#${id}`;
       const looktype = species?.looktype ?? null;
-      const accessible = Boolean(zone) && isZoneAccessible(zone);
       const zoneSummary = zone
         ? {
             slug: zone.slug,
@@ -1000,7 +1081,6 @@ function evaluateSingleBountySlot(
         };
       }
 
-      const boostedRoute = readBoostedRoute(id, category);
       const unboostedRoute = readUnboostedRoute(zone);
       const score = readRouteScore(boostedRoute);
       const unboostedScore = readRouteScore(unboostedRoute);
@@ -1049,6 +1129,10 @@ function evaluateSingleBountySlot(
     !categoryHasNoMetricImpact(category) &&
     (category !== 'defense' || (readUnboostedRoute(zone)?.faintsPerHour ?? 0) > 0)
   );
+  const canCategoryImproveCandidate = (category, id) => {
+    const positiveZones = accessiblePositiveZonesByPokeId.get(id);
+    return Boolean(positiveZones?.some((zone) => canCategoryImproveScore(category, zone)));
+  };
 
   const thresholdsBySpecies = new Map(
     candidates.filter((entry) => entry.accessible).map((entry) => [entry.pokeId, {}]),
@@ -1056,12 +1140,12 @@ function evaluateSingleBountySlot(
 
   for (const category of BOUNTY_CATEGORIES) {
     let remainingIds = [...thresholdsBySpecies.keys()].filter(
-      (id) => canCategoryImproveScore(category, zoneByPokeId.get(id)),
+      (id) => canCategoryImproveCandidate(category, id),
     );
 
     for (let stars = 1; stars <= 5 && remainingIds.length > 0; stars += 1) {
       remainingIds = remainingIds.filter((id) => {
-        const score = readRouteScore(readBoostedRoute(id, category, stars));
+        const score = readRouteScore(resolveCandidateMatch(id, category, stars).route);
         if (!surpassesBenchmark(score)) {
           return true;
         }

@@ -663,6 +663,8 @@ function installKickOriginWorker(globalScope, options = {}) {
         if (retryRes && retryRes.ok) {
           state.apiSlug = hyphenSlug;
           res = retryRes;
+        } else if (retryRes && (isCloudflareChallengeResponse(retryRes, true) || (!retryRes.ok && retryRes.status !== 404))) {
+          res = retryRes;
         }
       }
     } catch {

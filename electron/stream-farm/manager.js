@@ -517,6 +517,7 @@ function createStreamFarm({
 
   function retargetStream(stream, channel) {
     accrueWatchTime(stream);
+    stream.keepPainting = false;
     ensureStreamPainting(stream);
     stream.login = channel.login;
     stream.name = channel.name || channel.login;
@@ -527,6 +528,7 @@ function createStreamFarm({
     stream.lastTime = null;
     stream.lastProgressAt = 0;
     stream.playing = false;
+    stream.accruedAt = null;
     stream.balance = null;
     stream.balanceAt = 0;
     stream.earned = 0;
@@ -537,6 +539,7 @@ function createStreamFarm({
     stream.lastChestClickAt = 0;
     stream.lastError = null;
     stream.live = null;
+    stream.liveMasterAt = 0;
     stream.rendition = null;
     stream.quality = null;
     if (isAlive(stream)) stream.wc.loadURL(channelUrl(stream.platform, channel.login)).catch(() => {});
@@ -586,6 +589,7 @@ function createStreamFarm({
     stream.playing = false;
     stream.raidStrikes = 0;
     stream.live = null;
+    stream.liveMasterAt = 0;
     stream.status = 'loading';
     stream.wc.loadURL(channelUrl(stream.platform, stream.login)).catch(() => {});
     addLog(stream.slotId, stream.platform, 'info', 'stream-reload', { channel: stream.name, reason });
@@ -642,8 +646,9 @@ function createStreamFarm({
     if (!info) {
       const t0 = now();
       if (mode === 'lite') {
-        destroyStreams(watcher);
-        const currentLite = liteScheduler.getStreams(watcher.slotId, watcher.platform);
+        if (!watcher.busy) destroyStreams(watcher);
+        const currentLite = liteScheduler.getStreams(watcher.slotId, watcher.platform)
+          .filter((stream) => stream.live !== false && stream.status !== 'offline' && (watcher.offlineUntil[stream.login] || 0) <= t0);
         watcher.status = currentLite.length ? watcher.status : 'waiting-game';
         return { watcher, prefs, mode, active: false, keep: currentLite.length };
       }
@@ -667,8 +672,11 @@ function createStreamFarm({
       watcher.status = info.available ? 'not-linked' : 'unavailable';
       return { watcher, prefs, mode, active: false, keep: 0 };
     }
-    if (mode === 'lite') destroyStreams(watcher);
-    else liteScheduler.stopWatcher(watcher.slotId, watcher.platform);
+    if (mode === 'lite') {
+      if (!watcher.busy) destroyStreams(watcher);
+    } else {
+      liteScheduler.stopWatcher(watcher.slotId, watcher.platform);
+    }
 
     const t = now();
     for (const [login, until] of Object.entries(watcher.offlineUntil)) {
@@ -1189,6 +1197,8 @@ function createStreamFarm({
     onChange: () => emitChange(),
   });
 
+  const REDEEM_CANCEL_DETAILS = new Set(['stopped', 'hibernated', 'disposed', 'cancelled']);
+
   async function executeRedemption(watcher, plan, { manual = false } = {}) {
     const prefs = preferencesFor(watcher.slotId, watcher.platform);
     const mode = effectiveModeFor(watcher, prefs);
@@ -1227,6 +1237,13 @@ function createStreamFarm({
           },
         });
         if (!outcome.ok) {
+          if (REDEEM_CANCEL_DETAILS.has(outcome.detail)) {
+            if (!pendingSet) {
+              watcher.pending = null;
+              return { status: 'aborted', detail: outcome.detail };
+            }
+            return { status: 'sent' };
+          }
           if (!pendingSet || watcher.pending) {
             recordFailure(watcher, outcome.detail, { ...outcome, type: plan.type, channel: channelName, manual });
             return { status: 'failed', detail: outcome.detail };
@@ -1281,6 +1298,13 @@ function createStreamFarm({
         };
       });
       if (!outcome.ok) {
+        if (REDEEM_CANCEL_DETAILS.has(outcome.detail)) {
+          if (!pendingSet) {
+            watcher.pending = null;
+            return { status: 'aborted', detail: outcome.detail };
+          }
+          return { status: 'sent' };
+        }
         if (!pendingSet || watcher.pending) {
           recordFailure(watcher, outcome.detail, { ...outcome, type: plan.type, channel: stream.name, manual });
           return { status: 'failed', detail: outcome.detail };
@@ -1373,6 +1397,26 @@ function createStreamFarm({
               desiredLogins: plan.liteDesired,
               eligibleLogins: plan.liteEligible,
             });
+          } else if (!plan.active && !paused && !isSlotHibernated(watcher.slotId) && isAllowed()) {
+            const t = now();
+            const currentLite = liteScheduler.getStreams(watcher.slotId, watcher.platform);
+            const desiredLogins = currentLite
+              .filter((stream) => (watcher.offlineUntil[stream.login] || 0) <= t && stream.live !== false && stream.status !== 'offline')
+              .map((stream) => stream.login);
+            if (desiredLogins.length) {
+              await liteScheduler.syncWatcher({
+                slotId: watcher.slotId,
+                platform: watcher.platform,
+                info: watcher.info,
+                desiredLogins,
+                eligibleLogins: desiredLogins,
+              });
+            } else if (currentLite.length) {
+              liteScheduler.stopWatcher(watcher.slotId, watcher.platform, {
+                logStops: true,
+                stopReason: () => 'offline',
+              });
+            }
           }
           deriveStatus(watcher, prefs);
           await maybeRedeem(watcher, prefs);
@@ -1667,7 +1711,14 @@ function createStreamFarm({
 
   function getPublicState() {
     const currentNow = now();
-    const playersMatch = accountIds.every((slotId) => cachedPlayerRefs.get(slotId) === getPlayer(slotId));
+    const playersMatch = accountIds.every((slotId) => {
+      const cached = cachedPlayerRefs.get(slotId);
+      const player = getPlayer(slotId);
+      return Boolean(cached) &&
+        cached.connected === Boolean(player) &&
+        cached.twitch === (player?.twitch ?? null) &&
+        cached.kick === (player?.kick ?? null);
+    });
     if (
       cachedPublicState &&
       cachedPublicStateRevision === publicStateRevision &&
@@ -1686,7 +1737,11 @@ function createStreamFarm({
     for (const slotId of accountIds) {
       accounts[slotId] = {};
       const player = getPlayer(slotId);
-      cachedPlayerRefs.set(slotId, player);
+      cachedPlayerRefs.set(slotId, {
+        connected: Boolean(player),
+        twitch: player?.twitch ?? null,
+        kick: player?.kick ?? null,
+      });
       const slotBrokerBusy = broker.isBusy(slotId);
       for (const platform of PLATFORMS) {
         const watcher = watcherFor(slotId, platform);
@@ -1751,6 +1806,60 @@ function createStreamFarm({
     cachedPublicStateRevision = publicStateRevision;
     cachedNextExpiryAt = nextExpiryAt;
     return cachedPublicState;
+  }
+
+  function getSummaryState() {
+    const config = normalizeStreamFarmConfig(getConfig(), accountIds);
+    const accounts = {};
+    let openStreams = 0;
+    let watching = 0;
+    let enabledCount = 0;
+    let hasError = false;
+    for (const slotId of accountIds) {
+      accounts[slotId] = {};
+      for (const platform of PLATFORMS) {
+        const watcher = watcherFor(slotId, platform);
+        const prefs = config.accounts[slotId][platform];
+        const enabled = Boolean(prefs.enabled);
+        const mode = effectiveModeFor(watcher, prefs);
+        const status = enabled ? watcher.status : 'disabled';
+        const activeStreams = activeStreamsFor(watcher, prefs);
+        if (enabled) enabledCount += 1;
+        openStreams += activeStreams.length;
+        watching += activeStreams.filter((stream) => stream.playing).length;
+        const platformHasError = Boolean(
+          enabled && (
+            watcher.status === 'error' ||
+            watcher.status === 'failed' ||
+            watcher.status === 'signed-out' ||
+            watcher.status === 'challenged' ||
+            Boolean(watcher.lastFailure) ||
+            activeStreams.some((stream) => (
+              stream.status === 'error' ||
+              stream.status === 'crashed' ||
+              stream.status === 'failed' ||
+              stream.loggedIn === false
+            ))
+          ),
+        );
+        if (platformHasError) hasError = true;
+        accounts[slotId][platform] = {
+          enabled,
+          mode,
+          status,
+          hasError: platformHasError,
+        };
+      }
+    }
+    const activeViewer = getViewer();
+    return {
+      openStreams,
+      watching,
+      enabledCount,
+      hasError,
+      viewer: activeViewer ? { slotId: activeViewer.slotId, platform: activeViewer.platform } : null,
+      accounts,
+    };
   }
 
   function listWebContents() {
@@ -1832,6 +1941,7 @@ function createStreamFarm({
     closeViewer,
     getViewer,
     getPublicState,
+    getSummaryState,
     listWebContents,
     stopAll,
     pause,

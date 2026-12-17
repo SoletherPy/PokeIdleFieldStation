@@ -116,7 +116,7 @@ function readPlatformInfo(player, platform) {
 function defaultPlatformPreferences(platform = null) {
   return {
     enabled: false,
-    mode: 'browser',
+    mode: 'lite',
     concurrencyCap: DEFAULT_LITE_CONCURRENCY[platform] ?? 2,
     autoRedeem: true,
     bonuses: [...BONUS_TYPES],

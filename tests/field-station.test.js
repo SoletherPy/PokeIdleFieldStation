@@ -14,18 +14,39 @@ const stylesheet = read('styles.css');
 const renderer = read('app.js');
 const ids = ['main', 'farm-1', 'farm-2', 'farm-3'];
 
+function readUiDir(subdir, ext) {
+  const dir = path.join(ui, subdir);
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith(ext))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(entry => ({
+      name: entry.name,
+      relPath: path.posix.join(subdir, entry.name),
+      dir,
+      content: fs.readFileSync(path.join(dir, entry.name), 'utf8'),
+    }));
+}
+
 function preview(fetchResource) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'field-station', 'preview-client.js'), 'utf8');
   return vm.runInNewContext(source + '\nwindow.fieldStationPreview', { structuredClone, window: {}, fetch: fetchResource });
 }
 
 test('the shell uses its own scripts, images, CSS and system fonts', () => {
+  const styleFiles = readUiDir('styles', '.css');
+  const moduleFiles = readUiDir('modules', '.js');
+  const cssRefs = (baseDir, cssText) => Array.from(
+    cssText.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g),
+    match => ({ baseDir, ref: match[1] }),
+  );
   const refs = [
-    ...Array.from(html.matchAll(/(?:src|href)="([^"]+)"/g), match => match[1]),
-    ...Array.from(stylesheet.matchAll(/url\("([^"]+)"\)/g), match => match[1]),
+    ...Array.from(html.matchAll(/(?:src|href)="([^"]+)"/g), match => ({ baseDir: ui, ref: match[1] })),
+    ...cssRefs(ui, stylesheet),
+    ...styleFiles.flatMap(file => cssRefs(file.dir, file.content)),
   ];
-  for (const ref of refs) {
-    const relative = path.relative(ui, path.resolve(ui, ref));
+  for (const { baseDir, ref } of refs) {
+    const relative = path.relative(ui, path.resolve(baseDir, ref));
     assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative), ref);
     assert.ok(fs.statSync(path.join(ui, relative)).isFile(), ref);
   }
@@ -33,7 +54,10 @@ test('the shell uses its own scripts, images, CSS and system fonts', () => {
   assert.match(html, /connect-src 'self';/);
   assert.doesNotMatch(html, /preview-client|messages\.js/);
   assert.match(html, /font-src 'none'/);
-  assert.doesNotMatch(renderer + html + stylesheet, /web[\\/]assets|getPokemonSprite|@font-face/);
+  assert.doesNotMatch(
+    [renderer, html, stylesheet, ...styleFiles.map(f => f.content), ...moduleFiles.map(f => f.content)].join('\n'),
+    /web[\\/]assets|getPokemonSprite|@font-face/,
+  );
   const pkg = require('../package.json');
   assert.equal(pkg.productName, 'PokeIdle Field Station');
   assert.equal(pkg.build.appId, 'io.github.soletherpy.pokeidlefarmmanager');
@@ -65,21 +89,39 @@ test('the shell uses its own scripts, images, CSS and system fonts', () => {
   const portraits = ids.map(id => fs.readFileSync(path.join(ui, 'assets', id + '.png')));
   assert.equal(new Set(portraits.map(p => p.toString('base64'))).size, 4);
   for (const file of fs.readdirSync(ui).filter(f => f.endsWith('.js'))) new vm.Script(read(file), { filename: file });
+  for (const file of moduleFiles) new vm.Script(file.content, { filename: file.relPath });
 });
 
 test('all static controls and icon names resolve in each supported language', () => {
+  const moduleFiles = readUiDir('modules', '.js');
   const locales = Object.keys(JSON.parse(read('locales/index.json')));
   const keys = new Set(Array.from(html.matchAll(/data-i18n="([^"]+)"/g), m => m[1]));
   for (const [, pairs] of html.matchAll(/data-i18n-attr="([^"]+)"/g)) {
     for (const pair of pairs.split(';')) keys.add(pair.split(':')[1]);
   }
-  for (const [, key] of renderer.matchAll(/\bt\(\s*'([\w.-]+)'\s*[,)]/g)) keys.add(key);
+  for (const source of [renderer, ...moduleFiles.map(f => f.content)]) {
+    for (const [, key] of source.matchAll(/\bt\(\s*['"]([\w.-]+)['"]\s*[,)]/g)) keys.add(key);
+  }
+  for (const file of moduleFiles) {
+    for (const [, key] of file.content.matchAll(/data-i18n=['"]([^'"]+)['"]/g)) keys.add(key);
+    for (const [, pairs] of file.content.matchAll(/data-i18n-attr=['"]([^'"]+)['"]/g)) {
+      for (const pair of pairs.split(';')) keys.add(pair.split(':')[1]);
+    }
+  }
   for (const locale of locales) {
     const labels = JSON.parse(read('locales/' + locale + '.json'));
     for (const key of keys) assert.ok(labels[key], locale + ' is missing ' + key);
   }
   const icon = vm.runInNewContext(read('icons.js') + '\nstationGlyph', { document: { querySelectorAll: () => [] } });
   for (const [, name] of html.matchAll(/data-glyph="([^"]+)"/g)) assert.match(icon(name), /<path d=/, name);
+  for (const file of moduleFiles) {
+    for (const [, name] of file.content.matchAll(/data-glyph=['"]([^'"]+)['"]/g)) {
+      assert.match(icon(name), /<path d=/, `${file.relPath}: ${name}`);
+    }
+    for (const [, name] of file.content.matchAll(/\bstationGlyph\(\s*['"]([\w.-]+)['"]\s*[,)]/g)) {
+      assert.match(icon(name), /<path d=/, `${file.relPath}: ${name}`);
+    }
+  }
   const idsInHtml = Array.from(html.matchAll(/\bid="([^"]+)"/g), m => m[1]);
   assert.equal(new Set(idsInHtml).size, idsInHtml.length, 'Duplicate control ID');
 });
@@ -185,4 +227,101 @@ test('Scout ignores results from a previous account or a closed drawer and follo
   evaluations[1].resolve({ ready: true, slotId: 'farm-1' });
   await settle();
   assert.equal(scoutUi.result, null);
+});
+
+test('preview client implements 0.4.0 bridge methods, state metadata, and listeners', async () => {
+  const client = preview();
+  const stateEvents = [];
+  const offState = client.onStateChanged(next => stateEvents.push(next));
+
+  const initial = await client.getState();
+  assert.equal(typeof initial.configRevision, 'number');
+  assert.ok(initial.configRevision >= 1);
+  assert.equal(initial.streamMode, 'summary');
+  assert.ok(initial.streamSummary && typeof initial.streamSummary.enabledCount === 'number');
+  assert.equal(initial.platform, 'preview');
+  assert.deepEqual(structuredClone(initial.update), {
+    status: 'idle', version: null, percent: null, error: null, manualOnly: true,
+  });
+  assert.ok(Array.isArray(structuredClone(initial.memory?.history)));
+  assert.equal(initial.slots.main.automations.autoCapture, false);
+
+  const streamsState = await client.setViewMode('streams');
+  assert.equal(streamsState.streamMode, 'full');
+
+  await client.slotAction('main', 'start');
+  const diag = await client.getDiagnostics();
+  assert.equal(diag.platform, 'preview');
+  assert.equal(diag.slots.main.connected, true);
+  assert.ok(diag.slots.main.memoryMB > 0);
+  assert.equal(diag.slots['farm-1'].connected, false);
+
+  const storage = await client.getStorageUsage();
+  assert.ok(storage.totalBytes > 0);
+  assert.deepEqual(Object.keys(storage.bySlot), ids);
+
+  const trimmed = await client.trimMemory();
+  assert.equal(trimmed.ok, true);
+  assert.deepEqual(structuredClone(trimmed.trimmed), ['main']);
+
+  const cleared = await client.clearAllCaches();
+  assert.equal(cleared.ok, true);
+  assert.deepEqual(structuredClone(cleared.cleared), ids);
+
+  assert.equal(await client.captureStageFrame(), null);
+
+  const revBefore = (await client.getState()).configRevision;
+  const gridState = await client.setGridLayout({
+    gridLayout: 'focus',
+    gridFocusSlot: 'farm-2',
+    gridPairSlots: ['farm-1', 'farm-3'],
+  });
+  assert.equal(gridState.config.gridLayout, 'focus');
+  assert.equal(gridState.config.gridFocusSlot, 'farm-2');
+  assert.deepEqual(structuredClone(gridState.config.gridPairSlots), ['farm-1', 'farm-3']);
+  assert.equal(gridState.configRevision, revBefore + 1);
+
+  const invalidGrid = await client.setGridLayout({
+    gridLayout: 'invalid',
+    gridFocusSlot: 'unknown',
+    gridPairSlots: ['farm-2', 'farm-2'],
+  });
+  assert.equal(invalidGrid.config.gridLayout, 'focus');
+  assert.equal(invalidGrid.config.gridFocusSlot, 'farm-2');
+  assert.deepEqual(structuredClone(invalidGrid.config.gridPairSlots), ['farm-1', 'farm-3']);
+
+  const themeRes = await client.setThemeOverlay('midnight');
+  assert.deepEqual(structuredClone(themeRes), { ok: true, theme: 'midnight' });
+  assert.equal((await client.getState()).config.theme, 'lookout');
+  const invalidThemeRes = await client.setThemeOverlay('not-a-theme');
+  assert.deepEqual(structuredClone(invalidThemeRes), { ok: true, theme: 'lookout' });
+
+  const syncedPerf = await client.saveConfig({ performanceProfile: 'ultra-eco' });
+  assert.equal(syncedPerf.config.lowRamMode, true);
+  assert.equal(syncedPerf.config.unfocusedFpsCap, 1);
+  const syncedLowRam = await client.saveConfig({ lowRamMode: false });
+  assert.equal(syncedLowRam.config.performanceProfile, 'performance');
+  assert.equal(syncedLowRam.config.unfocusedFpsCap, 0);
+
+  const updateEvents = [];
+  const offUpdate = client.onUpdateStatus(u => updateEvents.push(u));
+  const noopUpdateOff = client.onUpdateStatus('not-a-fn');
+  noopUpdateOff();
+  const checked = await client.checkForUpdates();
+  assert.equal(checked.status, 'idle');
+  assert.equal(checked.manualOnly, true);
+  assert.equal(updateEvents.length, 1);
+  offUpdate();
+  await client.checkForUpdates();
+  assert.equal(updateEvents.length, 1);
+
+  assert.deepEqual(structuredClone(await client.installUpdate()), { ok: false, reason: 'preview' });
+
+  const offShortcut = client.onShortcut(() => {});
+  assert.equal(typeof offShortcut, 'function');
+  offShortcut();
+  client.onShortcut(null)();
+
+  offState();
+  assert.ok(stateEvents.length >= 6);
 });

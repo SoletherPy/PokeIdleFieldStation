@@ -45,10 +45,31 @@ contextBridge.exposeInMainWorld('pokeidleClient', {
   reloadStreamFarm: (slotId, platform) => ipcRenderer.invoke('client:stream-farm-reload', { slotId, platform }),
   openStreamViewer: (slotId, platform) => ipcRenderer.invoke('client:stream-farm-open-viewer', { slotId, platform }),
   closeStreamViewer: () => ipcRenderer.invoke('client:stream-farm-close-viewer'),
+  getDiagnostics: () => ipcRenderer.invoke('client:get-diagnostics'),
+  getStorageUsage: () => ipcRenderer.invoke('client:get-storage-usage'),
+  trimMemory: () => ipcRenderer.invoke('client:trim-memory'),
+  clearAllCaches: () => ipcRenderer.invoke('client:clear-all-caches'),
+  captureStageFrame: () => ipcRenderer.invoke('client:capture-stage-frame'),
+  setGridLayout: (payload) => ipcRenderer.invoke('client:set-grid-layout', payload),
+  setThemeOverlay: (theme) => ipcRenderer.invoke('client:set-theme-overlay', theme),
+  checkForUpdates: () => ipcRenderer.invoke('client:check-for-updates'),
+  installUpdate: () => ipcRenderer.invoke('client:install-update'),
   onStateChanged: (callback) => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, state) => callback(state);
     ipcRenderer.on('client:state-changed', listener);
     return () => ipcRenderer.removeListener('client:state-changed', listener);
+  },
+  onShortcut: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, shortcut) => callback(shortcut);
+    ipcRenderer.on('client:shortcut', listener);
+    return () => ipcRenderer.removeListener('client:shortcut', listener);
+  },
+  onUpdateStatus: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on('client:update-status', listener);
+    return () => ipcRenderer.removeListener('client:update-status', listener);
   },
 });

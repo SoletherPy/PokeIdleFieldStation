@@ -2,19 +2,48 @@
 
 All notable changes to PokeIdle Field Station are documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-17
 
 ### Added
 
-- **Stream Farm Lite mode (opt-in per platform)**: replaces one full browser renderer per stream (~350–450 MB each) with a single lightweight same-origin worker per active account × platform (~22–25 MB private RAM, +0.15 MB per extra stream, <1 MB GPU overhead) running inside the account's isolated Chromium partition (`electron/stream-farm/lite/`).
+- **Stream Farm Lite as default mode** (`electron/stream-farm/lite/`): defaults both Twitch and Kick to Lite mode (`mode: 'lite'`, configurable per platform with one-click Browser mode fallback intact). Replaces one full browser renderer per stream (~350–450 MB each) with a single lightweight same-origin worker per active account × platform (`21.30–22.11 MB` private RAM standalone, `+0.14–0.20 MB` per extra stream, `<1 MB` GPU delta) running inside the account's isolated Chromium partition (`persist:pokeidle-<slot>`).
   - **Twitch Lite worker**: uses hash-rotation-proof raw web GraphQL (`LitePointsAndLiveContext`, `PlaybackAccessToken_Template`), 60-second `minute-watched` Rufio/Spade heartbeats with 0-byte `160p30` media playlist `HEAD` touches, and Hermes v1 realtime notifications (`points-earned`, `claim-available`, `stream-down`).
   - **Kick Lite worker**: verifies live status via `/api/v2/channels/<slug>/info` (ignoring stale offline `playback_url` values), tracks balances via `/api/v2/channels/<slug>/points`, and maintains dedicated `websockets.kick.com/viewer/v1/connect` presence/watch-time sockets (`channel_handshake` every 15 s, `tracking.user.watch.livestream` every 120 s).
   - **On-demand `RedemptionBroker`**: opens at most one temporary full channel page (`≤ 45 s`) per account slot when redeeming PokeIdle bonuses or claiming integrity-gated Twitch bonus chests, then destroys it immediately.
   - **Per-channel `BalanceHistory`, `pts/h` & Counted badge**: 7-day 5-minute ring buffer (`stream-farm-history.json`) with post-redemption spend compensation, displaying rolling `pts/h` and **Counted / Not counted** badges in both Browser and Lite modes, plus automatic session fallback to Browser mode on anti-bot challenges, repeated worker crashes, or 25 minutes without point accrual.
-  - **Configurable Lite concurrency cap** (default 2 concurrent channels per platform) and standalone Windows RAM benchmark (`scripts/benchmark-stream-farm-lite.cjs`).
+  - **Configurable Lite concurrency cap** (default 2 concurrent channels per platform) and standalone Windows benchmarks (`scripts/benchmark-stream-farm-lite.cjs`, `scripts/benchmark-client-ram.cjs`).
+- **Performance Profiles, RAM Guard & Opt-in Watchdog (`electron/performance-profiles.js`, `electron/memory-monitor.js`):**
+  - Three selectable profiles: **`performance`** (uncapped focused, `30 FPS` Grid, light `60 s` trim), **`balanced`** (default; Low-RAM `15 FPS` Grid, `5 FPS` unfocused cap, `20 s` trim + CDP critical pressure), and **`ultra-eco`** (`5 FPS` Grid, `1 FPS` unfocused cap, subtle motion, `5 s` trim + CDP critical pressure).
+  - **Unfocused / minimized FPS cap** (`unfocusedFpsCap`) throttles `requestAnimationFrame` when the main window loses focus or is minimized.
+  - **RAM Guard**: configurable total-RAM threshold, cooldown, and automatic action (`notify`, `trim`, or `hibernate-farms`).
+  - **Anti-OOM Watchdog (opt-in, default OFF)**: monitors hidden slots only (`!runtime.attached`) across `>= 3` consecutive checks with per-slot cooldown (`>= 60 min`) and daily reload cap, skipping slots with open auth popups or non-game URLs; soft-reloads bloated hidden views cleanly.
+  - **Resource Monitor (`electron/ui/modules/resource-monitor.js`)**: live process-by-process memory & CPU breakdown, asynchronous per-partition disk/cache usage (`getStorageUsage`), **Trim RAM now** (`trimMemory`), **Clear all caches** (`clearAllCaches`), and live RAM history sparkline (`electron/ui/modules/sparkline.js`).
+- **Desktop UX, Themes, Motion & Chrome (`electron/ui/modules/`, `electron/ui/styles/`, `electron/window-chrome.js`, `electron/tray.js`):**
+  - **4 themes** (`lookout`, `midnight`, `pine-contrast`, `amber-dusk`) synchronized with the native window background and titlebar overlay.
+  - **GPU-composited `motionMode` (`full` / `subtle` / `off`)** with OS `prefers-reduced-motion` support and a **living pixel-art hero scene** (`electron/ui/modules/hero-scene.js` with `auto` / `dawn` / `day` / `dusk` / `night` / `static` sky phases) that automatically pauses to **`0.00%` CPU** when minimized, on non-Dashboard views, on an active game stage, or when set to `off` / `static`.
+  - **Raw-RGBA `<canvas>` Stage Overlay (`electron/ui/modules/stage-overlay.js`, `captureStageFrame`)**: captures visible `WebContentsView` frames (BGRA→RGBA via `createImageBitmap`, 150 ms timeout) so modal dialogs, Command Palette, Resource Monitor, and Route Scout drawers render cleanly above native game views, zeroing canvas memory immediately on close.
+  - **Grid Layouts (`2x2`, `focus`, `1x2`)** in `electron/layout.js` with configurable focus slot and 2-slot pair selection.
+  - **Account card telemetry**: live XP progress bars and active-automation micro-badges on Dashboard cards.
+  - **System Tray (`electron/tray.js`)**: `minimizeToTray` and `closeToTray` preferences backed by `createQuitLifecycle()` so OS shutdown and `Quit` are never trapped, plus live active/RAM tooltip and quick actions.
+  - **Custom integrated titlebar (`electron/window-chrome.js`)**: `hiddenInset` with traffic lights on macOS and themed `titleBarOverlay` on Windows and Linux.
+  - **Keyboard shortcuts & Command Palette (`Ctrl+K` / `Cmd+K`)**: global shell shortcuts and `WebContentsView`-forwarded shortcuts (`before-input-event`) alongside a searchable Command Palette (`electron/ui/modules/command-palette.js`).
+  - **Configurable OS Notifications (`electron/notifications.js`)**: per-category toggles (`slotCrash`, `streamAlert`, `restockWarning`, `updateReady`, and opt-in passive `shinyCatch`) with per-category cooldowns and click-to-focus slot routing.
+  - **In-app Auto-Update UI (`electron/auto-update.js`)**: Settings & status controls for manual update checks, download progress percentage, and one-click install-and-restart on Windows/Linux (with manual-update notice on macOS).
+  - **Italian (`it`) localization (`electron/ui/locales/it.json`)**: full translation bundle with **575/575** keys at 100% parity across `en`, `pt-BR`, `es`, and `it`.
 
 ### Changed
 
+- **Gate 0–verified Chromium 156 startup flags (`electron/chromium-flags.js`)**: applies `disk-cache-size=67108864`, `media-cache-size=25165824`, `--disable-features=BackForwardCache,Translate,MediaRouter,AutofillServerCommunication,OptimizationHints`, `--disable-spell-checking`, `--disable-speech-api`, and `--disable-breakpad`, while intentionally excluding GPU/V8 caps (`--force-gpu-mem-available-mb=256`, `--js-flags=--max-old-space-size=256`) and shared `protocol.handle('https')` static caching that caused GPU thrashing or cookie regressions at Gate 0.
+- **Hidden-slot trim pipeline (`electron/slot-trim.js`, `electron/game-preload.js`)**: detaches hidden views natively (`setVisible(false)` + `removeChildView`), applies `setImageAnimationPolicy('noAnimation')` and CSS animation/paint suppression (`animation-play-state: paused`, `content-visibility: hidden`), and runs debounced `webFrame.clearCache()` + CDP `Memory.simulatePressureNotification('critical')` (`20 s` default delay in `balanced`).
+  - **Verified empirical results (`agents/spikes/CLIENT_RAM_SPIKES.md`)**: 1 active visible slot dropped `-404.33 MB` total `privateBytes` (`713.03 → 308.70 MB`, `-218.78 MB` Windows `PrivateWS`, `main` mainFrame `108.77 → 98.29 MB` / `-10.48 MB`); 4-slot hidden `farm-1..3` mainFrames settled to `87.13–88.05 MB` at `0.00%` CPU; shell animation consumed `0.00%` Dashboard CPU when minimized, on non-Dashboard views, or on an active game stage; and a 30m20s (1,820 s) WebSocket soak delivered **1,869/1,869 (100.00%)** `campo`/`batalha` ticks (`0` drops, `maxGap` `1,107 ms` in `balanced` and `1,102 ms` in `ultra-eco` past Chromium's 300 s throttling boundary).
+- **Stream Farm Lite post-load CDP detach (`electron/stream-farm/lite/origin-host.js`)**: runs `Fetch.disable` + `debugger.detach()` immediately after loading the synthetic origin page, saving `~0.91–0.92 MB` per worker while preserving `origin`, `isSecureContext`, cookies, `fetch`, and outbound WebSockets.
+- **Main-process & IPC performance**:
+  - Staggered `startAllSlots()` (`createStaggeredSlotStarter`, `2.5 s` spacing prioritizing the active slot) to avoid simultaneous startup CPU/RAM spikes.
+  - Async `scoutWorker` evaluation (`evaluateAutoScoutAsync`) for `autoSwitchXp` and `autoRestock` with stale-session/revision cancellation.
+  - Scalar/reference-equality `computeSlotExtraSpawns()` replacing `JSON.stringify` on hot packets.
+  - `O(n)` `Map`-based species catalog extractor, persisted `catalog-cache.json` (`electron/catalog-cache.js`), and deep-frozen `welcome` interning (`createWelcomeInterner` / `createSlotCatalogView`).
+  - Revisioned `configRevision` and `streamMode: 'summary'` / `streamSummary` IPC split (`getPublicState()` cache fix + `getSummaryState()`), plus modular architecture across `electron/*.js`, `electron/ui/modules/*.js`, and `electron/ui/styles/*.css`.
+- **Stealth `cfg-ultra` toggle (`electron/profile-performance-policy.js`)**: suppresses `#modal` visibility during first-load settings initialization so automatic Ultra Battery Saver toggling never flashes the in-game settings dialog.
 - **Stream Farm channel ranking & memory**: channel picking now ignores stale stored balances older than 1 hour so offline channels with old points do not outrank active ones; blocked third-party ad/tracker OOPIF domains (`googlesyndication`, `doubleclick`, `adtrafficquality.google`, `tiktok`) on full stream pages; and Windows memory accounting prefers `privateBytes` over shared-DLL-inflated `workingSetSize`.
 
 ### Fixed

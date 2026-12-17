@@ -190,6 +190,8 @@ test('preferences and config are normalized defensively', () => {
   assert.equal(prefs.reservePoints, 0);
   assert.deepEqual(prefs.preferredChannels, ['good_one']);
   assert.equal(prefs.maxStreams, 24);
+  assert.equal(normalizePlatformPreferences({}).mode, 'lite');
+  assert.equal(normalizePlatformPreferences({ mode: 'browser' }).mode, 'browser');
   assert.equal(normalizePlatformPreferences({}).maxStreams, 0, 'all live channels by default');
 
   const config = normalizeStreamFarmConfig({ accounts: { main: { kick: { enabled: true } } } }, ['main', 'farm-1']);

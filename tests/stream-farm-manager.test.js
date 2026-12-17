@@ -103,7 +103,15 @@ function makeFarm(options = {}) {
   const fake = createFakeElectron(options);
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'stream-farm-'));
   tempDirs.push(dataDir);
-  let config = options.config ?? { accounts: { main: { twitch: { enabled: true } } } };
+  const rawConfig = options.config ?? { accounts: { main: { twitch: { enabled: true } } } };
+  const accounts = {};
+  for (const [slotId, entry] of Object.entries(rawConfig.accounts || {})) {
+    accounts[slotId] = {};
+    for (const [platform, prefs] of Object.entries(entry || {})) {
+      accounts[slotId][platform] = { mode: 'browser', ...prefs };
+    }
+  }
+  let config = { ...rawConfig, accounts };
   let player = options.player ?? samplePlayer();
   const farm = createStreamFarm({
     BrowserWindow: fake.BrowserWindow,

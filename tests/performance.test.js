@@ -326,6 +326,12 @@ function loadApplyAutoSwitchXp(overrides = {}) {
   let now = 1_000_000;
   const deferred = [];
   let applyFunction;
+  let runtime;
+  const defaultEvaluateScout = (params) => {
+    scoutCalls.push(params);
+    return { ready: true, report: { routes: [] } };
+  };
+  const evaluateScoutMock = overrides.evaluateSlotScout || defaultEvaluateScout;
   const globals = {
     AUTO_SWITCH_XP_RETRY_MS: 1000,
     AUTO_SWITCH_XP_MAX_ATTEMPTS: 3,
@@ -340,36 +346,57 @@ function loadApplyAutoSwitchXp(overrides = {}) {
     getAutoSwitchXpSignatures: () => signatures,
     scheduleAutoSwitchXpDeferredEvaluation: (_slotId, _runtime, delayMs) => deferred.push(delayMs),
     clearAutoSwitchXpDeferredTimer: () => {},
-    clearAutoSwitchXpRequest: (runtime) => {
-      runtime.autoSwitchXp.pendingSlug = null;
-      runtime.autoSwitchXp.pendingRequestId = null;
-      runtime.autoSwitchXp.retryCount = 0;
-      runtime.autoSwitchXp.retryAfter = 0;
+    clearAutoSwitchXpRequest: (rt) => {
+      rt.autoSwitchXp.pendingSlug = null;
+      rt.autoSwitchXp.pendingRequestId = null;
+      rt.autoSwitchXp.retryCount = 0;
+      rt.autoSwitchXp.retryAfter = 0;
     },
-    scheduleAutoSwitchXpRetry: (slotId, runtime, delayMs) => {
+    scheduleAutoSwitchXpRetry: (slotId, rt, delayMs) => {
       retries.push({
         delayMs,
         run() {
-          runtime.autoSwitchXp.pendingSlug = null;
-          runtime.autoSwitchXp.pendingRequestId = null;
-          applyFunction(slotId, runtime);
+          rt.autoSwitchXp.pendingSlug = null;
+          rt.autoSwitchXp.pendingRequestId = null;
+          return applyFunction(slotId, rt);
         },
       });
     },
-    scheduleAutoSwitchXpConfirmationTimeout: (slotId, runtime, requestId) => {
+    scheduleAutoSwitchXpConfirmationTimeout: (slotId, rt, requestId) => {
       confirmations.push({
         requestId,
         run() {
-          if (runtime.autoSwitchXp.pendingRequestId !== requestId) return;
-          runtime.autoSwitchXp.pendingSlug = null;
-          runtime.autoSwitchXp.pendingRequestId = null;
-          applyFunction(slotId, runtime);
+          if (rt.autoSwitchXp.pendingRequestId !== requestId) return null;
+          rt.autoSwitchXp.pendingSlug = null;
+          rt.autoSwitchXp.pendingRequestId = null;
+          return applyFunction(slotId, rt);
         },
       });
     },
-    evaluateSlotScout: (params) => {
-      scoutCalls.push(params);
-      return { ready: true, report: { routes: [] } };
+    sharedCatalog: { version: 'catalog-1', revision: 1, speciesMap: new Map() },
+    scoutWorker: {},
+    prepareSlotScout: (params) => ({
+      ready: true,
+      runtime,
+      request: {
+        slotId: params.slotId,
+        catalogVersion: 'catalog-1',
+        trainerLevel: runtime.player.level,
+        partner: { id: 7 },
+        preferences: { rankingMode: params.rankingMode, accessibleOnly: params.accessibleOnly },
+        includeBountyBoard: params.includeBountyBoard,
+      },
+    }),
+    evaluatePreparedSlotScout: () => ({ ready: true, report: { routes: [] } }),
+    evaluateAutoScoutAsync: async ({ request }) => {
+      if (overrides.evaluateAutoScoutAsync) return overrides.evaluateAutoScoutAsync(request);
+      const res = await evaluateScoutMock({
+        slotId: request.slotId,
+        rankingMode: request.preferences?.rankingMode,
+        accessibleOnly: request.preferences?.accessibleOnly,
+        includeBountyBoard: request.includeBountyBoard,
+      });
+      return { status: 'ok', stale: false, result: res };
     },
     resolveBestXpRoute: () => ({ slug: 'best-route' }),
     console: { error() {}, warn() {} },
@@ -382,9 +409,10 @@ function loadApplyAutoSwitchXp(overrides = {}) {
     'applyAutoSwitchXp',
   );
   applyFunction = fn;
-  const runtime = {
+  runtime = {
     status: 'running',
     nextGameRequestId: 0,
+    telemetry: { toJSON: () => ({}) },
     view: {
       webContents: {
         isDestroyed: () => false,
@@ -419,11 +447,11 @@ function loadApplyAutoSwitchXp(overrides = {}) {
     nextRetryDelay: () => retries[0]?.delayMs,
     runRetry() {
       const retry = retries.shift();
-      retry?.run();
+      return retry?.run();
     },
     runConfirmation() {
       const confirmation = confirmations.shift();
-      confirmation?.run();
+      return confirmation?.run();
     },
     confirmationCount: () => confirmations.length,
   };
@@ -509,37 +537,37 @@ test('Scout asks the game view to re-extract a missing species catalog', () => {
   assert.deepEqual(sent, ['game:request-catalog']);
 });
 
-test('Auto Switch XP runs Route Scout once per input change instead of on every packet', () => {
+test('Auto Switch XP runs Route Scout once per input change instead of on every packet', async () => {
   const harness = loadApplyAutoSwitchXp();
-  assert.equal(harness.apply().status, 'sent');
+  assert.equal((await harness.apply()).status, 'sent');
   assert.equal(harness.scoutCalls.length, 1);
   assert.equal(harness.scoutCalls[0].includeBountyBoard, false);
   assert.equal(harness.sent[0].payload.slug, 'best-route');
 
   // Battle/state packets with unchanged inputs never re-run the simulation.
-  for (let i = 0; i < 50; i += 1) harness.apply();
+  for (let i = 0; i < 50; i += 1) await harness.apply();
   assert.equal(harness.scoutCalls.length, 1);
 
   // Routine drift (level-ups, bestiary kills) is deferred within the minimum interval...
   harness.advance(5_000);
   harness.setSignatures({ major: 'major-1', minor: 'minor-2' });
-  harness.apply();
+  await harness.apply();
   assert.equal(harness.scoutCalls.length, 1);
   assert.equal(harness.deferred.length > 0, true);
 
   // ...and picked up once the interval has passed.
   harness.advance(60_000);
-  harness.apply();
+  await harness.apply();
   assert.equal(harness.scoutCalls.length, 2);
 
   // Inputs that can change the best route re-evaluate immediately.
   harness.advance(1_000);
   harness.setSignatures({ major: 'major-2', minor: 'minor-2' });
-  harness.apply();
+  await harness.apply();
   assert.equal(harness.scoutCalls.length, 3);
 });
 
-test('Auto Switch XP does not retry a failing Route Scout on every packet', () => {
+test('Auto Switch XP does not retry a failing Route Scout on every packet', async () => {
   const errors = [];
   const harness = loadApplyAutoSwitchXp({
     evaluateSlotScout: () => {
@@ -549,68 +577,85 @@ test('Auto Switch XP does not retry a failing Route Scout on every packet', () =
     console: { error: (message) => errors.push(message), warn() {} },
   });
   const harnessCalls = { count: 0 };
-  assert.equal(harness.apply().status, 'scout-error');
-  assert.equal(harness.apply().status, 'scout-error');
-  assert.equal(harness.apply().status, 'scout-error');
+  assert.equal((await harness.apply()).status, 'scout-error');
+  assert.equal((await harness.apply()).status, 'scout-error');
+  assert.equal((await harness.apply()).status, 'scout-error');
   assert.equal(harnessCalls.count, 1);
   assert.equal(errors.length, 1);
   assert.equal(harness.sent.length, 0);
 });
 
-test('Auto Switch XP waits for hunt locks and bounds rejected-send retries', () => {
+test('Auto Switch XP ignores superseded async scout evaluations without setting lastScoutError', async () => {
+  const errors = [];
+  const harness = loadApplyAutoSwitchXp({
+    evaluateAutoScoutAsync: async () => ({
+      status: 'superseded',
+      stale: true,
+      result: { ready: false, reason: 'superseded' },
+    }),
+    console: { error: (message) => errors.push(message), warn() {} },
+  });
+  const res = await harness.apply();
+  assert.equal(res.status, 'queued');
+  assert.equal(harness.runtime.autoSwitchXp.lastScoutError, null);
+  assert.equal(errors.length, 0);
+  assert.equal(harness.sent.length, 0);
+});
+
+test('Auto Switch XP waits for hunt locks and bounds rejected-send retries', async () => {
   const locked = loadApplyAutoSwitchXp();
   locked.runtime.player.trocaHuntLivreEm = 1_005_000;
-  assert.equal(locked.apply().status, 'pending');
+  assert.equal((await locked.apply()).status, 'pending');
   assert.equal(locked.sent.length, 0);
   assert.equal(locked.nextRetryDelay(), 5250);
   locked.advance(5000);
-  assert.equal(locked.apply().status, 'sent');
+  assert.equal((await locked.apply()).status, 'sent');
   assert.equal(locked.sent.length, 1);
 
   const retries = loadApplyAutoSwitchXp();
-  assert.equal(retries.apply().status, 'sent');
+  assert.equal((await retries.apply()).status, 'sent');
   assert.equal(retries.confirmationCount(), 1);
 
   // A socket-accepted send stays pending: repeated packets must not resend the same hunt.
   for (let i = 0; i < 20; i += 1) {
-    assert.equal(retries.apply().status, 'pending');
+    assert.equal((await retries.apply()).status, 'pending');
   }
   assert.equal(retries.sent.length, 1);
 
   // Only the lost-result timeout may retry, and the attempt cap still applies.
-  retries.runConfirmation();
+  await retries.runConfirmation();
   assert.equal(retries.sent.length, 2);
-  retries.runConfirmation();
+  await retries.runConfirmation();
   assert.equal(retries.sent.length, 3);
-  retries.runConfirmation();
+  await retries.runConfirmation();
   assert.equal(retries.sent.length, 3);
   assert.equal(retries.nextRetryDelay(), 60_000);
 
   retries.advance(60_000);
-  retries.runRetry();
+  await retries.runRetry();
   assert.equal(retries.sent.length, 4);
 });
 
-test('Auto Switch XP waits for a trainer level before evaluating or sending', () => {
+test('Auto Switch XP waits for a trainer level before evaluating or sending', async () => {
   const harness = loadApplyAutoSwitchXp();
   harness.runtime.player.level = undefined;
-  assert.equal(harness.apply().status, 'queued');
+  assert.equal((await harness.apply()).status, 'queued');
   assert.equal(harness.scoutCalls.length, 0);
   assert.equal(harness.sent.length, 0);
 
   harness.runtime.player.level = 40;
-  assert.equal(harness.apply().status, 'sent');
+  assert.equal((await harness.apply()).status, 'sent');
 });
 
-test('Auto Switch XP waits for the field zone to follow an accepted hunt change', () => {
+test('Auto Switch XP waits for the field zone to follow an accepted hunt change', async () => {
   const harness = loadApplyAutoSwitchXp();
   harness.runtime.player.huntSlug = 'best-route';
   harness.runtime.currentZone = 'Pokemon Center';
-  assert.equal(harness.apply().status, 'pending');
+  assert.equal((await harness.apply()).status, 'pending');
   assert.equal(harness.sent.length, 0);
 
   harness.runtime.currentZone = 'best-route';
-  assert.equal(harness.apply().status, 'already-best');
+  assert.equal((await harness.apply()).status, 'already-best');
 });
 
 test('Auto Switch XP keeps an accepted hunt result pending and retries only a rejection', () => {
@@ -853,7 +898,7 @@ test('Auto Restock re-plans only when its inputs change or the re-plan interval 
 test('Auto Redeem Pass stops re-arming its poll timer on every state packet', () => {
   const { fn: needsUpdate } = runMainFunction(
     'function autoBattlePassNeedsUpdate(',
-    '\nfunction applyAutoRestock(',
+    '\nasync function applyAutoRestock(',
   );
   const pass = { ultimo: 1 };
   const runtime = {

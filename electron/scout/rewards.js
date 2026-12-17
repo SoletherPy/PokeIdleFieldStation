@@ -157,9 +157,15 @@ function normalizeBikeTier(rawTier) {
 function resolveEquippedBike(player, worldRules) {
   const bikeRecord = player?.bike ?? player?.bicicleta;
   const rawTier = bikeRecord?.equippedRarity ?? bikeRecord?.rarity ?? bikeRecord?.equipadaRar;
-  const equippedFlag = bikeRecord?.equipped ?? bikeRecord?.equipada;
+  const equippedFlag = bikeRecord?.equipped !== undefined
+    ? bikeRecord.equipped
+    : bikeRecord?.equipada;
 
-  if (!rawTier || equippedFlag === null || (equippedFlag === undefined && !bikeRecord?.rarity)) {
+  if (
+    !rawTier ||
+    (equippedFlag !== undefined && !equippedFlag) ||
+    (equippedFlag === undefined && !bikeRecord?.rarity)
+  ) {
     return null;
   }
 

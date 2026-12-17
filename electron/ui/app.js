@@ -52,6 +52,16 @@
   let messages = {};
   let toastTimer = null;
 
+  let motionCtrl = null;
+  let stageOverlayCtrl = null;
+  let heroCtrl = null;
+  let shortcutsCtrl = null;
+  let commandPaletteCtrl = null;
+  let resourceMonitorCtrl = null;
+  let updateStatusState = null;
+  const closingAnimatedDialogs = new WeakSet();
+  let pendingModalOpens = 0;
+
   let gridFocusedSlot = 'main';
   let settingsDirty = false;
   let lastSettingsSignature = '';
@@ -209,73 +219,51 @@
     }[ch]));
   }
 
-  // Constructing Intl.NumberFormat is expensive and the dashboard formats dozens of
-  // numbers on every state update, so formatters are cached per locale and option set.
-  const numberFormatCache = new Map();
-  function getNumberFormat(key, options) {
-    const cacheKey = `${currentLocale}|${key}`;
-    let formatter = numberFormatCache.get(cacheKey);
-    if (!formatter) {
-      formatter = new Intl.NumberFormat(currentLocale, options);
-      numberFormatCache.set(cacheKey, formatter);
-    }
-    return formatter;
+  function getFormatModule() {
+    return window.FieldStation?.format || null;
   }
 
   function formatInt(value) {
+    const fmt = getFormatModule();
+    if (fmt?.formatInt) return fmt.formatInt(value);
     const n = Number(value);
-    if (!Number.isFinite(n)) return '0';
-    return getNumberFormat('int').format(Math.round(n));
+    return Number.isFinite(n) ? String(Math.round(n)) : '0';
   }
 
   function formatCompact(value) {
-    const n = Number(value);
-    if (!Number.isFinite(n)) return '0';
-    if (Math.abs(n) >= 10000) {
-      return getNumberFormat('compact1', {
-        notation: 'compact',
-        maximumFractionDigits: 1,
-      }).format(n);
-    }
-    return formatInt(n);
+    const fmt = getFormatModule();
+    if (fmt?.formatCompact) return fmt.formatCompact(value);
+    return formatInt(value);
   }
 
   function formatSmallNumber(value) {
+    const fmt = getFormatModule();
+    if (fmt?.formatSmallNumber) return fmt.formatSmallNumber(value);
     const n = Number(value);
-    if (!Number.isFinite(n)) return '0';
-    return getNumberFormat('sig2', {
-      maximumSignificantDigits: 2,
-    }).format(n);
+    return Number.isFinite(n) ? String(n) : '0';
   }
 
   function formatSmallPct(prob) {
+    const fmt = getFormatModule();
+    if (fmt?.formatSmallPct) return fmt.formatSmallPct(prob);
     const n = Number(prob);
-    if (!Number.isFinite(n)) return '0%';
-    return `${getNumberFormat('sig3', { maximumSignificantDigits: 3 }).format(n * 100)}%`;
+    return Number.isFinite(n) ? `${(n * 100).toFixed(1)}%` : '0%';
   }
 
   function formatSignedPct(ratio) {
+    const fmt = getFormatModule();
+    if (fmt?.formatSignedPct) return fmt.formatSignedPct(ratio);
     const n = Number(ratio);
     if (!Number.isFinite(n)) return '0%';
-    const sign = n >= 0 ? '+' : '−';
-    const abs = getNumberFormat('fixed1', {
-      minimumFractionDigits: 1,
-      maximumFractionDigits: 1,
-    }).format(Math.abs(n * 100));
-    return `${sign}${abs}%`;
+    return `${n >= 0 ? '+' : '−'}${Math.abs(n * 100).toFixed(1)}%`;
   }
 
   function formatTtk(seconds) {
+    const fmt = getFormatModule();
+    if (fmt?.formatTtk) return fmt.formatTtk(seconds, t);
     const s = Number(seconds);
     if (!Number.isFinite(s) || s < 1) return t('time.underOneSecond');
-    if (s < 60) {
-      return t('time.seconds', {
-        value: getNumberFormat('fixed1', {
-          minimumFractionDigits: 1,
-          maximumFractionDigits: 1,
-        }).format(s),
-      });
-    }
+    if (s < 60) return t('time.seconds', { value: s.toFixed(1) });
     return t('time.minutesSeconds', {
       minutes: formatInt(Math.floor(s / 60)),
       seconds: formatInt(Math.round(s % 60)),
@@ -283,6 +271,8 @@
   }
 
   function formatElapsed(ms) {
+    const fmt = getFormatModule();
+    if (fmt?.formatElapsed) return fmt.formatElapsed(ms);
     const totalMinutes = Math.floor(Math.max(0, Number(ms) || 0) / 60_000);
     const hours = Math.floor(totalMinutes / 60);
     const minutes = totalMinutes % 60;
@@ -290,35 +280,41 @@
   }
 
   function formatRate(value, decimals = 0) {
+    const fmt = getFormatModule();
+    if (fmt?.formatRate) return fmt.formatRate(value, decimals);
     const rate = Number(value);
     if (!Number.isFinite(rate)) return '—';
-    const compact = Math.abs(rate) >= 10_000;
-    const display = getNumberFormat(`rate|${compact}|${decimals}`, {
-      notation: compact ? 'compact' : 'standard',
-      minimumFractionDigits: decimals,
-      maximumFractionDigits: compact ? Math.max(1, decimals) : decimals,
-    }).format(rate);
-    return `${display}/h`;
+    return `${rate.toFixed(decimals)}/h`;
   }
 
   function formatLevelEta(xp, xpToNextLevel, xpPerHour, nextLevel) {
-    if (xp == null || xpToNextLevel == null) return t('dashboard.etaUnavailable');
-    const remaining = Number(xpToNextLevel) - Number(xp);
-    const rate = Number(xpPerHour);
-    if (!Number.isFinite(remaining) || !Number.isFinite(rate) || rate <= 0) return t('dashboard.etaUnavailable');
-    const hours = remaining / rate;
-    if (hours < 1) return t('dashboard.etaMinutes', { minutes: formatInt(Math.max(1, Math.ceil(hours * 60))) });
-    if (hours < 100) return t('dashboard.etaHours', { hours: formatInt(Math.ceil(hours)), level: formatInt(nextLevel) });
-    return t('dashboard.etaDays', { days: formatInt(Math.ceil(hours / 24)), level: formatInt(nextLevel) });
+    const fmt = getFormatModule();
+    if (fmt?.formatLevelEta) return fmt.formatLevelEta(xp, xpToNextLevel, xpPerHour, nextLevel, t);
+    return t('dashboard.etaUnavailable');
   }
 
   function formatEtaFromPerHour(perHour) {
+    const fmt = getFormatModule();
+    if (fmt?.formatEtaFromPerHour) return fmt.formatEtaFromPerHour(perHour, t);
     const rate = Number(perHour);
     if (!(rate > 0)) return '—';
     const hours = 1 / rate;
     if (hours < 1) return t('time.minutesShort', { value: formatInt(Math.max(1, hours * 60)) });
     if (hours < 100) return t('time.hoursShort', { value: formatInt(hours) });
     return t('time.daysShort', { value: formatInt(hours / 24) });
+  }
+
+  function formatBytes(bytes) {
+    const fmt = getFormatModule();
+    if (fmt?.formatBytes) return fmt.formatBytes(bytes);
+    return `${formatInt(bytes)} B`;
+  }
+
+  function formatShortcut(combo) {
+    const fmt = getFormatModule();
+    const platform = appState?.platform || 'win32';
+    if (fmt?.formatShortcut) return fmt.formatShortcut(combo, platform);
+    return String(combo || '');
   }
 
   function regionDisplayName(regionId) {
@@ -392,6 +388,14 @@
         opt.textContent = t('settings.fpsOption', { fps: opt.value });
       });
     }
+    const unfocusedFpsSelect = document.getElementById('setting-unfocused-fps');
+    if (unfocusedFpsSelect) {
+      Array.from(unfocusedFpsSelect.options).forEach((opt) => {
+        opt.textContent = opt.value === '0'
+          ? t('settings.unfocusedFpsUncapped')
+          : t('settings.fpsOption', { fps: opt.value });
+      });
+    }
     const maxTotalSelect = document.getElementById('streams-max-total');
     if (maxTotalSelect) {
       Array.from(maxTotalSelect.options).forEach((opt) => {
@@ -404,6 +408,7 @@
     const target = Object.hasOwn(localeBundles, locale) ? locale : 'en';
     currentLocale = target;
     messages = localeBundles[target];
+    window.FieldStation?.format?.setLocale?.(target);
     const select = document.getElementById('language');
     if (select) select.value = target;
     try {
@@ -414,6 +419,8 @@
     applyStaticTranslations();
     lastSettingsSignature = '';
     scoutUi.lastSelectSignature = '';
+    lastGridSubbarHtml = null;
+    if (commandPaletteCtrl?.isOpen?.()) commandPaletteCtrl.refresh();
     renderAll();
   }
 
@@ -451,7 +458,10 @@
 
   // ---- Modal <dialog> Overlay Management ----------------------------------------------------
   function syncOverlayFlag() {
-    const anyOpen = document.querySelectorAll('dialog[open]').length > 0;
+    const anyOpen = document.querySelectorAll('dialog[open]').length > 0 || pendingModalOpens > 0;
+    if (!anyOpen) {
+      stageOverlayCtrl?.hide?.();
+    }
     Promise.resolve(client.setOverlayOpen?.(anyOpen)).catch(() => {});
     if (!anyOpen) {
       scheduleViewportBoundsSync(true);
@@ -460,20 +470,57 @@
 
   async function openModalDialog(dialogEl) {
     if (!dialogEl || dialogEl.open) return;
+    pendingModalOpens += 1;
     try {
-      await client.setOverlayOpen?.(true);
-    } catch {
-      // Ignore IPC errors
-    }
-    if (typeof dialogEl.showModal === 'function') {
-      dialogEl.showModal();
-    } else {
-      dialogEl.setAttribute('open', '');
+      const motionApi = window.FieldStation?.motion;
+      if (motionApi?.openModalDialog) {
+        await motionApi.openModalDialog(dialogEl, async () => {
+          if (STAGE_VIEWS.has(appState?.viewMode)) {
+            await stageOverlayCtrl?.show?.();
+          }
+          try {
+            await client.setOverlayOpen?.(true);
+          } catch {
+            // Ignore IPC errors
+          }
+        });
+        return;
+      }
+      if (STAGE_VIEWS.has(appState?.viewMode)) {
+        await stageOverlayCtrl?.show?.();
+      }
+      try {
+        await client.setOverlayOpen?.(true);
+      } catch {
+        // Ignore IPC errors
+      }
+      if (typeof dialogEl.showModal === 'function') {
+        dialogEl.showModal();
+      } else {
+        dialogEl.setAttribute('open', '');
+      }
+    } finally {
+      pendingModalOpens = Math.max(0, pendingModalOpens - 1);
+      if (pendingModalOpens === 0 && document.querySelectorAll('dialog[open]').length === 0) {
+        syncOverlayFlag();
+      }
     }
   }
 
   function closeModalDialog(dialogEl) {
     if (!dialogEl || (!dialogEl.open && !dialogEl.hasAttribute('open'))) return;
+    const motionApi = window.FieldStation?.motion;
+    if (motionApi?.closeModalDialog) {
+      closingAnimatedDialogs.add(dialogEl);
+      motionApi.closeModalDialog(dialogEl, {
+        getMotionMode: () => appState?.config?.motionMode || 'full',
+        onOverlayRelease: () => {
+          closingAnimatedDialogs.delete(dialogEl);
+          syncOverlayFlag();
+        },
+      });
+      return;
+    }
     if (typeof dialogEl.close === 'function') {
       dialogEl.close();
     } else {
@@ -484,8 +531,14 @@
 
   function wireDialogSafety(dialogEl) {
     if (!dialogEl) return;
+    dialogEl.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      closeModalDialog(dialogEl);
+    });
     dialogEl.addEventListener('close', () => {
-      syncOverlayFlag();
+      if (!closingAnimatedDialogs.has(dialogEl)) {
+        syncOverlayFlag();
+      }
     });
     dialogEl.addEventListener('click', (event) => {
       if (event.target === dialogEl) {
@@ -517,10 +570,34 @@
     return `${name} (${status}${ramPart})`;
   }
 
+  function resolveGridPairSlots(rawPair) {
+    const pair = [];
+    if (Array.isArray(rawPair)) {
+      for (const id of rawPair) {
+        if (ACCOUNT_IDS.includes(id) && !pair.includes(id)) {
+          pair.push(id);
+          if (pair.length === 2) break;
+        }
+      }
+    }
+    for (const fallbackId of ACCOUNT_IDS) {
+      if (pair.length === 2) break;
+      if (!pair.includes(fallbackId)) pair.push(fallbackId);
+    }
+    return pair;
+  }
+
   function currentQuickTargetSlot() {
     const mode = appState?.viewMode || 'dashboard';
     if (ACCOUNT_IDS.includes(mode)) return mode;
-    if (mode === 'grid') return ACCOUNT_IDS.includes(gridFocusedSlot) ? gridFocusedSlot : 'main';
+    if (mode === 'grid') {
+      const cfg = appState?.config || {};
+      if (cfg.gridLayout === '1x2') {
+        const pair = resolveGridPairSlots(cfg.gridPairSlots);
+        return pair.includes(gridFocusedSlot) ? gridFocusedSlot : pair[0];
+      }
+      return ACCOUNT_IDS.includes(gridFocusedSlot) ? gridFocusedSlot : 'main';
+    }
     return null;
   }
 
@@ -629,13 +706,18 @@
     }
 
     if (refs.streamsDot) {
-      const farm = appState.streamFarm;
+      const farm = appState.streamSummary || appState.streamFarm;
       const dotClass = `status-dot ${farm?.watching ? 'running' : (farm?.enabledCount ? 'loading' : '')}`.trim();
       if (refs.streamsDot.className !== dotClass) refs.streamsDot.className = dotClass;
     }
     if (refs.scoutToggle) {
       setElAttr(refs.scoutToggle, 'aria-expanded', String(scoutUi.open));
       refs.scoutToggle.classList.toggle('active', scoutUi.open);
+    }
+    const kbdEl = document.getElementById('topbar-palette-kbd');
+    if (kbdEl) {
+      const comboText = shortcutsCtrl ? shortcutsCtrl.formatCombo('Mod+K') : formatShortcut('Mod+K');
+      setElText(kbdEl, comboText);
     }
   }
 
@@ -652,6 +734,17 @@
       </div>
       <div class="card-readout"><span class="telemetry">${stationGlyph('activity')}<span></span></span><span class="slot-ram">${stationGlyph('memory')}<span></span></span></div>
       <span class="scout-slug-chip" hidden></span>
+      <div class="xp-bar" hidden>
+        <div class="xp-bar-header"><span></span><strong></strong></div>
+        <div class="xp-bar-track"><div class="xp-bar-fill"></div></div>
+      </div>
+      <div class="auto-badges" hidden>
+        <span class="auto-badge active" data-badge-kind="autoCapture" hidden>${stationGlyph('zap')}<span></span></span>
+        <span class="auto-badge active" data-badge-kind="autoSwitchXp" hidden>${stationGlyph('route')}<span></span></span>
+        <span class="auto-badge active" data-badge-kind="autoRestock" hidden>${stationGlyph('pack')}<span></span></span>
+        <span class="auto-badge active" data-badge-kind="autoRedeemPass" hidden>${stationGlyph('reward')}<span></span></span>
+        <span class="auto-badge active" data-badge-kind="stream" hidden>${stationGlyph('broadcast')}<span></span></span>
+      </div>
       <details class="account-session-summary" hidden>
         <summary class="session-summary-heading"><strong></strong><small></small>${stationGlyph('chevron')}</summary>
         <div class="session-metrics">
@@ -679,6 +772,12 @@
       valueEl: wrap.querySelector('strong'),
       subEl: wrap.querySelector('small'),
     }));
+    const badgeEls = Object.fromEntries(
+      ['autoCapture', 'autoSwitchXp', 'autoRestock', 'autoRedeemPass', 'stream'].map((kind) => {
+        const el = card.querySelector(`[data-badge-kind="${kind}"]`);
+        return [kind, { el, labelEl: el?.querySelector('span:last-child') }];
+      }),
+    );
     ref = {
       card,
       roleEl: card.querySelector('.account-name .micro'),
@@ -690,6 +789,12 @@
       telemetryTextEl: card.querySelector('.telemetry > span:last-child'),
       ramTextEl: card.querySelector('.slot-ram > span:last-child'),
       zoneChipEl: card.querySelector('.scout-slug-chip'),
+      xpBarEl: card.querySelector('.xp-bar'),
+      xpLabelEl: card.querySelector('.xp-bar-header > span'),
+      xpValueEl: card.querySelector('.xp-bar-header > strong'),
+      xpFillEl: card.querySelector('.xp-bar-fill'),
+      autoBadgesEl: card.querySelector('.auto-badges'),
+      badgeEls,
       detailsEl,
       summaryTitleEl: detailsEl.querySelector('summary strong'),
       elapsedEl: detailsEl.querySelector('summary small'),
@@ -758,14 +863,30 @@
         streams: formatInt(streamsMB),
       }));
     }
+    const ramSpark = document.getElementById('dashboard-ram-sparkline');
+    if (ramSpark && window.FieldStation?.sparkline?.renderSparkline) {
+      const hist = Array.isArray(mem.history)
+        ? mem.history.map((p) => (typeof p === 'number' ? p : Number(p?.totalMB))).filter(Number.isFinite)
+        : [];
+      window.FieldStation.sparkline.renderSparkline(ramSpark, hist.length ? hist : [Number(mem.totalMB) || 0], { min: 0 });
+    }
 
     const perfEl = document.getElementById('summary-perf-mode');
     const perfSub = document.getElementById('summary-perf-sub');
-    const lowRam = cfg.lowRamMode !== false;
-    setElText(perfEl, lowRam ? t('dashboard.perfLowRam') : t('dashboard.perfFull'));
-    setElText(perfSub, lowRam
-      ? t('dashboard.perfSubLow', { fps: cfg.farmFpsCap || 15 })
-      : t('dashboard.perfSubFull'));
+    const profile = cfg.performanceProfile || (cfg.lowRamMode === false ? 'performance' : 'balanced');
+    if (profile === 'performance') {
+      setElText(perfEl, t('dashboard.perfFull'));
+      setElText(perfSub, t('dashboard.perfSubFull'));
+    } else if (profile === 'ultra-eco') {
+      setElText(perfEl, t('dashboard.perfUltraEco'));
+      setElText(perfSub, t('dashboard.perfSubEco', {
+        fps: cfg.farmFpsCap || 15,
+        unfocused: cfg.unfocusedFpsCap ?? 1,
+      }));
+    } else {
+      setElText(perfEl, t('dashboard.perfLowRam'));
+      setElText(perfSub, t('dashboard.perfSubLow', { fps: cfg.farmFpsCap || 15 }));
+    }
 
     const cardsHost = document.getElementById('dashboard-accounts');
     if (!cardsHost) return;
@@ -818,6 +939,69 @@
       } else {
         ref.zoneChipEl.hidden = true;
       }
+
+      // XP bar (prefer active Pokemon XP, fall back to trainer XP)
+      const pkXp = slot.activePokemon;
+      let xpLabel = '';
+      let xpValue = '';
+      let xpPct = null;
+      if (synced && pkXp && Number(pkXp.xpToNextLevel) > 0) {
+        const cur = Math.max(0, Number(pkXp.xp) || 0);
+        const target = Number(pkXp.xpToNextLevel);
+        xpPct = Math.max(0, Math.min(100, Math.round((cur / target) * 100)));
+        xpLabel = pkXp.name || t('dashboard.pokemonXp');
+        xpValue = `${t('scout.levelShort', { level: formatInt(pkXp.level || 1) })} · ${xpPct}%`;
+      } else if (synced && slot.trainerLevel != null && Number(slot.trainerXpToNextLevel) > 0) {
+        const cur = Math.max(0, Number(slot.trainerXp) || 0);
+        const target = Number(slot.trainerXpToNextLevel);
+        xpPct = Math.max(0, Math.min(100, Math.round((cur / target) * 100)));
+        xpLabel = t('dashboard.trainerXp');
+        xpValue = `${t('scout.levelShort', { level: formatInt(slot.trainerLevel) })} · ${xpPct}%`;
+      }
+      if (xpPct !== null && ref.xpBarEl) {
+        ref.xpBarEl.hidden = false;
+        setElText(ref.xpLabelEl, xpLabel);
+        setElText(ref.xpValueEl, xpValue);
+        const widthStr = `${xpPct}%`;
+        if (ref.xpFillEl && ref.xpFillEl.style.width !== widthStr) {
+          ref.xpFillEl.style.width = widthStr;
+        }
+      } else if (ref.xpBarEl) {
+        ref.xpBarEl.hidden = true;
+      }
+
+      // Automation micro-badges
+      const auto = slot.automations || {};
+      const uiPrefs = automationUi.accounts[slotId] || {};
+      const streamSumAcct = appState.streamSummary?.accounts?.[slotId];
+      const streamFullAcct = appState.streamFarm?.accounts?.[slotId];
+      const restockOn = typeof auto.autoRestock === 'object' && auto.autoRestock !== null
+        ? Object.values(auto.autoRestock).some(Boolean)
+        : Boolean(auto.autoRestock ?? (uiPrefs.refillPotions || uiPrefs.refillPokeballs || uiPrefs.refillRevives));
+      const streamOn = Boolean(
+        streamSumAcct?.twitch?.enabled ||
+        streamSumAcct?.kick?.enabled ||
+        streamFullAcct?.twitch?.prefs?.enabled ||
+        streamFullAcct?.kick?.prefs?.enabled,
+      );
+      const badgeFlags = {
+        autoCapture: [Boolean(auto.autoCapture ?? uiPrefs.autoCapture), t('dashboard.badgeCapture')],
+        autoSwitchXp: [Boolean(auto.autoSwitchXp ?? uiPrefs.autoSwitchXp), t('dashboard.badgeSwitchXp')],
+        autoRestock: [restockOn, t('dashboard.badgeRestock')],
+        autoRedeemPass: [Boolean(auto.autoRedeemPass ?? uiPrefs.autoRedeemPass), t('dashboard.badgePass')],
+        stream: [streamOn, t('dashboard.badgeStream')],
+      };
+      let anyBadge = false;
+      for (const [kind, [active, label]] of Object.entries(badgeFlags)) {
+        const bRef = ref.badgeEls?.[kind];
+        if (!bRef?.el) continue;
+        bRef.el.hidden = !active;
+        if (active) {
+          anyBadge = true;
+          setElText(bRef.labelEl, label);
+        }
+      }
+      if (ref.autoBadgesEl) ref.autoBadgesEl.hidden = !anyBadge;
 
       const summary = slot.sessionSummary;
       if (!summary) {
@@ -906,6 +1090,90 @@
     }
   }
 
+  function setSettingsDirty(dirty) {
+    settingsDirty = Boolean(dirty);
+    const saveBtn = document.getElementById('save-settings');
+    if (saveBtn) saveBtn.classList.toggle('dirty', settingsDirty);
+  }
+
+  function revertUnsavedVisualPreview() {
+    const savedTheme = appState?.config?.theme || 'lookout';
+    const savedMotion = appState?.config?.motionMode || 'full';
+    if (document.documentElement?.dataset?.theme !== savedTheme) {
+      motionCtrl?.syncTheme(savedTheme);
+      window.FieldStation?.motion?.syncTheme?.(savedTheme, document);
+      Promise.resolve(client.setThemeOverlay?.(savedTheme)).catch(() => {});
+    }
+    if (document.documentElement?.dataset?.motion !== savedMotion) {
+      motionCtrl?.syncMotion(savedMotion);
+      window.FieldStation?.motion?.syncMotion?.(savedMotion, document);
+    }
+  }
+
+  function getEffectiveUpdateState() {
+    return updateStatusState || appState?.update || {
+      status: 'idle',
+      version: null,
+      percent: null,
+      error: null,
+      manualOnly: isBrowserPreview,
+    };
+  }
+
+  function formatUpdateStatusText(u) {
+    if (!u) return t('update.idle');
+    if (u.manualOnly) return t('update.manualOnly');
+    switch (u.status) {
+      case 'checking': return t('update.checking');
+      case 'available': return t('update.available', { version: u.version || '' });
+      case 'downloading':
+        return u.percent != null
+          ? t('update.downloadingPct', { percent: formatInt(u.percent) })
+          : t('update.downloading');
+      case 'downloaded': return t('update.ready', { version: u.version || '' });
+      case 'up-to-date': return t('update.upToDate');
+      case 'error': return u.error ? `${t('update.error')}: ${u.error}` : t('update.error');
+      case 'unsupported': return t('update.unsupported');
+      default: return t('update.idle');
+    }
+  }
+
+  function renderUpdateUi() {
+    const u = getEffectiveUpdateState();
+    const status = u?.status || 'idle';
+    const pill = document.getElementById('update-pill');
+    const pillLabel = document.getElementById('update-pill-label');
+    if (pill && pillLabel) {
+      const showPill = ['available', 'downloading', 'downloaded', 'error'].includes(status);
+      pill.hidden = !showPill;
+      if (showPill) {
+        if (pill.dataset.status !== status) pill.dataset.status = status;
+        setElText(pillLabel, formatUpdateStatusText(u));
+        const tip = status === 'downloaded'
+          ? t('update.clickToInstall')
+          : (u.error || formatUpdateStatusText(u));
+        setElTitle(pill, tip);
+      }
+    }
+    const statusEl = document.getElementById('settings-update-status');
+    if (statusEl) {
+      setElText(statusEl, formatUpdateStatusText(u));
+    }
+    const checkBtn = document.getElementById('settings-check-updates');
+    if (checkBtn) {
+      const labelSpan = checkBtn.querySelector('span[data-i18n]');
+      if (status === 'downloaded') {
+        if (labelSpan) setElText(labelSpan, t('settings.installUpdate'));
+        checkBtn.disabled = false;
+        setElTitle(checkBtn, t('update.clickToInstall'));
+      } else {
+        if (labelSpan) setElText(labelSpan, t('settings.checkUpdates'));
+        checkBtn.disabled = isBrowserPreview || Boolean(u?.manualOnly) || status === 'unsupported' || status === 'checking';
+        setElTitle(checkBtn, isBrowserPreview ? t('station.desktopOnly') : '');
+      }
+    }
+  }
+
   function renderSettings() {
     if (!appState?.config) return;
     const cfg = appState.config;
@@ -944,22 +1212,51 @@
         }
         renderPartitions();
       }
+      renderUpdateUi();
       return;
     }
-    if (sig === lastSettingsSignature) return;
+    if (sig === lastSettingsSignature) {
+      renderUpdateUi();
+      return;
+    }
     lastSettingsSignature = sig;
     lastSettingsLocale = currentLocale;
 
     const urlInput = document.getElementById('game-url');
+    const themeSelect = document.getElementById('setting-theme');
+    const motionSelect = document.getElementById('setting-motion-mode');
+    const heroCycleSelect = document.getElementById('setting-hero-cycle');
+    const profileSelect = document.getElementById('setting-performance-profile');
     const autoStart = document.getElementById('auto-start-all');
     const lowRam = document.getElementById('low-ram-mode');
     const muteFarms = document.getElementById('mute-farms-default');
+    const hwAccel = document.getElementById('setting-hardware-accel');
     const fpsSelect = document.getElementById('farm-fps-cap');
+    const unfocusedFpsSelect = document.getElementById('setting-unfocused-fps');
+    const ramGuardEnabled = document.getElementById('setting-ram-guard-enabled');
+    const ramGuardThreshold = document.getElementById('setting-ram-guard-threshold');
+    const ramGuardAction = document.getElementById('setting-ram-guard-action');
+    const watchdogEnabled = document.getElementById('setting-watchdog-enabled');
+    const minToTray = document.getElementById('setting-minimize-to-tray');
+    const closeToTray = document.getElementById('setting-close-to-tray');
+    const notifEnabled = document.getElementById('setting-notifications-enabled');
+    const notifCrash = document.getElementById('setting-notif-slot-crash');
+    const notifStream = document.getElementById('setting-notif-stream-alert');
+    const notifRestock = document.getElementById('setting-notif-restock-warning');
+    const notifUpdate = document.getElementById('setting-notif-update-ready');
+    const notifShiny = document.getElementById('setting-notif-shiny-catch');
 
     if (urlInput) urlInput.value = cfg.gameUrl || 'https://pokeidle.io/app';
+    if (themeSelect) themeSelect.value = cfg.theme || 'lookout';
+    if (motionSelect) motionSelect.value = cfg.motionMode || 'full';
+    if (heroCycleSelect) heroCycleSelect.value = cfg.heroCycle || 'auto';
+    if (profileSelect) {
+      profileSelect.value = cfg.performanceProfile || (cfg.lowRamMode === false ? 'performance' : 'balanced');
+    }
     if (autoStart) autoStart.checked = Boolean(cfg.autoStartAll);
     if (lowRam) lowRam.checked = cfg.lowRamMode !== false;
     if (muteFarms) muteFarms.checked = cfg.muteFarmsByDefault !== false;
+    if (hwAccel) hwAccel.checked = cfg.hardwareAcceleration !== false;
     if (fpsSelect) {
       const val = String(cfg.farmFpsCap || 15);
       if (!Array.from(fpsSelect.options).some((o) => o.value === val)) {
@@ -970,6 +1267,29 @@
       }
       fpsSelect.value = val;
     }
+    if (unfocusedFpsSelect) {
+      const fallbackCap = cfg.performanceProfile === 'performance' ? 0 : (cfg.performanceProfile === 'ultra-eco' ? 1 : 5);
+      const uVal = String(cfg.unfocusedFpsCap ?? fallbackCap);
+      if (!Array.from(unfocusedFpsSelect.options).some((o) => o.value === uVal)) {
+        const opt = document.createElement('option');
+        opt.value = uVal;
+        opt.textContent = uVal === '0' ? t('settings.unfocusedFpsUncapped') : t('settings.fpsOption', { fps: uVal });
+        unfocusedFpsSelect.appendChild(opt);
+      }
+      unfocusedFpsSelect.value = uVal;
+    }
+    if (ramGuardEnabled) ramGuardEnabled.checked = Boolean(cfg.ramGuard?.enabled);
+    if (ramGuardThreshold) ramGuardThreshold.value = String(cfg.ramGuard?.thresholdMB ?? 2500);
+    if (ramGuardAction) ramGuardAction.value = cfg.ramGuard?.action || 'notify';
+    if (watchdogEnabled) watchdogEnabled.checked = Boolean(cfg.watchdog?.enabled);
+    if (minToTray) minToTray.checked = Boolean(cfg.minimizeToTray);
+    if (closeToTray) closeToTray.checked = Boolean(cfg.closeToTray);
+    if (notifEnabled) notifEnabled.checked = Boolean(cfg.notifications?.enabled);
+    if (notifCrash) notifCrash.checked = cfg.notifications?.slotCrash !== false;
+    if (notifStream) notifStream.checked = cfg.notifications?.streamAlert !== false;
+    if (notifRestock) notifRestock.checked = cfg.notifications?.restockWarning !== false;
+    if (notifUpdate) notifUpdate.checked = cfg.notifications?.updateReady !== false;
+    if (notifShiny) notifShiny.checked = Boolean(cfg.notifications?.shinyCatch);
 
     if (namesHost) {
       namesHost.innerHTML = ACCOUNT_IDS.map((slotId, idx) => {
@@ -990,6 +1310,7 @@
       openData.title = isBrowserPreview ? t('station.desktopOnly') : '';
     }
     renderPartitions();
+    renderUpdateUi();
   }
 
   function buildStagePlaceholderHtml(slotId, isQuadrant) {
@@ -997,11 +1318,12 @@
     const status = slot.status || 'hibernated';
     const name = slotDisplayName(slotId);
     const quadClass = isQuadrant ? ' quadrant' : '';
+    const cellClass = isQuadrant ? ' grid-stage-placeholder quadrant' : '';
 
     // When running, Electron positions the native WebContentsView directly over this rect.
     // Keeping an empty dark backdrop avoids visual clutter behind active views during window resize.
     if (status === 'running' && isBrowserPreview) {
-      return `<div class="stage-placeholder preview-stage${quadClass}" data-stage-slot="${slotId}"><div class="placeholder-card">
+      return `<div class="stage-placeholder preview-stage${cellClass}" data-stage-slot="${slotId}"><div class="placeholder-card">
         ${slotIconHtml(slotId, 'placeholder-avatar')}<h3>${escapeHtml(name)}</h3>
         <p class="placeholder-status">${escapeHtml(t('station.previewGame'))}</p><p>${escapeHtml(t('station.previewHint'))}</p>
       </div></div>`;
@@ -1011,7 +1333,7 @@
     }
 
     if (status === 'loading') {
-      return `<div class="stage-placeholder${quadClass}" data-stage-slot="${slotId}">
+      return `<div class="stage-placeholder${cellClass}" data-stage-slot="${slotId}">
         <div class="game-panel placeholder-card">
           ${slotIconHtml(slotId, 'placeholder-avatar')}
           <h3>${escapeHtml(name)}</h3>
@@ -1024,7 +1346,7 @@
 
     if (status === 'crashed' || status === 'failed') {
       const stateKey = status === 'failed' ? 'loadFailed' : 'crashed';
-      return `<div class="stage-placeholder${quadClass}" data-stage-slot="${slotId}">
+      return `<div class="stage-placeholder${cellClass}" data-stage-slot="${slotId}">
         <div class="game-panel placeholder-card">
           ${slotIconHtml(slotId, 'placeholder-avatar')}
           <h3>${escapeHtml(name)}</h3>
@@ -1038,7 +1360,7 @@
       </div>`;
     }
 
-    return `<div class="stage-placeholder${quadClass}" data-stage-slot="${slotId}">
+    return `<div class="stage-placeholder${cellClass}" data-stage-slot="${slotId}">
       <div class="game-panel placeholder-card">
         ${slotIconHtml(slotId, 'placeholder-avatar')}
         <h3>${escapeHtml(name)}</h3>
@@ -1063,7 +1385,16 @@
     const viewportStage = document.getElementById('viewport-stage');
 
     const isStage = STAGE_VIEWS.has(viewMode);
-    if (clientApp) clientApp.classList.toggle('stage-active', isStage);
+    if (clientApp) {
+      clientApp.classList.toggle('stage-active', isStage);
+      if (viewMode === 'dashboard') {
+        if (clientApp.dataset.view !== 'dashboard') clientApp.dataset.view = 'dashboard';
+      } else if (clientApp.hasAttribute('data-view')) {
+        clientApp.removeAttribute('data-view');
+      }
+      if (clientApp.dataset.activeView !== viewMode) clientApp.dataset.activeView = viewMode;
+    }
+    motionCtrl?.syncStageActive(isStage);
     const streamsPanel = document.getElementById('streams-panel');
     if (dashboardPanel) dashboardPanel.hidden = viewMode !== 'dashboard';
     if (automationPanel) automationPanel.hidden = viewMode !== 'automation';
@@ -1093,10 +1424,34 @@
     }
 
     const isGrid = viewMode === 'grid';
+    const cfg = appState.config || {};
+    const gridLayout = ['2x2', 'focus', '1x2'].includes(cfg.gridLayout) ? cfg.gridLayout : '2x2';
+    const gridFocusSlot = ACCOUNT_IDS.includes(cfg.gridFocusSlot) ? cfg.gridFocusSlot : 'main';
+    const pairSlots = resolveGridPairSlots(cfg.gridPairSlots);
+
     if (gridSubbar) {
       gridSubbar.hidden = !isGrid;
       if (isGrid) {
-        const html = `<div class="grid-subbar-slots">
+        const slotOptionsHtml = (selectedId) => ACCOUNT_IDS.map((id) => (
+          `<option value="${id}"${id === selectedId ? ' selected' : ''}>${escapeHtml(slotDisplayName(id))}</option>`
+        )).join('');
+        const layoutControlsHtml = gridLayout === 'focus'
+          ? `<div class="grid-layout-controls">
+              <select class="grid-slot-select" id="grid-focus-select" aria-label="${escapeHtml(t('grid.focusSlotLabel'))}">${slotOptionsHtml(gridFocusSlot)}</select>
+            </div>`
+          : gridLayout === '1x2'
+            ? `<div class="grid-layout-controls">
+                <select class="grid-slot-select" id="grid-pair-a" aria-label="${escapeHtml(t('grid.pairFirstLabel'))}">${slotOptionsHtml(pairSlots[0])}</select>
+                <select class="grid-slot-select" id="grid-pair-b" aria-label="${escapeHtml(t('grid.pairSecondLabel'))}">${slotOptionsHtml(pairSlots[1])}</select>
+              </div>`
+            : '';
+        const html = `<div class="layout-switcher" role="group" aria-label="${escapeHtml(t('grid.layoutLabel'))}">
+          <button class="layout-btn${gridLayout === '2x2' ? ' active' : ''}" type="button" data-grid-layout="2x2" aria-pressed="${gridLayout === '2x2'}" title="${escapeHtml(t('grid.layout2x2'))}">${stationGlyph('grid')}<span>${escapeHtml(t('grid.layout2x2'))}</span></button>
+          <button class="layout-btn${gridLayout === 'focus' ? ' active' : ''}" type="button" data-grid-layout="focus" aria-pressed="${gridLayout === 'focus'}" title="${escapeHtml(t('grid.layoutFocus'))}">${stationGlyph('layoutFocus')}<span>${escapeHtml(t('grid.layoutFocus'))}</span></button>
+          <button class="layout-btn${gridLayout === '1x2' ? ' active' : ''}" type="button" data-grid-layout="1x2" aria-pressed="${gridLayout === '1x2'}" title="${escapeHtml(t('grid.layout1x2'))}">${stationGlyph('layoutPair')}<span>${escapeHtml(t('grid.layout1x2'))}</span></button>
+        </div>
+        ${layoutControlsHtml}
+        <div class="grid-subbar-slots">
           <span class="grid-bar-label">${escapeHtml(t('grid.focusHint'))}</span>
           ${ACCOUNT_IDS.map((slotId) => {
             const slot = appState.slots?.[slotId];
@@ -1115,17 +1470,47 @@
           <button class="grid-mini-btn" type="button" id="grid-start-all">${escapeHtml(t('dashboard.startAll'))}</button>
           <button class="grid-mini-btn" type="button" id="grid-hibernate-farms">${escapeHtml(t('dashboard.hibernateFarms'))}</button>
         </div>`;
-        if (html !== lastGridSubbarHtml) {
+        const activeEl = document.activeElement;
+        const inSubbar = Boolean(activeEl && gridSubbar.contains(activeEl));
+        const editingSelect = Boolean(inSubbar && activeEl.matches?.('select'));
+        if (html !== lastGridSubbarHtml && !editingSelect) {
+          let restoreSelector = '';
+          let fallbackSelector = '';
+          if (inSubbar) {
+            if (activeEl.dataset?.gridLayout) {
+              restoreSelector = `[data-grid-layout="${activeEl.dataset.gridLayout}"]`;
+            } else if (activeEl.dataset?.gridFocus) {
+              restoreSelector = `[data-grid-focus="${activeEl.dataset.gridFocus}"]`;
+            } else if (activeEl.id === 'grid-start-all' || activeEl.id === 'grid-hibernate-farms') {
+              restoreSelector = `#${activeEl.id}`;
+            } else if (activeEl.dataset?.slotAction && activeEl.dataset?.slotId) {
+              restoreSelector = `[data-slot-action="${activeEl.dataset.slotAction}"][data-slot-id="${activeEl.dataset.slotId}"]`;
+              fallbackSelector = `[data-slot-action][data-slot-id="${activeEl.dataset.slotId}"]`;
+            } else if (activeEl.dataset?.view) {
+              restoreSelector = `[data-view="${activeEl.dataset.view}"]`;
+            }
+          }
           gridSubbar.innerHTML = html;
           lastGridSubbarHtml = html;
+          if (restoreSelector) {
+            const nextControl = gridSubbar.querySelector(restoreSelector)
+              || (fallbackSelector ? gridSubbar.querySelector(fallbackSelector) : null);
+            nextControl?.focus?.({ preventScroll: true });
+          }
         }
       }
     }
 
     if (viewportStage) {
       viewportStage.classList.toggle('grid-mode', isGrid);
+      viewportStage.classList.toggle('layout-2x2', isGrid && gridLayout === '2x2');
+      viewportStage.classList.toggle('layout-focus', isGrid && gridLayout === 'focus');
+      viewportStage.classList.toggle('layout-1x2', isGrid && gridLayout === '1x2');
+      const orderedGridSlots = gridLayout === 'focus'
+        ? [gridFocusSlot, ...ACCOUNT_IDS.filter((id) => id !== gridFocusSlot)]
+        : (gridLayout === '1x2' ? pairSlots : ACCOUNT_IDS);
       const html = isGrid
-        ? ACCOUNT_IDS.map((id) => buildStagePlaceholderHtml(id, true)).join('')
+        ? orderedGridSlots.map((id) => buildStagePlaceholderHtml(id, true)).join('')
         : buildStagePlaceholderHtml(viewMode, false);
       if (html !== lastViewportStageHtml) {
         viewportStage.innerHTML = html;
@@ -1133,7 +1518,7 @@
       }
     }
 
-    const layoutSig = `${viewMode}:${Boolean(gridSubbar?.hidden)}:${lastGridSubbarHtml}:${lastViewportStageHtml}`;
+    const layoutSig = `${viewMode}:${gridLayout}:${gridFocusSlot}:${pairSlots.join(',')}:${Boolean(gridSubbar?.hidden)}:${lastGridSubbarHtml}:${lastViewportStageHtml}`;
     if (layoutSig !== lastStageLayoutSig) {
       lastStageLayoutSig = layoutSig;
       scheduleViewportBoundsSync();
@@ -1154,13 +1539,14 @@
 
     if (accountSelect.value !== automationUi.slotId) accountSelect.value = automationUi.slotId;
     const preferences = automationUi.accounts[automationUi.slotId];
+    const streamSummaryAccount = appState?.streamSummary?.accounts?.[automationUi.slotId];
     const streamAccount = appState?.streamFarm?.accounts?.[automationUi.slotId];
     document.querySelectorAll('#automation-panel [data-automation-option]').forEach((input) => {
       const key = input.dataset.automationOption;
       if (!AUTOMATION_OPTION_KEYS.includes(key)) return;
       const platform = STREAM_AUTOMATION_OPTIONS[key];
       const checked = platform
-        ? streamAccount?.[platform]?.prefs?.enabled === true
+        ? (streamSummaryAccount?.[platform]?.enabled ?? streamAccount?.[platform]?.prefs?.enabled) === true
         : preferences[key] === true;
       if (input.checked !== checked) input.checked = checked;
     });
@@ -2174,14 +2560,14 @@
 
     setElTitle(pRef.enableLabel, t('streams.enable'));
     setElText(pRef.enableSrText, `${t('streams.enable')} · ${platformLabel(platform)}`);
-    if (document.activeElement !== pRef.enableInput && pRef.enableInput.checked !== Boolean(prefs.enabled)) {
+    if (!streamUi.savingForms.has(key) && pRef.enableInput.checked !== Boolean(prefs.enabled)) {
       pRef.enableInput.checked = Boolean(prefs.enabled);
     }
 
     setElText(pRef.liteTitleEl, t('streams.liteMode'));
     setElText(pRef.liteHintEl, t('streams.liteModeHint'));
     const wantLite = prefs.mode === 'lite';
-    if (document.activeElement !== pRef.liteInput && pRef.liteInput.checked !== wantLite) {
+    if (!streamUi.savingForms.has(key) && pRef.liteInput.checked !== wantLite) {
       pRef.liteInput.checked = wantLite;
     }
 
@@ -2307,7 +2693,7 @@
   }
 
   function renderStreamViewerStage(gridSubbar, viewportStage) {
-    const viewer = appState?.streamFarm?.viewer;
+    const viewer = appState?.streamFarm?.viewer || appState?.streamSummary?.viewer;
     if (gridSubbar) {
       gridSubbar.hidden = false;
       const html = `<div class="grid-subbar-slots"><span class="grid-bar-label">${escapeHtml(viewer
@@ -2320,7 +2706,7 @@
       }
     }
     if (viewportStage) {
-      viewportStage.classList.remove('grid-mode');
+      viewportStage.classList.remove('grid-mode', 'layout-2x2', 'layout-focus', 'layout-1x2');
       const html = viewer && isBrowserPreview
         ? `<div class="stage-placeholder preview-stage"><div class="placeholder-card">
             ${slotIconHtml(viewer.slotId, 'placeholder-avatar')}
@@ -2361,17 +2747,32 @@
     if (!client.setStreamFarmOptions) return;
     const key = `${slotId}:${platform}`;
     streamUi.savingForms.add(key);
+    let reverted = false;
     try {
       const result = await client.setStreamFarmOptions(slotId, platform, options);
       if (result?.status === 'wrong-game') {
+        reverted = true;
         showToast(t('automation.streamErrorWrongGame'), true);
-      } else if (successMessage) {
-        showToast(successMessage);
+      } else {
+        if (result?.options) {
+          const acct = appState?.streamFarm?.accounts?.[slotId]?.[platform];
+          if (acct) acct.prefs = result.options;
+          const summaryAcct = appState?.streamSummary?.accounts?.[slotId]?.[platform];
+          if (summaryAcct) summaryAcct.enabled = Boolean(result.options.enabled);
+        }
+        if (successMessage) {
+          showToast(successMessage);
+        }
       }
     } catch (error) {
+      reverted = true;
       showToast(error?.message || t('error.requestFailed'), true);
     } finally {
       streamUi.savingForms.delete(key);
+      if (reverted || appState?.viewMode === 'streams' || appState?.viewMode === 'automation') {
+        if (appState?.viewMode === 'streams') renderStreamFarm();
+        else if (appState?.viewMode === 'automation') renderAutomationPanel();
+      }
     }
   }
 
@@ -2455,15 +2856,35 @@
   }
 
   // ---- Master Render & State Updates --------------------------------------------------------
+  function syncEnvironmentVisuals() {
+    if (!appState) return;
+    const viewMode = appState.viewMode || 'dashboard';
+    const cfg = appState.config || {};
+    const activeTheme = (viewMode === 'settings' && settingsDirty)
+      ? (document.getElementById('setting-theme')?.value || cfg.theme || 'lookout')
+      : (cfg.theme || 'lookout');
+    const activeMotion = (viewMode === 'settings' && settingsDirty)
+      ? (document.getElementById('setting-motion-mode')?.value || cfg.motionMode || 'full')
+      : (cfg.motionMode || 'full');
+
+    motionCtrl?.syncTheme(activeTheme);
+    motionCtrl?.syncMotion(activeMotion);
+    motionCtrl?.syncPlatform(appState.platform || (isBrowserPreview ? 'preview' : 'win32'));
+    motionCtrl?.syncStageActive(STAGE_VIEWS.has(viewMode));
+    heroCtrl?.update();
+  }
+
   function renderAll() {
     if (!appState) return;
     const viewMode = appState.viewMode || 'dashboard';
     renderTopbar();
+    renderUpdateUi();
     if (viewMode === 'dashboard') renderDashboard();
     if (viewMode === 'settings') renderSettings();
     if (viewMode === 'streams') renderStreamFarm();
     renderStageAndPanels();
     renderAboutMetadata();
+    syncEnvironmentVisuals();
     if (scoutUi.open) {
       const pokemonListReady = hasCurrentScoutPokemonList(scoutUi.slotId);
       if (!pokemonListReady) ensureScoutPokemonList(scoutUi.slotId);
@@ -2485,6 +2906,12 @@
 
   function applyIncomingState(nextState) {
     if (!nextState || typeof nextState !== 'object') return;
+    if (nextState.config === undefined && appState?.config) {
+      nextState = { ...nextState, config: appState.config };
+    }
+    if (nextState.update) {
+      updateStatusState = nextState.update;
+    }
     const prevView = appState?.viewMode;
     const scoutSlotBeforeUpdate = scoutUi.slotId;
     const activePokemonBeforeUpdate = appState?.slots?.[scoutSlotBeforeUpdate]?.activePokemon?.id;
@@ -2508,6 +2935,9 @@
 
   // ---- Actions & Event Wiring ---------------------------------------------------------------
   async function switchView(mode) {
+    if (appState?.viewMode === 'settings' && mode !== 'settings' && settingsDirty) {
+      revertUnsavedVisualPreview();
+    }
     try {
       const nextState = await client.setViewMode(mode);
       applyIncomingState(nextState);
@@ -2528,6 +2958,82 @@
       else if (action === 'hibernate') showToast(t('toast.slotHibernated', { name }));
       else if (action === 'reload') showToast(t('toast.slotReloaded', { name }));
       else if (action === 'clear-cache') showToast(t('toast.cacheCleared', { name }));
+    } catch (err) {
+      showToast(err?.message || t('error.requestFailed'), true);
+    }
+  }
+
+  async function startAllSlotsAction() {
+    try {
+      const nextState = await client.startAllSlots();
+      applyIncomingState(nextState);
+      scheduleViewportBoundsSync(true);
+      showToast(t('toast.startedAll'));
+    } catch (err) {
+      showToast(err?.message || t('error.requestFailed'), true);
+    }
+  }
+
+  async function hibernateFarmSlotsAction() {
+    try {
+      const nextState = await client.hibernateFarmSlots();
+      applyIncomingState(nextState);
+      scheduleViewportBoundsSync(true);
+      showToast(t('toast.hibernatedFarms'));
+    } catch (err) {
+      showToast(err?.message || t('error.requestFailed'), true);
+    }
+  }
+
+  async function setGridLayoutAction(payload) {
+    try {
+      const nextState = await client.setGridLayout?.(payload);
+      if (nextState) applyIncomingState(nextState);
+      scheduleViewportBoundsSync(true);
+    } catch (err) {
+      showToast(err?.message || t('error.requestFailed'), true);
+    }
+  }
+
+  async function saveQuickConfig(partial, isTheme = false) {
+    try {
+      if (isTheme && partial.theme) {
+        await Promise.resolve(client.setThemeOverlay?.(partial.theme)).catch(() => {});
+      }
+      const nextState = await client.saveConfig(partial);
+      if ((nextState?.viewMode || appState?.viewMode) === 'settings' && settingsDirty) {
+        const savedCfg = nextState?.config || partial;
+        if (partial.theme !== undefined) {
+          const themeSelect = document.getElementById('setting-theme');
+          if (themeSelect && savedCfg.theme) themeSelect.value = savedCfg.theme;
+        }
+        if (partial.motionMode !== undefined) {
+          const motionSelect = document.getElementById('setting-motion-mode');
+          if (motionSelect && savedCfg.motionMode) motionSelect.value = savedCfg.motionMode;
+        }
+        if (partial.heroCycle !== undefined) {
+          const heroCycleSelect = document.getElementById('setting-hero-cycle');
+          if (heroCycleSelect && savedCfg.heroCycle) heroCycleSelect.value = savedCfg.heroCycle;
+        }
+      }
+      lastSettingsSignature = '';
+      applyIncomingState(nextState);
+    } catch (err) {
+      showToast(err?.message || t('error.requestFailed'), true);
+    }
+  }
+
+  async function checkUpdatesAction() {
+    if (isBrowserPreview) {
+      showToast(t('station.desktopOnly'));
+      return;
+    }
+    try {
+      const u = await client.checkForUpdates?.();
+      if (u) {
+        updateStatusState = u;
+        renderUpdateUi();
+      }
     } catch (err) {
       showToast(err?.message || t('error.requestFailed'), true);
     }
@@ -2563,22 +3069,61 @@
       };
     });
 
+    const prevConfig = appState?.config || {};
+    const performanceProfile = document.getElementById('setting-performance-profile')?.value ||
+      (document.getElementById('low-ram-mode')?.checked === false ? 'performance' : 'balanced');
+    const lowRamMode = performanceProfile !== 'performance';
+    const unfocusedRaw = document.getElementById('setting-unfocused-fps')?.value;
+    const unfocusedFpsCap = unfocusedRaw !== undefined ? Number(unfocusedRaw) : (prevConfig.unfocusedFpsCap ?? 5);
+    const hardwareAcceleration = document.getElementById('setting-hardware-accel')?.checked !== false;
+    const theme = document.getElementById('setting-theme')?.value || prevConfig.theme || 'lookout';
+    const thresholdRaw = Number(document.getElementById('setting-ram-guard-threshold')?.value);
+    const thresholdMB = Number.isFinite(thresholdRaw) ? Math.min(32768, Math.max(512, Math.round(thresholdRaw))) : 2500;
+
     const payload = {
       gameUrl: rawUrl,
+      theme,
+      motionMode: document.getElementById('setting-motion-mode')?.value || prevConfig.motionMode || 'full',
+      heroCycle: document.getElementById('setting-hero-cycle')?.value || prevConfig.heroCycle || 'auto',
+      performanceProfile,
+      lowRamMode,
+      unfocusedFpsCap,
+      hardwareAcceleration,
       autoStartAll: Boolean(document.getElementById('auto-start-all')?.checked),
-      lowRamMode: Boolean(document.getElementById('low-ram-mode')?.checked),
       muteFarmsByDefault: Boolean(document.getElementById('mute-farms-default')?.checked),
       farmFpsCap: Number(document.getElementById('farm-fps-cap')?.value) || 15,
+      minimizeToTray: Boolean(document.getElementById('setting-minimize-to-tray')?.checked),
+      closeToTray: Boolean(document.getElementById('setting-close-to-tray')?.checked),
+      ramGuard: {
+        enabled: Boolean(document.getElementById('setting-ram-guard-enabled')?.checked),
+        thresholdMB,
+        action: document.getElementById('setting-ram-guard-action')?.value || 'notify',
+        cooldownSec: prevConfig.ramGuard?.cooldownSec ?? 300,
+      },
+      watchdog: {
+        ...(prevConfig.watchdog || {}),
+        enabled: Boolean(document.getElementById('setting-watchdog-enabled')?.checked),
+      },
+      notifications: {
+        enabled: Boolean(document.getElementById('setting-notifications-enabled')?.checked),
+        slotCrash: document.getElementById('setting-notif-slot-crash')?.checked !== false,
+        streamAlert: document.getElementById('setting-notif-stream-alert')?.checked !== false,
+        restockWarning: document.getElementById('setting-notif-restock-warning')?.checked !== false,
+        updateReady: document.getElementById('setting-notif-update-ready')?.checked !== false,
+        shinyCatch: Boolean(document.getElementById('setting-notif-shiny-catch')?.checked),
+      },
       accounts,
     };
 
     try {
+      const hwChanged = prevConfig.hardwareAcceleration !== undefined && hardwareAcceleration !== prevConfig.hardwareAcceleration;
+      await Promise.resolve(client.setThemeOverlay?.(theme)).catch(() => {});
       const nextState = await client.saveConfig(payload);
       // Only discard the edited form once the save succeeded; a rejected URL keeps the edits.
-      settingsDirty = false;
+      setSettingsDirty(false);
       lastSettingsSignature = '';
       applyIncomingState(nextState);
-      showToast(t('toast.settingsSaved'));
+      showToast(t(hwChanged ? 'toast.hardwareAccelRestart' : 'toast.settingsSaved'));
     } catch (err) {
       showToast(err?.message || t('error.requestFailed'), true);
     }
@@ -2588,8 +3133,9 @@
     closeModalDialog(document.getElementById('reset-confirm-dialog'));
     try {
       const nextState = await client.resetConfig();
-      settingsDirty = false;
+      setSettingsDirty(false);
       lastSettingsSignature = '';
+      await Promise.resolve(client.setThemeOverlay?.(nextState?.config?.theme || 'lookout')).catch(() => {});
       applyIncomingState(nextState);
       showToast(t('toast.settingsReset'));
     } catch (err) {
@@ -2597,16 +3143,211 @@
     }
   }
 
-  function wireEvents() {
-    document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && scoutUi.open && !document.querySelector('dialog[open]')) {
-        toggleScoutDrawer(false);
+  function buildPaletteCommands() {
+    const viewCommands = [
+      { id: 'view-dashboard', title: t('palette.cmdView', { name: t('nav.dashboard') }), subtitle: t('palette.catViews'), icon: 'dashboard', shortcut: 'Mod+0', keywords: ['dashboard', 'home'], run: () => switchView('dashboard') },
+      { id: 'view-grid', title: t('palette.cmdView', { name: t('nav.grid') }), subtitle: t('palette.catViews'), icon: 'grid', shortcut: 'Mod+G', keywords: ['grid', '2x2'], run: () => switchView('grid') },
+      { id: 'view-automation', title: t('palette.cmdView', { name: t('nav.automation') }), subtitle: t('palette.catViews'), icon: 'automation', shortcut: 'Mod+Shift+A', keywords: ['automation'], run: () => switchView('automation') },
+      { id: 'view-streams', title: t('palette.cmdView', { name: t('nav.streams') }), subtitle: t('palette.catViews'), icon: 'broadcast', shortcut: 'Mod+Shift+S', keywords: ['twitch', 'kick', 'streams'], run: () => switchView('streams') },
+      { id: 'view-settings', title: t('palette.cmdView', { name: t('nav.settings') }), subtitle: t('palette.catViews'), icon: 'settings', shortcut: 'Mod+,', keywords: ['settings', 'preferences'], run: () => switchView('settings') },
+    ];
+    const slotTabCommands = ACCOUNT_IDS.map((slotId, idx) => ({
+      id: `view-${slotId}`,
+      title: t('palette.cmdView', { name: slotDisplayName(slotId) }),
+      subtitle: t('palette.catAccounts'),
+      icon: 'sessions',
+      shortcut: `Mod+${idx + 1}`,
+      keywords: [slotId, slotDisplayName(slotId)],
+      run: () => switchView(slotId),
+    }));
+    const slotActionCommands = [];
+    for (const slotId of ACCOUNT_IDS) {
+      const name = slotDisplayName(slotId);
+      const slot = appState?.slots?.[slotId];
+      const isHib = !slot || slot.status === 'hibernated';
+      const muted = Boolean(slot?.muted);
+      slotActionCommands.push(
+        {
+          id: `slot-power-${slotId}`,
+          title: t(isHib ? 'palette.cmdStartSlot' : 'palette.cmdHibernateSlot', { name }),
+          subtitle: t('palette.catAccounts'),
+          icon: isHib ? 'play' : 'moon',
+          keywords: [slotId, name, isHib ? 'start' : 'hibernate'],
+          run: () => performSlotAction(slotId, isHib ? 'start' : 'hibernate'),
+        },
+        {
+          id: `slot-reload-${slotId}`,
+          title: t('palette.cmdReloadSlot', { name }),
+          subtitle: t('palette.catAccounts'),
+          icon: 'reload',
+          disabled: isHib,
+          keywords: [slotId, name, 'reload'],
+          run: () => performSlotAction(slotId, 'reload'),
+        },
+        {
+          id: `slot-mute-${slotId}`,
+          title: t(muted ? 'palette.cmdUnmuteSlot' : 'palette.cmdMuteSlot', { name }),
+          subtitle: t('palette.catAccounts'),
+          icon: muted ? 'sound' : 'muted',
+          keywords: [slotId, name, 'mute', 'audio'],
+          run: () => performSlotAction(slotId, 'toggle-mute'),
+        },
+        {
+          id: `slot-scout-${slotId}`,
+          title: t('palette.cmdScoutSlot', { name }),
+          subtitle: t('scout.title'),
+          icon: 'scout',
+          keywords: [slotId, name, 'scout', 'routes'],
+          run: () => toggleScoutDrawer(true, slotId),
+        },
+      );
+    }
+
+    const batchCommands = [
+      { id: 'start-all', title: t('palette.cmdStartAll'), subtitle: t('palette.catAccounts'), icon: 'play', keywords: ['start', 'all'], run: () => startAllSlotsAction() },
+      { id: 'hibernate-farms', title: t('palette.cmdHibernateFarms'), subtitle: t('palette.catAccounts'), icon: 'moon', shortcut: 'Mod+Shift+H', keywords: ['hibernate', 'farms'], run: () => hibernateFarmSlotsAction() },
+    ];
+
+    const layoutCommands = [
+      ['2x2', 'grid', 'grid.layout2x2'],
+      ['focus', 'layoutFocus', 'grid.layoutFocus'],
+      ['1x2', 'layoutPair', 'grid.layout1x2'],
+    ].map(([layout, icon, labelKey]) => ({
+      id: `layout-${layout}`,
+      title: t('palette.cmdLayout', { layout: t(labelKey) }),
+      subtitle: t('palette.catLayout'),
+      icon,
+      keywords: ['grid', 'layout', layout],
+      run: async () => {
+        await setGridLayoutAction({ gridLayout: layout });
+        if (appState?.viewMode !== 'grid') await switchView('grid');
+      },
+    }));
+
+    const diagCommands = [
+      { id: 'open-monitor', title: t('palette.cmdMonitor'), subtitle: t('palette.catDiagnostics'), icon: 'activity', keywords: ['ram', 'cpu', 'diagnostics', 'memory'], run: () => resourceMonitorCtrl?.open() },
+      { id: 'trim-ram', title: t('palette.cmdTrim'), subtitle: t('palette.catDiagnostics'), icon: 'zap', keywords: ['trim', 'memory', 'gc'], run: () => resourceMonitorCtrl?.trimMemory() },
+      { id: 'clear-caches', title: t('palette.cmdClearCaches'), subtitle: t('palette.catDiagnostics'), icon: 'trash', keywords: ['cache', 'storage'], run: () => resourceMonitorCtrl?.clearAllCaches() },
+      { id: 'open-data', title: t('palette.cmdOpenData'), subtitle: t('palette.catDiagnostics'), icon: 'folder', disabled: isBrowserPreview, keywords: ['folder', 'data', 'partitions'], run: () => client.openPath('data').then(() => showToast(t('toast.folderOpened'))).catch((e) => showToast(e?.message || t('error.requestFailed'), true)) },
+      { id: 'check-updates', title: t('palette.cmdCheckUpdates'), subtitle: t('palette.catDiagnostics'), icon: 'download', disabled: isBrowserPreview, keywords: ['update', 'version'], run: () => checkUpdatesAction() },
+    ];
+
+    const themeCommands = [
+      ['lookout', 'settings.themeLookout'],
+      ['midnight', 'settings.themeMidnight'],
+      ['pine-contrast', 'settings.themePineContrast'],
+      ['amber-dusk', 'settings.themeAmberDusk'],
+    ].map(([theme, labelKey]) => ({
+      id: `theme-${theme}`,
+      title: t('palette.cmdTheme', { theme: t(labelKey) }),
+      subtitle: t('palette.catAppearance'),
+      icon: 'palette',
+      keywords: ['theme', 'color', theme],
+      run: () => saveQuickConfig({ theme }, true),
+    }));
+
+    const motionCommands = [
+      ['full', 'settings.motionFull'],
+      ['subtle', 'settings.motionSubtle'],
+      ['off', 'settings.motionOff'],
+    ].map(([motionMode, labelKey]) => ({
+      id: `motion-${motionMode}`,
+      title: t('palette.cmdMotion', { mode: t(labelKey) }),
+      subtitle: t('palette.catAppearance'),
+      icon: 'sparkles',
+      keywords: ['motion', 'animation', motionMode],
+      run: () => saveQuickConfig({ motionMode }),
+    }));
+
+    return [
+      ...viewCommands,
+      ...slotTabCommands,
+      ...batchCommands,
+      ...layoutCommands,
+      ...diagCommands,
+      ...themeCommands,
+      ...motionCommands,
+      ...slotActionCommands,
+    ];
+  }
+
+  function handleShortcutCommand(id) {
+    switch (id) {
+      case 'open-palette': {
+        const openDialogs = [...document.querySelectorAll('dialog[open]')];
+        const paletteEl = document.getElementById('command-palette');
+        if (openDialogs.length > 0 && !paletteEl?.open) {
+          closeModalDialog(openDialogs[openDialogs.length - 1]);
+        }
+        commandPaletteCtrl?.toggle();
+        break;
       }
-    });
+      case 'view-dashboard':
+        void switchView('dashboard');
+        break;
+      case 'view-slot-1':
+        void switchView(ACCOUNT_IDS[0]);
+        break;
+      case 'view-slot-2':
+        void switchView(ACCOUNT_IDS[1]);
+        break;
+      case 'view-slot-3':
+        void switchView(ACCOUNT_IDS[2]);
+        break;
+      case 'view-slot-4':
+        void switchView(ACCOUNT_IDS[3]);
+        break;
+      case 'view-grid':
+        void switchView('grid');
+        break;
+      case 'view-automation':
+        void switchView('automation');
+        break;
+      case 'view-streams':
+        void switchView('streams');
+        break;
+      case 'view-settings':
+        void switchView('settings');
+        break;
+      case 'toggle-scout':
+        toggleScoutDrawer();
+        break;
+      case 'toggle-mute': {
+        const target = currentQuickTargetSlot() || appState?.activeSlot || 'main';
+        void performSlotAction(target, 'toggle-mute');
+        break;
+      }
+      case 'reload-slot': {
+        const target = currentQuickTargetSlot() || appState?.activeSlot || 'main';
+        void performSlotAction(target, 'reload');
+        break;
+      }
+      case 'hibernate-farms':
+        void hibernateFarmSlotsAction();
+        break;
+      case 'close-modal': {
+        const openDialogs = [...document.querySelectorAll('dialog[open]')];
+        if (openDialogs.length > 0) {
+          closeModalDialog(openDialogs[openDialogs.length - 1]);
+        } else if (scoutUi.open) {
+          toggleScoutDrawer(false);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  function wireEvents() {
     const aboutDialog = document.getElementById('about-dialog');
     const resetDialog = document.getElementById('reset-confirm-dialog');
+    const paletteDialog = document.getElementById('command-palette');
+    const monitorDialog = document.getElementById('resource-monitor-dialog');
     wireDialogSafety(aboutDialog);
     wireDialogSafety(resetDialog);
+    wireDialogSafety(paletteDialog);
+    wireDialogSafety(monitorDialog);
 
     // ResizeObserver on #viewport-stage for exact native WebContentsView bounds
     const viewportStage = document.getElementById('viewport-stage');
@@ -2616,6 +3357,11 @@
       });
       ro.observe(viewportStage);
     }
+    document.getElementById('scout-drawer')?.addEventListener('transitionend', (ev) => {
+      if (ev.propertyName === 'width' || ev.propertyName === 'transform') {
+        scheduleViewportBoundsSync(true);
+      }
+    });
     window.addEventListener('resize', () => scheduleViewportBoundsSync());
 
     // Language selector
@@ -2623,15 +3369,68 @@
       setLocale(ev.target.value);
     });
 
-    // Settings form dirty tracking & submit
+    // Settings form dirty tracking, live visual preview & submit
     const settingsForm = document.getElementById('settings-form');
     settingsForm?.addEventListener('input', () => {
-      settingsDirty = true;
+      setSettingsDirty(true);
     });
-    settingsForm?.addEventListener('change', () => {
-      settingsDirty = true;
+    settingsForm?.addEventListener('change', (event) => {
+      setSettingsDirty(true);
+      const target = event.target;
+      if (target?.id === 'setting-theme') {
+        motionCtrl?.syncTheme(target.value);
+        Promise.resolve(client.setThemeOverlay?.(target.value)).catch(() => {});
+      } else if (target?.id === 'setting-motion-mode') {
+        motionCtrl?.syncMotion(target.value);
+        heroCtrl?.update();
+      } else if (target?.id === 'setting-performance-profile') {
+        const lowRam = document.getElementById('low-ram-mode');
+        const unfocusedFps = document.getElementById('setting-unfocused-fps');
+        const farmFps = document.getElementById('farm-fps-cap');
+        const motionSelect = document.getElementById('setting-motion-mode');
+        if (lowRam) lowRam.checked = target.value !== 'performance';
+        if (unfocusedFps) {
+          unfocusedFps.value = target.value === 'performance' ? '0' : (target.value === 'ultra-eco' ? '1' : '5');
+        }
+        if (farmFps) {
+          farmFps.value = target.value === 'performance' ? '30' : (target.value === 'ultra-eco' ? '5' : '15');
+        }
+        if (motionSelect && !(target.value === 'ultra-eco' && motionSelect.value === 'off')) {
+          motionSelect.value = target.value === 'ultra-eco' ? 'subtle' : 'full';
+          motionCtrl?.syncMotion(motionSelect.value);
+          heroCtrl?.update();
+        }
+      } else if (target?.id === 'low-ram-mode') {
+        const profile = document.getElementById('setting-performance-profile');
+        const unfocusedFps = document.getElementById('setting-unfocused-fps');
+        if (profile) profile.value = target.checked ? 'balanced' : 'performance';
+        if (unfocusedFps) unfocusedFps.value = target.checked ? '5' : '0';
+      }
     });
     settingsForm?.addEventListener('submit', saveSettingsForm);
+
+    // Grid subbar focus/pair layout selectors
+    document.getElementById('stage-view')?.addEventListener('change', (event) => {
+      const target = event.target;
+      if (target?.id === 'grid-focus-select' && ACCOUNT_IDS.includes(target.value)) {
+        gridFocusedSlot = target.value;
+        void setGridLayoutAction({ gridLayout: 'focus', gridFocusSlot: target.value });
+      } else if (target?.id === 'grid-pair-a' || target?.id === 'grid-pair-b') {
+        const selA = document.getElementById('grid-pair-a');
+        const selB = document.getElementById('grid-pair-b');
+        let a = selA?.value || 'main';
+        let b = selB?.value || 'farm-1';
+        if (a === b) {
+          const alt = ACCOUNT_IDS.find((id) => id !== a) || 'farm-1';
+          if (target.id === 'grid-pair-a') b = alt;
+          else a = alt;
+          if (selA) selA.value = a;
+          if (selB) selB.value = b;
+        }
+        gridFocusedSlot = target.value;
+        void setGridLayoutAction({ gridLayout: '1x2', gridPairSlots: [a, b] });
+      }
+    });
 
     // Game-backed automation options use the isolated game preload bridge.
     document.getElementById('automation-panel')?.addEventListener('change', (event) => {
@@ -2762,6 +3561,12 @@
         return;
       }
 
+      // Grid layout switcher
+      if (btn.dataset.gridLayout) {
+        await setGridLayoutAction({ gridLayout: btn.dataset.gridLayout });
+        return;
+      }
+
       // Grid sub-bar slot focus
       if (btn.dataset.gridFocus) {
         gridFocusedSlot = btn.dataset.gridFocus;
@@ -2857,26 +3662,45 @@
         }
         case 'start-all-btn':
         case 'grid-start-all':
-          try {
-            const nextState = await client.startAllSlots();
-            applyIncomingState(nextState);
-            scheduleViewportBoundsSync(true);
-            showToast(t('toast.startedAll'));
-          } catch (err) {
-            showToast(err?.message || t('error.requestFailed'), true);
-          }
+          await startAllSlotsAction();
           break;
         case 'hibernate-farms-btn':
         case 'grid-hibernate-farms':
-          try {
-            const nextState = await client.hibernateFarmSlots();
-            applyIncomingState(nextState);
-            scheduleViewportBoundsSync(true);
-            showToast(t('toast.hibernatedFarms'));
-          } catch (err) {
-            showToast(err?.message || t('error.requestFailed'), true);
+          await hibernateFarmSlotsAction();
+          break;
+        case 'open-command-palette':
+          commandPaletteCtrl?.open();
+          break;
+        case 'command-palette-close':
+          commandPaletteCtrl?.close();
+          break;
+        case 'open-resource-monitor':
+        case 'settings-open-monitor':
+          await resourceMonitorCtrl?.open();
+          break;
+        case 'dashboard-trim-ram':
+        case 'settings-trim-ram':
+          await resourceMonitorCtrl?.trimMemory();
+          break;
+        case 'settings-clear-caches':
+          await resourceMonitorCtrl?.clearAllCaches();
+          break;
+        case 'settings-check-updates':
+          if (getEffectiveUpdateState().status === 'downloaded') {
+            await Promise.resolve(client.installUpdate?.()).catch((e) => showToast(e?.message || t('error.requestFailed'), true));
+          } else {
+            await checkUpdatesAction();
           }
           break;
+        case 'update-pill': {
+          const uStatus = getEffectiveUpdateState().status;
+          if (uStatus === 'downloaded') {
+            await Promise.resolve(client.installUpdate?.()).catch((e) => showToast(e?.message || t('error.requestFailed'), true));
+          } else {
+            await switchView('settings');
+          }
+          break;
+        }
         case 'open-data-folder':
           try {
             await client.openPath('data');
@@ -2908,6 +3732,73 @@
   }
 
   // ---- Initialization -----------------------------------------------------------------------
+  function initModules() {
+    const fs = window.FieldStation || {};
+    if (fs.motion?.init) {
+      motionCtrl = fs.motion.init({
+        document,
+        window,
+        getTheme: () => appState?.config?.theme || 'lookout',
+        getMotionMode: () => appState?.config?.motionMode || 'full',
+        getPlatform: () => appState?.platform || (isBrowserPreview ? 'preview' : 'win32'),
+        isStageActive: () => STAGE_VIEWS.has(appState?.viewMode),
+        onVisibilityChange: () => {
+          heroCtrl?.update();
+        },
+      });
+    }
+    if (fs.stageOverlay?.init) {
+      stageOverlayCtrl = fs.stageOverlay.init({
+        canvas: document.getElementById('stage-overlay-canvas'),
+        client,
+        stageEl: document.getElementById('stage-view'),
+        isStageActive: () => STAGE_VIEWS.has(appState?.viewMode),
+      });
+    }
+    if (fs.heroScene?.init) {
+      heroCtrl = fs.heroScene.init({
+        heroEl: document.querySelector('.hero'),
+        getConfig: () => appState?.config || {},
+        isDashboardVisible: () => (appState?.viewMode || 'dashboard') === 'dashboard',
+      });
+    }
+    if (fs.resourceMonitor?.init) {
+      resourceMonitorCtrl = fs.resourceMonitor.init({
+        dialogEl: document.getElementById('resource-monitor-dialog'),
+        client,
+        getSlotName: slotDisplayName,
+        getPlatformName: platformLabel,
+        openDialog: openModalDialog,
+        closeDialog: closeModalDialog,
+        onToast: showToast,
+        t,
+      });
+    }
+    if (fs.commandPalette?.init) {
+      commandPaletteCtrl = fs.commandPalette.init({
+        dialogEl: document.getElementById('command-palette'),
+        inputEl: document.getElementById('command-palette-input'),
+        listEl: document.getElementById('command-palette-list'),
+        emptyEl: document.getElementById('command-palette-empty'),
+        getCommands: buildPaletteCommands,
+        openDialog: openModalDialog,
+        closeDialog: closeModalDialog,
+        getPlatform: () => appState?.platform || (isBrowserPreview ? 'preview' : 'win32'),
+        icon: stationGlyph,
+        t,
+      });
+    }
+    if (fs.shortcuts?.init) {
+      shortcutsCtrl = fs.shortcuts.init({
+        document,
+        window,
+        client,
+        getPlatform: () => appState?.platform || (isBrowserPreview ? 'preview' : 'win32'),
+        onCommand: handleShortcutCommand,
+      });
+    }
+  }
+
   async function init() {
     let availableLocales;
     try {
@@ -2938,11 +3829,16 @@
     } catch {
       // Default to English
     }
+    initModules();
     setLocale(preferred);
     wireEvents();
 
     client.onStateChanged?.((nextState) => {
       applyIncomingState(nextState);
+    });
+    client.onUpdateStatus?.((nextUpdate) => {
+      updateStatusState = nextUpdate;
+      renderUpdateUi();
     });
 
     try {

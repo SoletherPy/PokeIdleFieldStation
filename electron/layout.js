@@ -12,7 +12,35 @@ function normalizeRect(rect) {
   return { x, y, width, height };
 }
 
-function computeViewLayout({ viewMode, stageBounds, overlayOpen = false, runningSlots = [], gap = 4 }) {
+function resolvePairSlots(gridPairSlots) {
+  const pair = [];
+  if (Array.isArray(gridPairSlots)) {
+    for (const id of gridPairSlots) {
+      if (ACCOUNT_IDS.includes(id) && !pair.includes(id)) {
+        pair.push(id);
+        if (pair.length === 2) break;
+      }
+    }
+  }
+  for (const fallbackId of ACCOUNT_IDS) {
+    if (pair.length === 2) break;
+    if (!pair.includes(fallbackId)) {
+      pair.push(fallbackId);
+    }
+  }
+  return pair;
+}
+
+function computeViewLayout({
+  viewMode,
+  stageBounds,
+  overlayOpen = false,
+  runningSlots = [],
+  gap = 8,
+  gridLayout = '2x2',
+  gridFocusSlot = 'main',
+  gridPairSlots = ['main', 'farm-1'],
+}) {
   const hiddenLayout = Object.fromEntries(
     ACCOUNT_IDS.map((id) => [id, { visible: false, bounds: null }]),
   );
@@ -36,6 +64,67 @@ function computeViewLayout({ viewMode, stageBounds, overlayOpen = false, running
 
   if (viewMode === 'grid') {
     const safeGap = Math.max(0, Math.min(24, Math.round(Number(gap) || 0)));
+    const result = { ...hiddenLayout };
+
+    if (gridLayout === 'focus') {
+      const focusSlot = ACCOUNT_IDS.includes(gridFocusSlot) ? gridFocusSlot : ACCOUNT_IDS[0];
+      const leftWidth = Math.max(1, Math.round((stage.width - safeGap) * 0.68));
+      const rightWidth = Math.max(1, stage.width - safeGap - leftWidth);
+      const rightX = stage.x + leftWidth + safeGap;
+      const otherSlots = ACCOUNT_IDS.filter((id) => id !== focusSlot);
+      const rowHeight = Math.max(1, Math.floor((stage.height - safeGap * 2) / 3));
+
+      const cells = {
+        [focusSlot]: {
+          x: stage.x,
+          y: stage.y,
+          width: leftWidth,
+          height: stage.height,
+        },
+      };
+      otherSlots.forEach((slotId, index) => {
+        const y = stage.y + (rowHeight + safeGap) * index;
+        const height = index === otherSlots.length - 1
+          ? Math.max(1, stage.height - (rowHeight + safeGap) * index)
+          : rowHeight;
+        cells[slotId] = {
+          x: rightX,
+          y,
+          width: rightWidth,
+          height,
+        };
+      });
+
+      for (const slotId of ACCOUNT_IDS) {
+        if (activeSet.has(slotId)) {
+          result[slotId] = {
+            visible: true,
+            bounds: cells[slotId],
+          };
+        }
+      }
+      return result;
+    }
+
+    if (gridLayout === '1x2') {
+      const pair = resolvePairSlots(gridPairSlots);
+      const col1 = Math.max(1, Math.floor((stage.width - safeGap) / 2));
+      const col2 = Math.max(1, stage.width - safeGap - col1);
+      const pairBounds = [
+        { x: stage.x, y: stage.y, width: col1, height: stage.height },
+        { x: stage.x + col1 + safeGap, y: stage.y, width: col2, height: stage.height },
+      ];
+      pair.forEach((slotId, index) => {
+        if (activeSet.has(slotId)) {
+          result[slotId] = {
+            visible: true,
+            bounds: pairBounds[index],
+          };
+        }
+      });
+      return result;
+    }
+
     const col1 = Math.max(1, Math.floor((stage.width - safeGap) / 2));
     const col2 = Math.max(1, stage.width - safeGap - col1);
     const row1 = Math.max(1, Math.floor((stage.height - safeGap) / 2));
@@ -48,7 +137,6 @@ function computeViewLayout({ viewMode, stageBounds, overlayOpen = false, running
       'farm-3': { x: stage.x + col1 + safeGap, y: stage.y + row1 + safeGap, width: col2, height: row2 },
     };
 
-    const result = { ...hiddenLayout };
     for (const slotId of ACCOUNT_IDS) {
       if (activeSet.has(slotId)) {
         result[slotId] = {

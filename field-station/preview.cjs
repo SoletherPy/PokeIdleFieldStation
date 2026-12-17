@@ -13,9 +13,11 @@ const mime = {
 
 async function startPreview() {
   const files = new Map();
-  for (const folder of ['', 'assets', 'locales']) {
-    for (const file of fs.readdirSync(path.join(ui, folder), { withFileTypes: true })) {
-      if (file.isFile()) files.set(path.posix.join('/', folder, file.name), path.join(ui, folder, file.name));
+  for (const folder of ['', 'assets', 'locales', 'modules', 'styles']) {
+    const dir = path.join(ui, folder);
+    if (!fs.existsSync(dir)) continue;
+    for (const file of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (file.isFile()) files.set(path.posix.join('/', folder, file.name), path.join(dir, file.name));
     }
   }
   files.set('/', path.join(ui, 'index.html'));

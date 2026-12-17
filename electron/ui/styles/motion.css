@@ -1,0 +1,477 @@
+/* Field Station Motion & GPU-Composited Animation System (0.4.0) */
+:root {
+  interpolate-size: allow-keywords;
+}
+
+/* Interactive controls */
+button,
+select {
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+button:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Sliding toggle switch */
+input.switch {
+  transition:
+    background-color var(--dur-base) var(--ease-out),
+    border-color var(--dur-base) var(--ease-out),
+    box-shadow var(--dur-fast) var(--ease-out);
+}
+
+input.switch::after {
+  transition:
+    transform var(--dur-base) var(--ease-spring),
+    background-color var(--dur-fast) var(--ease-out);
+}
+
+input.switch:focus-visible {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--leaf) 35%, transparent);
+}
+
+input.switch:active:not(:disabled)::after {
+  transform: scale(1.08);
+}
+
+input.switch:checked:active:not(:disabled)::after {
+  transform: translateX(15px) scale(1.08);
+}
+
+/* Navigation tabs + sliding active indicator */
+.nav-tab {
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    border-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out);
+}
+
+.nav-tab::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 10px;
+  bottom: 10px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--leaf);
+  opacity: 0;
+  transform: scaleY(0.35);
+  transition:
+    opacity var(--dur-base) var(--ease-out),
+    transform var(--dur-base) var(--ease-spring);
+}
+
+.nav-tab.active::before {
+  opacity: 1;
+  transform: scaleY(1);
+}
+
+/* Status dots & pulse ring */
+.status-dot {
+  position: relative;
+}
+
+.status-dot.running::after,
+.status-dot.loading::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  opacity: 0;
+  pointer-events: none;
+  animation: status-pulse 2.2s var(--ease-out) infinite;
+}
+
+.status-dot.running::after {
+  color: var(--ok);
+}
+
+.status-dot.loading::after {
+  color: var(--warn);
+  animation-duration: 1.4s;
+}
+
+@keyframes status-pulse {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.85);
+  }
+  70%, 100% {
+    opacity: 0;
+    transform: scale(1.9);
+  }
+}
+
+html.is-hidden .status-dot.running::after,
+html.is-hidden .status-dot.loading::after,
+html.is-unfocused .status-dot.running::after,
+html.is-unfocused .status-dot.loading::after,
+html.stage-active .status-dot.running::after,
+html.stage-active .status-dot.loading::after {
+  animation-play-state: paused !important;
+}
+
+/* Cards & portrait hop */
+.account-card,
+.summary-card {
+  transition:
+    transform var(--dur-base) var(--ease-out),
+    border-color var(--dur-base) var(--ease-out),
+    background-color var(--dur-base) var(--ease-out);
+}
+
+.account-card:hover,
+.summary-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--hover-border);
+}
+
+.portrait img {
+  transition: transform var(--dur-base) var(--ease-spring);
+}
+
+.account-card:hover .portrait img {
+  transform: translateY(-2px) scale(1.05);
+}
+
+/* Panel switch fade + subtle 6px upward settle */
+.scroll-panel {
+  opacity: 1;
+  transform: translateY(0);
+  transition:
+    opacity var(--dur-base) var(--ease-out),
+    transform var(--dur-base) var(--ease-out);
+}
+
+@starting-style {
+  .scroll-panel:not([hidden]) {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* Dialogs with @starting-style & allow-discrete */
+dialog {
+  opacity: 0;
+  transform: translateY(8px) scale(0.985);
+  transition:
+    opacity var(--dur-base) var(--ease-out),
+    transform var(--dur-base) var(--ease-out),
+    overlay var(--dur-base) allow-discrete,
+    display var(--dur-base) allow-discrete;
+}
+
+dialog[open] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+@starting-style {
+  dialog[open] {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+}
+
+dialog::backdrop {
+  opacity: 0;
+  transition:
+    opacity var(--dur-base) var(--ease-out),
+    overlay var(--dur-base) allow-discrete,
+    display var(--dur-base) allow-discrete;
+}
+
+dialog[open]::backdrop {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+/* Toast slide enter / exit */
+.toast {
+  opacity: 0;
+  transform: translateY(10px);
+  transition:
+    opacity var(--dur-base) var(--ease-out),
+    transform var(--dur-base) var(--ease-out),
+    visibility var(--dur-base) allow-discrete;
+}
+
+.toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+#client-app.stage-active ~ .toast,
+html.stage-active .toast {
+  transform: translateY(-8px);
+}
+
+#client-app.stage-active ~ .toast.show,
+html.stage-active .toast.show {
+  transform: translateY(0);
+}
+
+/* Details expand / collapse + chevron rotation */
+details::details-content {
+  block-size: 0;
+  opacity: 0;
+  overflow: clip;
+  transition:
+    block-size var(--dur-base) var(--ease-out),
+    opacity var(--dur-base) var(--ease-out),
+    content-visibility var(--dur-base) allow-discrete;
+}
+
+details[open]::details-content {
+  block-size: auto;
+  opacity: 1;
+}
+
+.session-summary-heading .glyph {
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+details[open] .session-summary-heading .glyph {
+  transform: rotate(180deg);
+}
+
+/* Scout drawer enter fade & width transition */
+.scout-drawer {
+  opacity: 1;
+  transition:
+    width var(--dur-slow) var(--ease-out),
+    opacity var(--dur-base) var(--ease-out);
+}
+
+@starting-style {
+  .scout-drawer:not([hidden]) {
+    opacity: 0;
+  }
+}
+
+/* Staggered Route Scout card entrance (capped to first 12 rows) */
+.scout-route-card {
+  animation: route-card-in var(--dur-base) var(--ease-out) backwards;
+}
+
+.scout-route-card:nth-child(1)  { animation-delay: 0ms; }
+.scout-route-card:nth-child(2)  { animation-delay: 20ms; }
+.scout-route-card:nth-child(3)  { animation-delay: 40ms; }
+.scout-route-card:nth-child(4)  { animation-delay: 60ms; }
+.scout-route-card:nth-child(5)  { animation-delay: 80ms; }
+.scout-route-card:nth-child(6)  { animation-delay: 100ms; }
+.scout-route-card:nth-child(7)  { animation-delay: 120ms; }
+.scout-route-card:nth-child(8)  { animation-delay: 140ms; }
+.scout-route-card:nth-child(9)  { animation-delay: 160ms; }
+.scout-route-card:nth-child(10) { animation-delay: 180ms; }
+.scout-route-card:nth-child(11) { animation-delay: 200ms; }
+.scout-route-card:nth-child(12) { animation-delay: 220ms; }
+.scout-route-card:nth-child(n+13) { animation: none; }
+
+@keyframes route-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Skeleton shimmer placeholder */
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: var(--inset);
+  border-radius: 5px;
+}
+
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(90deg, transparent 0%, #ffffff12 50%, transparent 100%);
+  animation: skeleton-shimmer 1.35s linear infinite;
+}
+
+@keyframes skeleton-shimmer {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* Offscreen virtualized scrolling performance */
+.stream-row,
+.scout-route-card,
+.stream-log-entry {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
+}
+
+/* Living Hero Scene Animations (stepped pixel-art cadence, no permanent GPU layer pinning) */
+.hero-cloud {
+  animation: hero-cloud-drift 38s steps(160, end) -8s infinite;
+}
+
+.hero-cloud:nth-child(2) {
+  animation-duration: 50s;
+  animation-timing-function: steps(200, end);
+  animation-delay: -26s;
+}
+
+.hero-cloud:nth-child(3) {
+  animation-duration: 62s;
+  animation-timing-function: steps(240, end);
+  animation-delay: -52s;
+}
+
+.hero-star {
+  animation: hero-star-twinkle 4.5s steps(6, jump-none) infinite alternate;
+}
+
+.hero-star:nth-child(2n) { animation-duration: 5.8s; animation-delay: -1.7s; }
+.hero-star:nth-child(3n) { animation-duration: 3.9s; animation-delay: -2.9s; }
+
+.hero-glint {
+  animation: hero-lake-glint 3.8s steps(6, jump-none) infinite alternate;
+}
+
+.hero-glint:nth-child(2) { animation-delay: -1.1s; animation-duration: 4.6s; }
+.hero-glint:nth-child(3) { animation-delay: -2.4s; animation-duration: 3.4s; }
+.hero-glint:nth-child(4) { animation-delay: -3.2s; animation-duration: 4.4s; }
+
+.hero-lantern {
+  animation: hero-lantern-glow 3.6s steps(6, jump-none) infinite alternate;
+}
+
+@keyframes hero-cloud-drift {
+  0% {
+    transform: translate3d(20cqw, 0, 0);
+    opacity: 0;
+  }
+  10%, 88% {
+    opacity: var(--cloud-opacity, 0.32);
+  }
+  100% {
+    transform: translate3d(104cqw, 0, 0);
+    opacity: 0;
+  }
+}
+
+@keyframes hero-star-twinkle {
+  0% {
+    opacity: 0.25;
+    transform: scale(0.85);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+@keyframes hero-lake-glint {
+  0% {
+    opacity: var(--glint-min, 0.12);
+    transform: scaleX(0.65);
+  }
+  100% {
+    opacity: var(--glint-max, 0.72);
+    transform: scaleX(1.18);
+  }
+}
+
+@keyframes hero-lantern-glow {
+  0% {
+    opacity: var(--lantern-min, 0.18);
+    transform: scale(0.94);
+  }
+  100% {
+    opacity: var(--lantern-max, 0.65);
+    transform: scale(1.08);
+  }
+}
+
+/* Strict pause rules for hidden/unfocused/inactive hero, subtle/off motion, or stage */
+html.is-hidden .hero-scene,
+html.is-hidden .hero-scene *,
+html.is-unfocused .hero-scene,
+html.is-unfocused .hero-scene *,
+#client-app:not([data-view="dashboard"]) .hero-scene,
+#client-app:not([data-view="dashboard"]) .hero-scene *,
+.hero-scene.paused,
+.hero-scene.paused *,
+:root[data-motion="subtle"] .hero-scene,
+:root[data-motion="subtle"] .hero-scene *,
+:root[data-motion="off"] .hero-scene,
+:root[data-motion="off"] .hero-scene *,
+.hero[data-sky="static"] .hero-scene,
+.hero[data-sky="static"] .hero-scene * {
+  animation-play-state: paused !important;
+}
+
+/* Subtle motion mode */
+:root[data-motion="subtle"] {
+  --dur-fast: 80ms;
+  --dur-base: 120ms;
+  --dur-slow: 160ms;
+}
+
+:root[data-motion="subtle"] .account-card:hover,
+:root[data-motion="subtle"] .summary-card:hover,
+:root[data-motion="subtle"] .account-card:hover .portrait img {
+  transform: none;
+}
+
+:root[data-motion="subtle"] .scout-route-card {
+  animation: none;
+}
+
+:root[data-motion="subtle"] .status-dot.running::after,
+:root[data-motion="subtle"] .status-dot.loading::after {
+  animation: none;
+  opacity: 0;
+}
+
+/* Motion off & OS reduced motion */
+:root[data-motion="off"] {
+  --dur-fast: 0ms;
+  --dur-base: 0ms;
+  --dur-slow: 0ms;
+}
+
+:root[data-motion="off"] *,
+:root[data-motion="off"] *::before,
+:root[data-motion="off"] *::after {
+  transition-duration: 0s !important;
+  transition-delay: 0s !important;
+  animation-duration: 0s !important;
+  animation-delay: 0s !important;
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+    animation-duration: 0s !important;
+    animation-delay: 0s !important;
+    animation-play-state: paused !important;
+  }
+}

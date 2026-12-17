@@ -632,6 +632,23 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
     return /^[a-z0-9_]{1,40}$/.test(login) ? login : '';
   }
 
+  function toFiniteIntOrNull(val) {
+    if (
+      val === null ||
+      val === undefined ||
+      val === '' ||
+      typeof val === 'boolean' ||
+      typeof val === 'object'
+    ) {
+      return null;
+    }
+    if (typeof val === 'string' && !val.trim()) {
+      return null;
+    }
+    const num = Number(val);
+    return Number.isFinite(num) ? Math.round(num) : null;
+  }
+
   function sanitizeSafeError(err) {
     const raw = typeof err === 'string' ? err : (err && typeof err.message === 'string' ? err.message : 'error');
     return raw
@@ -1198,7 +1215,7 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
   async function gqlRequest(payload, privateAuth, reqOpts = null) {
     const fetchFn = scope.fetch;
     if (typeof fetchFn !== 'function') {
-      throw new Error('fetch-unavailable');
+      return { status: 0, ok: false, json: null, error: 'fetch-unavailable' };
     }
     const deviceId = privateAuth?.deviceId || fallbackDeviceId;
     const headers = {
@@ -1215,15 +1232,21 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
       headers[['Author', 'ization'].join('')] = `OAuth ${privateAuth.secret}`;
     }
 
-    const res = await fetchFn(GQL_URL, {
-      method: 'POST',
-      mode: 'cors',
-      credentials: 'include',
-      headers,
-      body: JSON.stringify(payload),
-    });
+    let res;
+    let text;
+    try {
+      res = await fetchFn(GQL_URL, {
+        method: 'POST',
+        mode: 'cors',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      text = await res.text();
+    } catch (err) {
+      return { status: 0, ok: false, json: null, error: sanitizeSafeError(err) };
+    }
 
-    const text = await res.text();
     let json = null;
     try {
       json = JSON.parse(text);
@@ -1234,7 +1257,7 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
         }
       }
     }
-    return { status: res.status, ok: res.ok, json };
+    return { status: res.status, ok: res.ok, json, error: null };
   }
 
   function getOrCreateChannelEntry(login) {
@@ -1339,15 +1362,17 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
       entry.gameId = null;
       entry.gameName = null;
     }
-    if (isLive && Number.isFinite(Number(stream.viewersCount))) {
-      entry.viewerCount = Math.max(0, Math.round(Number(stream.viewersCount)));
+    const parsedViewers = isLive ? toFiniteIntOrNull(stream.viewersCount) : null;
+    if (isLive && parsedViewers !== null) {
+      entry.viewerCount = Math.max(0, parsedViewers);
     } else if (!isLive) {
       entry.viewerCount = null;
     }
 
     const cp = cpSelfNode || userNode.channel?.self?.communityPoints || null;
-    if (cp && Number.isFinite(Number(cp.balance))) {
-      entry.balance = Math.round(Number(cp.balance));
+    const parsedBalance = cp ? toFiniteIntOrNull(cp.balance) : null;
+    if (parsedBalance !== null) {
+      entry.balance = parsedBalance;
       entry.balanceAt = ts;
     }
 
@@ -1409,7 +1434,15 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
     for (let offset = 0; offset < ops.length; offset += GQL_BATCH_CHUNK) {
       const slice = ops.slice(offset, offset + GQL_BATCH_CHUNK);
       const resp = await gqlRequest(slice, privateAuth);
-      const arr = Array.isArray(resp.json) ? resp.json : [];
+      if (!resp.ok || !Array.isArray(resp.json)) {
+        const errDetail = resp.error || `gql-http-${resp.status || 0}`;
+        for (let i = 0; i + 1 < slice.length; i += 2) {
+          const login = slice[i].variables.channelLogin;
+          getOrCreateChannelEntry(login).error = errDetail;
+        }
+        continue;
+      }
+      const arr = resp.json;
       const ts = nowFn();
       for (let i = 0; i + 1 < slice.length; i += 2) {
         const login = slice[i].variables.channelLogin;
@@ -1419,6 +1452,14 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
         if (cpItem?.data && Object.prototype.hasOwnProperty.call(cpItem.data, 'currentUser')) {
           updateViewerFromGqlCurrentUser(cpItem.data.currentUser, privateAuth, ts);
         }
+        const useLiveHasUser = Boolean(useLiveItem?.data && Object.prototype.hasOwnProperty.call(useLiveItem.data, 'user'));
+        const cpHasCommunity = Boolean(cpItem?.data && Object.prototype.hasOwnProperty.call(cpItem.data, 'community'));
+        if (!useLiveHasUser && !cpHasCommunity) {
+          const itemErr = useLiveItem?.errors?.[0]?.message || cpItem?.errors?.[0]?.message || 'gql-error';
+          entry.error = sanitizeSafeError(itemErr);
+          continue;
+        }
+        entry.error = null;
         const mergedUser = useLiveItem?.data?.user || cpItem?.data?.community || null;
         if (mergedUser && !mergedUser.id && cpItem?.data?.community?.id) {
           mergedUser.id = cpItem.data.community.id;
@@ -1445,8 +1486,9 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
       }));
       const resp = await gqlRequest(batch, privateAuth);
       if (!resp.ok || !Array.isArray(resp.json)) {
+        const errDetail = resp.error || `gql-http-${resp.status || 0}`;
         for (const login of chunk) {
-          getOrCreateChannelEntry(login).error = `gql-http-${resp.status || 0}`;
+          getOrCreateChannelEntry(login).error = errDetail;
         }
         continue;
       }
@@ -1528,7 +1570,7 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
         if (!pat?.value || !pat?.signature || pat?.authorization?.isForbidden) {
           entry.error = pat?.authorization?.forbiddenReasonCode
             ? `playback-forbidden-${String(pat.authorization.forbiddenReasonCode).slice(0, 32)}`
-            : `playback-token-${tokResp.status || 0}`;
+            : (tokResp.error || `playback-token-${tokResp.status || 0}`);
           return null;
         }
 
@@ -2066,12 +2108,10 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
       const data = payload.data || {};
       const channelId = data.channel_id || data.balance?.channel_id;
       const entry = findEntryByChannelId(channelId);
-      const rawBal = Number(data.balance?.balance);
-      const rawGain = Number(data.point_gain?.total_points);
-      let gained = Number.isFinite(rawGain) ? Math.round(rawGain) : null;
+      const nextBalance = toFiniteIntOrNull(data.balance?.balance);
+      let gained = toFiniteIntOrNull(data.point_gain?.total_points);
 
-      if (entry && Number.isFinite(rawBal)) {
-        const nextBalance = Math.round(rawBal);
+      if (entry && nextBalance !== null) {
         if (gained == null && Number.isFinite(entry.balance) && nextBalance > entry.balance) {
           gained = nextBalance - entry.balance;
         }
@@ -2085,7 +2125,7 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
           kind: 'points-earned',
           channel: channelName,
           gained: gained ?? 0,
-          balance: Number.isFinite(rawBal) ? Math.round(rawBal) : (entry?.balance ?? null),
+          balance: nextBalance !== null ? nextBalance : (entry?.balance ?? null),
           at: ts,
         });
       }
@@ -2152,8 +2192,9 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
         ? topic.slice('video-playback-by-id.'.length)
         : payload.channel_id;
       const entry = findEntryByChannelId(topicChannelId);
-      if (entry && Number.isFinite(Number(payload.viewers))) {
-        entry.viewerCount = Math.max(0, Math.round(Number(payload.viewers)));
+      const parsedViewers = toFiniteIntOrNull(payload.viewers);
+      if (entry && parsedViewers !== null) {
+        entry.viewerCount = Math.max(0, parsedViewers);
       }
     }
   }
@@ -2549,18 +2590,18 @@ function installTwitchOriginWorker(globalScope, rawOptions) {
         };
       }
 
-      const currentPoints = Number(payload.currentPoints);
-      const gained = Number(payload.claim?.pointsEarnedTotal ?? payload.claim?.pointsEarnedBaseline);
-      if (entry && Number.isFinite(currentPoints)) {
-        entry.balance = Math.round(currentPoints);
+      const currentPoints = toFiniteIntOrNull(payload.currentPoints);
+      const gained = toFiniteIntOrNull(payload.claim?.pointsEarnedTotal ?? payload.claim?.pointsEarnedBaseline);
+      if (entry && currentPoints !== null) {
+        entry.balance = currentPoints;
         entry.balanceAt = nowFn();
       }
 
       return {
         ok: true,
         gated: false,
-        balance: Number.isFinite(currentPoints) ? Math.round(currentPoints) : (entry?.balance ?? null),
-        gained: Number.isFinite(gained) ? Math.round(gained) : null,
+        balance: currentPoints !== null ? currentPoints : (entry?.balance ?? null),
+        gained,
       };
     } catch (err) {
       return {

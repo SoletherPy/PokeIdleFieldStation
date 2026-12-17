@@ -5,9 +5,13 @@ const path = require('node:path');
 const {
   app,
   BrowserWindow,
+  Menu,
+  Notification,
+  Tray,
   WebContentsView,
   dialog,
   ipcMain,
+  nativeImage,
   screen,
   session,
   shell,
@@ -20,6 +24,7 @@ const { buildFrameRateThrottleScript } = require('./frame-rate-throttle');
 const { buildProfilePerformancePolicyScript } = require('./profile-performance-policy');
 const { createSessionSummary } = require('./session-summary');
 const { createFileLogger, teeConsole } = require('./logger');
+const { runSmokeVerification } = require('./smoke-test');
 const AUTO_SWITCH_XP_RETRY_MS = 1000;
 const AUTO_SWITCH_XP_CONFIRM_TIMEOUT_MS = 5000;
 const AUTO_SWITCH_XP_ACCEPTED_TIMEOUT_MS = 15_000;
@@ -62,7 +67,39 @@ const DENIED_SLOT_PERMISSIONS = new Set([
   'idle-detection',
   'window-management',
 ]);
-const { startAutoUpdate } = require('./auto-update');
+const { createAutoUpdater } = require('./auto-update');
+const { applyChromiumFlags } = require('./chromium-flags');
+const {
+  sendPerformancePolicy,
+  applyFpsAndThrottlePolicy,
+  getProfileDefaults,
+  resolveProfileName,
+} = require('./performance-profiles');
+const { createMemoryMonitor } = require('./memory-monitor');
+const {
+  CATALOG_CACHE_FILENAME,
+  loadCatalogCache,
+  saveCatalogCache,
+  createWelcomeInterner,
+  createSlotCatalogView,
+} = require('./catalog-cache');
+const {
+  scheduleHiddenTrim,
+  restoreVisibleSlot,
+  cancelHiddenTrim,
+  computeSlotExtraSpawns,
+  evaluateAutoScoutAsync,
+  createStaggeredSlotStarter,
+} = require('./slot-trim');
+const {
+  resolveThemeChromeColors,
+  buildWindowChromeOptions,
+  applyThemeToChrome,
+  attachShortcutForwarder,
+  captureStageFrame,
+} = require('./window-chrome');
+const { createQuitLifecycle, createTrayController } = require('./tray');
+const { createNotificationManager, detectShinyCaptureEvent } = require('./notifications');
 const {
   createAutoCaptureState,
   resetAutoCaptureGameState,
@@ -170,6 +207,18 @@ const managedSlotSessions = new WeakMap();
 const permissionConfiguredSessions = new WeakSet();
 
 const configStore = createConfigStore(APP_DATA_DIR);
+applyChromiumFlags(app, configStore.peek());
+
+const CATALOG_CACHE_PATH = path.join(APP_DATA_DIR, CATALOG_CACHE_FILENAME);
+const welcomeInterner = createWelcomeInterner();
+const quitLifecycle = createQuitLifecycle();
+let trayController = null;
+let updateController = null;
+let memoryMonitor = null;
+let memoryTickTimer = null;
+let configRevision = 1;
+let lastSentConfigRevision = 0;
+const lastStreamAlerts = new Map();
 
 let mainWindow = null;
 let viewMode = 'dashboard';
@@ -207,10 +256,38 @@ const EMPTY_POKEMON_LIST = Object.freeze([]);
 let memorySnapshot = {
   totalMB: 0,
   sharedMB: 0,
+  slotsMB: 0,
   streamsMB: 0,
   bySlot: Object.fromEntries(ACCOUNT_IDS.map((id) => [id, 0])),
+  byStream: Object.fromEntries(ACCOUNT_IDS.map((id) => [id, {}])),
+  history: [],
 };
 let memorySnapshotAt = 0;
+
+function bumpConfigRevision() {
+  configRevision += 1;
+}
+
+function updateConfigWithRevision(partial) {
+  const updated = configStore.update(partial);
+  bumpConfigRevision();
+  return updated;
+}
+
+function resetConfigWithRevision() {
+  const reset = configStore.reset();
+  bumpConfigRevision();
+  return reset;
+}
+
+function slotDisplayLabel(slotId) {
+  const cfg = configStore.peek ? configStore.peek() : configStore.get();
+  const found = cfg?.accounts?.find((acc) => acc.id === slotId);
+  if (found?.name) return found.name;
+  if (slotId === 'main') return 'Main';
+  const m = String(slotId || '').match(/^farm-(\d+)$/);
+  return m ? `Farm ${m[1]}` : String(slotId || '');
+}
 
 function loadStoredTelemetrySnapshots() {
   if (!fs.existsSync(TELEMETRY_STORAGE_PATH)) return {};
@@ -275,70 +352,6 @@ function scheduleTelemetrySave(delayMs = 2000) {
     writeTelemetrySnapshotsAsync();
   }, delayMs);
   telemetrySaveTimer.unref?.();
-}
-
-function computeSlotExtraSpawns(runtime) {
-  if (!runtime?.player || !runtime?.welcome || !runtime.currentZone) return 0;
-  const automation = runtime.player.automation ?? {};
-  const cache = runtime.extraSpawnCache;
-  const cycleDateKey = resolveCycleDateKey();
-
-  // Bounty edits can mutate the automation object in place, so the cache hit must also
-  // compare the serialized board rather than trusting object identity alone.
-  const bountyBoard = automation.bounties ?? automation.prey ?? null;
-  const unlockedSlots = automation.secondBountySlot
-    ?? automation.secondPreyCard
-    ?? automation.preyCartela2;
-  const rawBountySlots = bountyBoard?.slots ?? bountyBoard?.cards ?? bountyBoard?.cartelas;
-  const bountySlots = Array.isArray(rawBountySlots) ? rawBountySlots : [];
-  const bountySignature = JSON.stringify([
-    bountyBoard?.dateKey ?? bountyBoard?.day ?? bountyBoard?.dia,
-    [0, 1].map((index) => {
-      const slot = bountySlots[index];
-      if (!slot || typeof slot !== 'object') return null;
-      return [
-        slot.candidateIds ?? slot.speciesIds ?? slot.lista,
-        slot.activeSpeciesId ?? slot.selectedPokeId ?? slot.pk,
-        slot.category ?? slot.bonus,
-        slot.stars ?? slot.est,
-      ];
-    }),
-  ]);
-
-  if (
-    cache &&
-    cache.zone === runtime.currentZone &&
-    cache.cycleDateKey === cycleDateKey &&
-    cache.automation === automation &&
-    cache.bountySignature === bountySignature &&
-    cache.unlockedSlots === unlockedSlots
-  ) {
-    return cache.value;
-  }
-
-  const zone = (runtime.welcome.zones || []).find((z) => z && z.slug === runtime.currentZone);
-  if (!zone || !Array.isArray(zone.spawns)) {
-    runtime.extraSpawnCache = {
-      zone: runtime.currentZone, cycleDateKey, automation, unlockedSlots, bountySignature, value: 0,
-    };
-    return 0;
-  }
-  const effects = resolveActiveBountyEffects(runtime.player);
-  if (effects.length === 0) {
-    runtime.extraSpawnCache = {
-      zone: runtime.currentZone, cycleDateKey, automation, unlockedSlots, bountySignature, value: 0,
-    };
-    return 0;
-  }
-  let extras = 0;
-  for (const entry of zone.spawns) {
-    extras += bountyExtraSpawnCount(effects, Number(entry?.pokeId));
-  }
-  const value = Math.min(5, extras);
-  runtime.extraSpawnCache = {
-    zone: runtime.currentZone, cycleDateKey, automation, unlockedSlots, bountySignature, value,
-  };
-  return value;
 }
 
 function mergeItemCatalogs(baseItems, ownItems) {
@@ -413,6 +426,11 @@ function createInitialSlotRuntime(slotId, config, initialTelemetry = null) {
     id: slotId,
     view: null,
     attached: false,
+    authPopupCount: 0,
+    authPopupOpen: false,
+    sessionEpoch: 0,
+    hiddenTrimTimer: null,
+    lastLayout: null,
     status: 'hibernated',
     muted: typeof config.mutedBySlot?.[slotId] === 'boolean'
       ? config.mutedBySlot[slotId]
@@ -562,92 +580,36 @@ function getPokemonListSnapshot(runtime) {
   };
 }
 
-function collectMemorySnapshot() {
-  const bySlot = Object.fromEntries(ACCOUNT_IDS.map((id) => [id, 0]));
-  let totalKB = 0;
-  let slotsKB = 0;
-
-  const pidToSlot = new Map();
-  const streamPids = new Set();
-  let streamsKB = 0;
-  const addFramePids = (wc, targetSetOrMap, value = null) => {
-    try {
-      const pid = wc.getOSProcessId();
-      if (pid) {
-        if (targetSetOrMap instanceof Set) targetSetOrMap.add(pid);
-        else targetSetOrMap.set(pid, value);
-      }
-      for (const frame of wc.mainFrame?.framesInSubtree ?? []) {
-        const subPid = frame?.osProcessId;
-        if (subPid) {
-          if (targetSetOrMap instanceof Set) targetSetOrMap.add(subPid);
-          else if (!targetSetOrMap.has(subPid)) targetSetOrMap.set(subPid, value);
-        }
-      }
-    } catch {}
-  };
-
-  for (const entry of streamFarm?.listWebContents() ?? []) {
-    addFramePids(entry.webContents, streamPids);
-  }
-  for (const [slotId, runtime] of slots.entries()) {
-    if (runtime.view && !runtime.view.webContents.isDestroyed()) {
-      const pid = runtime.view.webContents.getOSProcessId();
-      runtime.pid = pid || null;
-      addFramePids(runtime.view.webContents, pidToSlot, slotId);
-    } else {
-      runtime.pid = null;
-    }
-  }
-
-  try {
-    const metrics = app.getAppMetrics();
-    for (const proc of metrics) {
-      // On Windows, workingSetSize includes ~120 MB of shared read-only Electron/OS DLL image
-      // pages per process; prefer privateBytes when available so lightweight workers report
-      // their actual private physical footprint.
-      const kb = Number(proc?.memory?.privateBytes) || Number(proc?.memory?.workingSetSize) || 0;
-      totalKB += kb;
-      const ownerSlot = pidToSlot.get(proc.pid);
-      if (ownerSlot) {
-        bySlot[ownerSlot] += Math.round(kb / 1024);
-        slotsKB += kb;
-      } else if (streamPids.has(proc.pid)) {
-        streamsKB += kb;
-      }
-    }
-  } catch {
-    // Ignore if app metrics are unavailable during shutdown.
-  }
-
-  return {
-    totalMB: Math.round(totalKB / 1024),
-    sharedMB: Math.max(0, Math.round((totalKB - slotsKB - streamsKB) / 1024)),
-    streamsMB: Math.round(streamsKB / 1024),
-    bySlot,
-  };
-}
-
 function getMemorySnapshot(now = Date.now()) {
   if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized?.()) {
     return memorySnapshot;
   }
   if (now - memorySnapshotAt >= MEMORY_SNAPSHOT_INTERVAL_MS) {
-    memorySnapshot = collectMemorySnapshot();
+    memorySnapshot = memoryMonitor ? memoryMonitor.collectMemorySnapshot() : memorySnapshot;
     memorySnapshotAt = now;
+    memoryMonitor?.evaluatePolicies?.(memorySnapshot);
+    if (typeof updateTrayStatus === 'function') updateTrayStatus();
   }
   return memorySnapshot;
 }
 
-function buildPublicState() {
+function buildPublicState(options = {}) {
+  const includeConfig = options?.includeConfig !== false;
   const config = configStore.peek ? configStore.peek() : configStore.get();
   const memory = getMemorySnapshot();
+  const streamMode = (viewMode === 'streams' || viewMode === 'stream') ? 'full' : 'summary';
+  const memoryHistory = memoryMonitor ? memoryMonitor.getHistory() : (memory.history || []);
   const slotsSnapshot = {};
 
   for (const slotId of ACCOUNT_IDS) {
     const runtime = slots.get(slotId);
     const player = runtime.player;
     updatePokemonListRevision(runtime);
+    const restockEnabled = Boolean(
+      runtime.autoRestock?.enabled?.refillPotions ||
+      runtime.autoRestock?.enabled?.refillPokeballs ||
+      runtime.autoRestock?.enabled?.refillRevives,
+    );
     slotsSnapshot[slotId] = {
       id: slotId,
       status: runtime.status,
@@ -664,21 +626,51 @@ function buildPublicState() {
       recovering: Boolean(runtime.recovery?.timer),
       effectiveAutoPotion: resolveEffectiveAutoPotion(runtime),
       autoCapture: runtime.autoCapture.enabled ? autoCaptureStatsSnapshot(runtime.autoCapture) : null,
+      automations: {
+        autoCapture: Boolean(runtime.autoCapture?.enabled),
+        autoSwitchXp: Boolean(runtime.autoSwitchXp?.enabled),
+        autoRedeemPass: Boolean(runtime.autoBattlePass?.enabled),
+        autoRestock: restockEnabled,
+        autoRestockOptions: {
+          refillPotions: Boolean(runtime.autoRestock?.enabled?.refillPotions),
+          refillPokeballs: Boolean(runtime.autoRestock?.enabled?.refillPokeballs),
+          refillRevives: Boolean(runtime.autoRestock?.enabled?.refillRevives),
+        },
+      },
     };
   }
 
-  return {
+  const state = {
     version: pkg.version,
     dataDirectory: APP_DATA_DIR,
-    config,
+    platform: process.platform,
+    configRevision,
     viewMode,
     activeSlot,
+    streamMode,
+    streamSummary: streamFarm ? streamFarm.getSummaryState() : null,
     catalogLoaded: sharedCatalog.speciesMap.size > 0,
     catalogSize: sharedCatalog.speciesMap.size,
-    memory,
+    memory: {
+      ...memory,
+      history: memoryHistory,
+    },
+    update: updateController
+      ? updateController.getState()
+      : {
+          status: 'unsupported',
+          version: null,
+          percent: null,
+          error: null,
+          manualOnly: process.platform === 'darwin',
+        },
     slots: slotsSnapshot,
-    streamFarm: streamFarm ? streamFarm.getPublicState() : null,
+    streamFarm: streamFarm && streamMode === 'full' ? streamFarm.getPublicState() : null,
   };
+  if (includeConfig) {
+    state.config = config;
+  }
+  return state;
 }
 
 function isMainWindowPresentable() {
@@ -700,7 +692,15 @@ function flushStateBroadcast() {
   }
   stateBroadcastDeferred = false;
   lastStateBroadcastAt = Date.now();
-  mainWindow.webContents.send('client:state-changed', buildPublicState());
+  const includeConfig = typeof lastSentConfigRevision === 'undefined'
+    ? true
+    : lastSentConfigRevision !== configRevision;
+  const payload = buildPublicState({ includeConfig });
+  if (typeof lastSentConfigRevision !== 'undefined' && typeof configRevision !== 'undefined') {
+    lastSentConfigRevision = configRevision;
+  }
+  mainWindow.webContents.send('client:state-changed', payload);
+  if (typeof updateTrayStatus === 'function') updateTrayStatus();
 }
 
 function scheduleStateBroadcast(delayMs = 120) {
@@ -715,55 +715,199 @@ function flushDeferredStateBroadcast() {
   if (stateBroadcastDeferred) scheduleStateBroadcast(0);
 }
 
-function farmFrameRateCap(slotId, config) {
-  if (slotId === 'main' || viewMode !== 'grid' || !config.lowRamMode) return 0;
-  const configuredCap = Number(config.farmFpsCap) || 15;
-  return Math.max(1, Math.min(60, configuredCap));
+function isMainWindowFocused() {
+  return Boolean(
+    mainWindow &&
+    !mainWindow.isDestroyed() &&
+    mainWindow.isVisible() &&
+    !mainWindow.isMinimized() &&
+    (typeof mainWindow.isFocused === 'function' ? mainWindow.isFocused() : true),
+  );
 }
 
-function sendPerformancePolicy(runtime, slotId, webContents, config, force = false) {
-  const fpsCap = farmFrameRateCap(slotId, config);
-  const windowHidden = typeof isMainWindowPresentable === 'function' ? !isMainWindowPresentable() : false;
-  const ultraSaver = !runtime.attached || windowHidden;
-  const lowRamMode = config.lowRamMode === true;
-  const policyKey = `${fpsCap}:${lowRamMode}:${ultraSaver}`;
-  if (
-    !force &&
-    runtime.performancePolicyWebContents === webContents &&
-    runtime.appliedPerformancePolicyKey === policyKey
-  ) {
-    return;
+function getAllActiveViews() {
+  const views = [];
+  for (const runtime of slots.values()) {
+    if (runtime?.view) views.push(runtime.view);
   }
-  runtime.performancePolicyWebContents = webContents;
-  runtime.appliedPerformancePolicyKey = policyKey;
-  try {
-    const scripts = [
-      buildFrameRateThrottleScript(fpsCap),
-      buildProfilePerformancePolicyScript({ lowRamMode, ultraSaver }),
-    ];
-    webContents.send('client:performance-policy', {
-      script: scripts.join('\n'),
-    });
-  } catch (error) {
-    console.warn(`[Performance] Failed to update the profile policy for ${slotId}:`, error);
-  }
+  return views;
 }
 
-function applyFpsAndThrottlePolicy(cfg = (configStore.peek ? configStore.peek() : configStore.get())) {
-  const backgroundThrottling = Boolean(cfg.lowRamMode);
-  for (const [slotId, runtime] of slots.entries()) {
-    if (!runtime.view || runtime.view.webContents.isDestroyed()) continue;
-    const wc = runtime.view.webContents;
-    if (runtime.appliedBackgroundThrottling !== backgroundThrottling) {
-      wc.setBackgroundThrottling(backgroundThrottling);
-      runtime.appliedBackgroundThrottling = backgroundThrottling;
+function syncPerformancePolicies(cfg = (configStore.peek ? configStore.peek() : configStore.get())) {
+  applyFpsAndThrottlePolicy(slots, cfg, {
+    windowFocused: isMainWindowFocused(),
+    windowHidden: !isMainWindowPresentable(),
+    viewMode,
+    buildFrameRateThrottleScript,
+    buildProfilePerformancePolicyScript,
+  });
+}
+
+function updateTrayStatus() {
+  if (!trayController) return;
+  let activeCount = 0;
+  for (const runtime of slots.values()) {
+    if (
+      runtime?.view &&
+      !runtime.view.webContents?.isDestroyed?.() &&
+      runtime.status !== 'hibernated' &&
+      runtime.status !== 'crashed' &&
+      runtime.status !== 'failed'
+    ) {
+      activeCount += 1;
     }
-    sendPerformancePolicy(runtime, slotId, wc, cfg);
   }
+  trayController.update({
+    activeCount,
+    totalSlots: ACCOUNT_IDS.length,
+    totalMB: memorySnapshot.totalMB || 0,
+  });
+}
+
+function checkStreamAlertNotifications() {
+  if (!streamFarm) return;
+  const summary = streamFarm.getSummaryState?.();
+  if (!summary?.accounts) return;
+  for (const [slotId, platforms] of Object.entries(summary.accounts)) {
+    for (const [platform, info] of Object.entries(platforms || {})) {
+      const key = `${slotId}:${platform}`;
+      const alertState = info?.enabled && info?.hasError ? info.status : null;
+      if (alertState && lastStreamAlerts.get(key) !== alertState) {
+        lastStreamAlerts.set(key, alertState);
+        notificationManager.notify({
+          category: 'streamAlert',
+          slotId,
+          title: `Stream Farm alert (${slotDisplayLabel(slotId)})`,
+          body: `${platform} watcher status: ${alertState}.`,
+          viewMode: 'streams',
+          icon: STATION_ICON,
+        });
+      } else if (!alertState) {
+        lastStreamAlerts.delete(key);
+      }
+    }
+  }
+}
+
+const notificationManager = createNotificationManager({
+  Notification,
+  configGetter: () => (configStore.peek ? configStore.peek() : configStore.get()),
+  onActivate: ({ viewMode: targetView, slotId }) => {
+    showDashboardWindow();
+    const nextMode = targetView || slotId || 'dashboard';
+    const allowed = new Set(['dashboard', 'grid', 'automation', 'streams', 'settings', ...ACCOUNT_IDS]);
+    if (allowed.has(nextMode)) {
+      setViewModeInternal(nextMode);
+      scheduleStateBroadcast(20);
+    }
+  },
+});
+
+const staggeredStarter = createStaggeredSlotStarter({
+  accountIds: ACCOUNT_IDS,
+  delayMs: 1200,
+  startSlot: (id) => ensureSlotViewStarted(id, true),
+  onSlotStarted: () => {
+    syncViewsLayout();
+    scheduleStateBroadcast(50);
+  },
+});
+
+memoryMonitor = createMemoryMonitor({
+  app,
+  fs,
+  path,
+  ACCOUNT_IDS,
+  slots,
+  getStreamFarm: () => streamFarm,
+  getMainWindow: () => mainWindow,
+  getConfig: () => (configStore.peek ? configStore.peek() : configStore.get()),
+  isWindowPresentable: isMainWindowPresentable,
+  canReloadSlot: (_slotId, runtime) => {
+    const wc = runtime?.view?.webContents;
+    if (!wc || wc.isDestroyed?.()) return false;
+    const currentUrl = wc.getURL();
+    if (!currentUrl) return false;
+    const cfg = configStore.peek ? configStore.peek() : configStore.get();
+    if (gameOriginFromUrl(currentUrl) !== gameOriginFromUrl(cfg.gameUrl)) return false;
+    if (runtime.authPopupOpen) return false;
+    return true;
+  },
+  onRamGuardAction: ({ action, totalMB, thresholdMB }) => {
+    const cfgNow = configStore.peek ? configStore.peek() : configStore.get();
+    if (action === 'trim') {
+      const cdpPressure = getProfileDefaults(resolveProfileName(cfgNow)).cdpPressure;
+      void memoryMonitor.trimMemory({ cdpPressure });
+    } else if (action === 'hibernate-farms') {
+      staggeredStarter.cancel();
+      for (const id of ACCOUNT_IDS) {
+        if (id !== 'main' && slots.get(id)?.view) hibernateSlot(id);
+      }
+      if (!['dashboard', 'automation', 'streams', 'stream', 'settings', 'grid'].includes(viewMode)) {
+        viewMode = 'main';
+        activeSlot = 'main';
+      }
+      syncViewsLayout();
+      scheduleStateBroadcast(40);
+    } else if (action === 'notify') {
+      if (typeof Notification === 'function' && Notification?.isSupported?.()) {
+        try {
+          const n = new Notification({
+            title: 'Field Station RAM Guard',
+            body: `Client memory reached ${Math.round(totalMB)} MB (threshold ${Math.round(thresholdMB)} MB).`,
+            icon: STATION_ICON,
+          });
+          n.on?.('click', () => {
+            showDashboardWindow();
+            setViewModeInternal('dashboard');
+            scheduleStateBroadcast(20);
+          });
+          n.show?.();
+        } catch {}
+      }
+    }
+  },
+  onWatchdogReload: (_slotId, runtime) => {
+    const wc = runtime?.view?.webContents;
+    if (wc && !wc.isDestroyed?.()) {
+      wc.reload();
+    }
+  },
+});
+
+function setViewModeInternal(mode) {
+  const allowed = new Set(['dashboard', 'grid', 'automation', 'streams', 'settings', ...ACCOUNT_IDS]);
+  if (!allowed.has(mode)) {
+    throw new Error(`Unsupported view mode: ${mode}`);
+  }
+  // Leaving the stream viewer closes it (and reloads signed-out players).
+  if (viewMode === 'stream') {
+    if (attachedStreamViewer && mainWindow && !mainWindow.isDestroyed()) {
+      try { mainWindow.contentView.removeChildView(attachedStreamViewer); } catch {}
+      attachedStreamViewer = null;
+      attachedStreamViewerBoundsKey = null;
+    }
+    streamFarm?.closeViewer();
+  }
+  viewMode = mode;
+  if (ACCOUNT_IDS.includes(mode)) {
+    activeSlot = mode;
+    ensureSlotViewStarted(mode);
+  } else if (mode === 'grid') {
+    const anyRunning = ACCOUNT_IDS.some((id) => {
+      const rt = slots.get(id);
+      return rt.view && !rt.view.webContents.isDestroyed();
+    });
+    if (!anyRunning) {
+      ensureSlotViewStarted('main');
+    }
+  }
+  syncViewsLayout();
 }
 
 function syncViewsLayout() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  const cfg = configStore.peek ? configStore.peek() : configStore.get();
 
   const runningSlots = [];
   for (const [slotId, runtime] of slots.entries()) {
@@ -785,18 +929,25 @@ function syncViewsLayout() {
     overlayOpen,
     runningSlots,
     gap: 4,
+    gridLayout: cfg.gridLayout,
+    gridFocusSlot: cfg.gridFocusSlot,
+    gridPairSlots: cfg.gridPairSlots,
   });
 
   for (const slotId of ACCOUNT_IDS) {
     const runtime = slots.get(slotId);
     if (!runtime.view || runtime.view.webContents.isDestroyed()) continue;
     const plan = layout[slotId];
+    if (!overlayOpen) {
+      runtime.lastLayout = plan.visible && plan.bounds ? plan : null;
+    }
     if (plan.visible && plan.bounds) {
       if (!runtime.attached) {
         mainWindow.contentView.addChildView(runtime.view);
         runtime.attached = true;
         runtime.view.setVisible(true);
         runtime.appliedBoundsKey = null;
+        restoreVisibleSlot(runtime);
       }
       // Window resizes fire this many times per second; skip unchanged native bounds.
       const { x, y, width, height } = plan.bounds;
@@ -810,11 +961,13 @@ function syncViewsLayout() {
       mainWindow.contentView.removeChildView(runtime.view);
       runtime.attached = false;
       runtime.appliedBoundsKey = null;
+      scheduleHiddenTrim(runtime, { config: cfg });
     }
   }
 
   syncStreamViewerLayout();
-  applyFpsAndThrottlePolicy();
+  syncPerformancePolicies(cfg);
+  updateTrayStatus();
 }
 
 // The stream farm's interactive viewer (Twitch/Kick sign-in, checking a stream) takes the
@@ -1039,7 +1192,7 @@ function scheduleAutoSwitchXpDeferredEvaluation(slotId, runtime, delayMs) {
   if (state.deferTimer) return;
   state.deferTimer = setTimeout(() => {
     state.deferTimer = null;
-    applyAutoSwitchXp(slotId, runtime);
+    void applyAutoSwitchXp(slotId, runtime);
   }, Math.max(1000, delayMs));
   state.deferTimer.unref?.();
 }
@@ -1080,7 +1233,7 @@ function scheduleAutoSwitchXpRetry(slotId, runtime, delayMs) {
   if (state.retryTimer) clearTimeout(state.retryTimer);
   state.retryTimer = setTimeout(() => {
     state.retryTimer = null;
-    applyAutoSwitchXp(slotId, runtime);
+    void applyAutoSwitchXp(slotId, runtime);
   }, Math.max(100, delayMs));
   state.retryTimer.unref?.();
 }
@@ -1095,7 +1248,7 @@ function scheduleAutoSwitchXpConfirmationTimeout(slotId, runtime, requestId) {
     if (state.pendingRequestId !== requestId) return;
     state.pendingSlug = null;
     state.pendingRequestId = null;
-    applyAutoSwitchXp(slotId, runtime);
+    void applyAutoSwitchXp(slotId, runtime);
   }, AUTO_SWITCH_XP_CONFIRM_TIMEOUT_MS);
   state.retryTimer.unref?.();
 }
@@ -1129,7 +1282,7 @@ function scheduleAutoSwitchXpAcceptedTimeout(slotId, runtime, requestId) {
     console.warn(
       `[Auto Switch XP] The game accepted a hunt switch for ${slotId}, but the route did not change; retrying.`,
     );
-    applyAutoSwitchXp(slotId, runtime);
+    void applyAutoSwitchXp(slotId, runtime);
   }, AUTO_SWITCH_XP_ACCEPTED_TIMEOUT_MS);
   state.retryTimer.unref?.();
 }
@@ -1162,7 +1315,7 @@ function ensureAutoSwitchXpReevaluation(slotId, runtime) {
   // Polls for coalesced/forced refreshes while no game packets arrive; it does not force
   // a full Route Scout run every minute anymore.
   state.reevaluateTimer = setInterval(() => {
-    applyAutoSwitchXp(slotId, runtime);
+    void applyAutoSwitchXp(slotId, runtime);
   }, AUTO_SWITCH_XP_POLL_MS);
   state.reevaluateTimer.unref?.();
 }
@@ -1176,7 +1329,7 @@ function slotServerNow(runtime, localNow = Date.now()) {
   return Number.isFinite(offset) ? localNow - offset : localNow;
 }
 
-function applyAutoSwitchXp(slotId, runtime) {
+async function applyAutoSwitchXp(slotId, runtime) {
   const state = runtime.autoSwitchXp;
   if (!state.enabled) return { status: 'disabled', enabled: false };
 
@@ -1187,7 +1340,7 @@ function applyAutoSwitchXp(slotId, runtime) {
   }
   const currentUrl = webContents.getURL();
   if (!isOfficialPokeIdleUrl(currentUrl)) {
-    const configuredUrl = runtime.url || (typeof configStore !== 'undefined' ? (configStore.peek ? configStore.peek() : configStore.get()).gameUrl : null);
+    const configuredUrl = (typeof configStore !== 'undefined' ? (configStore.peek ? configStore.peek() : configStore.get()).gameUrl : null) || runtime.url;
     if (configuredUrl && !isOfficialPokeIdleUrl(configuredUrl)) {
       state.enabled = false;
       clearAutoSwitchXpTimers(runtime);
@@ -1207,7 +1360,6 @@ function applyAutoSwitchXp(slotId, runtime) {
 
   const { major, minor } = getAutoSwitchXpSignatures(runtime);
   const now = Date.now();
-  const serverNow = now - (Number(runtime?.serverClockOffsetMs) || 0);
   const sinceLastEvaluation = now - state.lastEvaluatedAt;
   const needsEvaluation = (
     state.scoutSignature !== major ||
@@ -1226,15 +1378,53 @@ function applyAutoSwitchXp(slotId, runtime) {
     );
   }
   if (needsEvaluation) {
-    const scout = evaluateSlotScout({
+    const prepared = prepareSlotScout({
       slotId,
       rankingMode: 'xp',
       accessibleOnly: true,
       includeBountyBoard: false,
     });
-    if (!scout.ready) {
-      if (scout.reason === 'no-pokemon') return { status: 'no-pokemon', enabled: true };
-      if (scout.reason === 'error') {
+    if (!prepared.request) {
+      if (prepared.reason === 'no-pokemon') return { status: 'no-pokemon', enabled: true };
+      return { status: 'queued', enabled: true };
+    }
+    state.scoutReqSeq = (state.scoutReqSeq || 0) + 1;
+    const reqSeq = state.scoutReqSeq;
+    const evalRes = await evaluateAutoScoutAsync({
+      scoutWorker,
+      coalesceKey: `auto-xp:${slotId}`,
+      slotId,
+      runtime,
+      sharedCatalog,
+      request: {
+        slotId: prepared.request.slotId,
+        catalogVersion: prepared.request.catalogVersion,
+        trainerLevel: prepared.request.trainerLevel,
+        partner: prepared.request.partner,
+        player: runtime.player,
+        telemetry: runtime.telemetry?.peekZones ? runtime.telemetry.peekZones() : (runtime.telemetry?.toJSON?.() ?? {}),
+        preferences: prepared.request.preferences,
+        includeBountyBoard: false,
+        slimForUi: false,
+      },
+      runSync: () => evaluatePreparedSlotScout(prepared.request),
+    });
+    if (evalRes.stale || state.scoutReqSeq !== reqSeq) {
+      // Ignore superseded and stale epoch/view/welcomeRevision results without touching lastScoutError.
+      return { status: 'queued', enabled: Boolean(state.enabled) };
+    }
+    if (!state.enabled || runtime.status !== 'running') {
+      return { status: state.enabled ? 'queued' : 'disabled', enabled: Boolean(state.enabled) };
+    }
+    const wcAfter = runtime.view?.webContents;
+    if (!wcAfter || wcAfter.isDestroyed() || !isOfficialPokeIdleUrl(wcAfter.getURL())) {
+      return { status: 'queued', enabled: Boolean(state.enabled) };
+    }
+
+    const scout = evalRes.result;
+    if (!scout || !scout.ready) {
+      if (scout?.reason === 'no-pokemon') return { status: 'no-pokemon', enabled: true };
+      if (scout?.reason === 'error') {
         // Remember the failing inputs so the (expensive) evaluation is not retried on
         // every game packet; it re-runs when the inputs change or on the next refresh.
         if (state.lastScoutError !== scout.error) {
@@ -1244,7 +1434,7 @@ function applyAutoSwitchXp(slotId, runtime) {
         state.bestSlug = null;
         state.scoutSignature = major;
         state.minorSignature = minor;
-        state.lastEvaluatedAt = now;
+        state.lastEvaluatedAt = Date.now();
         clearAutoSwitchXpRequest(runtime);
         return { status: 'scout-error', enabled: true, error: scout.error };
       }
@@ -1257,7 +1447,7 @@ function applyAutoSwitchXp(slotId, runtime) {
     state.bestSlug = nextSlug;
     state.scoutSignature = major;
     state.minorSignature = minor;
-    state.lastEvaluatedAt = now;
+    state.lastEvaluatedAt = Date.now();
     state.lastScoutError = null;
     clearAutoSwitchXpDeferredTimer(state);
   } else if (state.lastScoutError) {
@@ -1301,6 +1491,12 @@ function applyAutoSwitchXp(slotId, runtime) {
     return { status: 'pending', enabled: true };
   }
 
+  const actionNow = Date.now();
+  if (Number(state.retryAfter) > actionNow) {
+    return { status: 'pending', enabled: true };
+  }
+  state.retryAfter = 0;
+  const serverNow = actionNow - (Number(runtime?.serverClockOffsetMs) || 0);
   const lockDelayMs = getHuntSwitchLockDelayMs(
     runtime.player,
     serverNow,
@@ -1311,23 +1507,23 @@ function applyAutoSwitchXp(slotId, runtime) {
     scheduleAutoSwitchXpRetry(slotId, runtime, lockDelayMs + 250);
     return { status: 'pending', enabled: true };
   }
-  if (Number(state.retryAfter) > now) {
-    return { status: 'pending', enabled: true };
-  }
-  state.retryAfter = 0;
   if (Number(state.retryCount) >= AUTO_SWITCH_XP_MAX_ATTEMPTS) {
     state.retryCount = 0;
-    state.retryAfter = now + AUTO_SWITCH_XP_RETRY_COOLDOWN_MS;
+    state.retryAfter = actionNow + AUTO_SWITCH_XP_RETRY_COOLDOWN_MS;
     scheduleAutoSwitchXpRetry(slotId, runtime, AUTO_SWITCH_XP_RETRY_COOLDOWN_MS);
     return { status: 'pending', enabled: true };
   }
 
+  const activeWc = runtime.view?.webContents;
+  if (!activeWc || activeWc.isDestroyed() || runtime.status !== 'running') {
+    return { status: 'queued', enabled: true };
+  }
   const requestId = ++runtime.nextGameRequestId;
   state.pendingSlug = state.bestSlug;
   state.pendingRequestId = requestId;
   state.retryCount = (Number(state.retryCount) || 0) + 1;
   try {
-    webContents.send('game:hunt-select', {
+    activeWc.send('game:hunt-select', {
       requestId,
       slug: state.bestSlug,
     });
@@ -1382,6 +1578,7 @@ function clearAutomationActions(runtime) {
 }
 
 function resetSlotGameSession(runtime) {
+  runtime.sessionEpoch = (runtime.sessionEpoch || 0) + 1;
   if (runtime.currentZone) {
     runtime.telemetry.finalizeVisit(computeSlotExtraSpawns(runtime));
     scheduleTelemetrySave();
@@ -1393,8 +1590,15 @@ function resetSlotGameSession(runtime) {
   runtime.serverClockOffsetMs = 0;
   runtime.sceneState = { tag: null, min: 0 };
   runtime.pokemonById?.clear?.();
+  const hadPokemonList = (
+    (typeof EMPTY_POKEMON_LIST !== 'undefined' && runtime.pokemonListSource !== EMPTY_POKEMON_LIST) ||
+    runtime.pokemonListActiveId !== null
+  );
   if (typeof EMPTY_POKEMON_LIST !== 'undefined') runtime.pokemonListSource = EMPTY_POKEMON_LIST;
   runtime.pokemonListActiveId = null;
+  if (hadPokemonList) {
+    runtime.pokemonListRevision = (runtime.pokemonListRevision || 0) + 1;
+  }
   runtime.pokemonListSummary = null;
   runtime.activePokemonSummary = null;
   runtime.activePokemonSource = null;
@@ -1511,7 +1715,7 @@ function applyAutoBattlePass(slotId, runtime) {
     return { status: 'queued', enabled: true };
   }
   if (!isOfficialPokeIdleUrl(webContents.getURL())) {
-    const configuredUrl = runtime.url || (typeof configStore !== 'undefined' ? (configStore.peek ? configStore.peek() : configStore.get()).gameUrl : null);
+    const configuredUrl = (typeof configStore !== 'undefined' ? (configStore.peek ? configStore.peek() : configStore.get()).gameUrl : null) || runtime.url;
     if (configuredUrl && !isOfficialPokeIdleUrl(configuredUrl)) {
       state.enabled = false;
       clearAutoBattlePassTimer(state);
@@ -1556,7 +1760,7 @@ function scheduleAutoRestockRetry(slotId, runtime, delayMs) {
     }
     state.pending = null;
     state.lastAttemptSignature = null;
-    applyAutoRestock(slotId, runtime);
+    void applyAutoRestock(slotId, runtime);
   }, delayMs);
   state.retryTimer.unref?.();
 }
@@ -1567,7 +1771,7 @@ function scheduleAutoRestockCooldown(slotId, runtime, delayMs) {
   state.retryTimer = setTimeout(() => {
     state.retryTimer = null;
     state.lastAttemptSignature = null;
-    applyAutoRestock(slotId, runtime);
+    void applyAutoRestock(slotId, runtime);
   }, delayMs);
   state.retryTimer.unref?.();
 }
@@ -1583,7 +1787,7 @@ function dispatchNextAutoRestockPacket(slotId, runtime) {
     scheduleAutoRestockCooldown(slotId, runtime, 15 * 60_000);
     state.followUpTimer = setTimeout(() => {
       state.followUpTimer = null;
-      applyAutoRestock(slotId, runtime);
+      void applyAutoRestock(slotId, runtime);
     }, 300);
     state.followUpTimer.unref?.();
     return;
@@ -1611,7 +1815,7 @@ function invalidateAutoRestockScoutCache(runtime) {
   state.scoutRouteUpdatedAt = null;
 }
 
-function getAutoRestockRoute(slotId, runtime, now = Date.now()) {
+async function getAutoRestockRoute(slotId, runtime, now = Date.now()) {
   const state = runtime.autoRestock;
   const cacheKey = JSON.stringify([
     sharedCatalog.version,
@@ -1630,13 +1834,39 @@ function getAutoRestockRoute(slotId, runtime, now = Date.now()) {
     return state.scoutRoute;
   }
 
-  const scout = evaluateSlotScout({
+  const prepared = prepareSlotScout({
     slotId,
     rankingMode: 'xp',
     accessibleOnly: true,
     includeBountyBoard: false,
   });
-  state.scoutRoute = scout.ready ? resolveBestXpRoute(scout.report) : null;
+  if (!prepared.request) {
+    return state.scoutRoute ?? null;
+  }
+  const evalRes = await evaluateAutoScoutAsync({
+    scoutWorker,
+    coalesceKey: `auto-restock:${slotId}`,
+    slotId,
+    runtime,
+    sharedCatalog,
+    request: {
+      slotId: prepared.request.slotId,
+      catalogVersion: prepared.request.catalogVersion,
+      trainerLevel: prepared.request.trainerLevel,
+      partner: prepared.request.partner,
+      player: runtime.player,
+      telemetry: runtime.telemetry?.peekZones ? runtime.telemetry.peekZones() : (runtime.telemetry?.toJSON?.() ?? {}),
+      preferences: prepared.request.preferences,
+      includeBountyBoard: false,
+      slimForUi: false,
+    },
+    runSync: () => evaluatePreparedSlotScout(prepared.request),
+  });
+  if (evalRes.stale) {
+    return { stale: true, route: null };
+  }
+  const scout = evalRes.result;
+  state.scoutRoute = scout?.ready ? resolveBestXpRoute(scout.report) : null;
   state.scoutRouteCacheKey = cacheKey;
   state.scoutRouteUpdatedAt = now;
   return state.scoutRoute;
@@ -1691,7 +1921,7 @@ function autoBattlePassNeedsUpdate(runtime) {
   return !state.pending && !state.retryTimer;
 }
 
-function applyAutoRestock(slotId, runtime) {
+async function applyAutoRestock(slotId, runtime) {
   const state = runtime.autoRestock;
   if (!runtime.player || !runtime.welcome) return { status: 'queued', enabled: true };
   if (state.pending) return { status: 'restocking', enabled: true };
@@ -1701,7 +1931,7 @@ function applyAutoRestock(slotId, runtime) {
     return { status: 'queued', enabled: true };
   }
   if (!isOfficialPokeIdleUrl(webContents.getURL())) {
-    const configuredUrl = runtime.url || (typeof configStore !== 'undefined' ? (configStore.peek ? configStore.peek() : configStore.get()).gameUrl : null);
+    const configuredUrl = (typeof configStore !== 'undefined' ? (configStore.peek ? configStore.peek() : configStore.get()).gameUrl : null) || runtime.url;
     if (configuredUrl && !isOfficialPokeIdleUrl(configuredUrl)) {
       state.enabled = {
         refillPotions: false,
@@ -1716,9 +1946,42 @@ function applyAutoRestock(slotId, runtime) {
 
   const summary = runtime.sessionSummary.snapshot();
   const hasDefeatRate = summary?.defeats > 0 && Number.isFinite(summary.rates?.defeats);
-  const route = state.enabled.refillPokeballs && !hasDefeatRate
-    ? getAutoRestockRoute(slotId, runtime)
-    : null;
+  let route = null;
+  if (state.enabled.refillPokeballs && !hasDefeatRate) {
+    const capturedEpoch = runtime.sessionEpoch || 0;
+    const capturedView = runtime.view;
+    const reqSeq = (state.scoutReqSeq || 0) + 1;
+    state.scoutReqSeq = reqSeq;
+    const routeResult = await getAutoRestockRoute(slotId, runtime);
+    if (
+      state.scoutReqSeq !== reqSeq ||
+      (routeResult && typeof routeResult === 'object' && routeResult.stale) ||
+      runtime.view !== capturedView ||
+      (runtime.sessionEpoch || 0) !== capturedEpoch ||
+      runtime.status !== 'running' ||
+      !runtime.player ||
+      !runtime.welcome ||
+      state.pending ||
+      !state.enabled.refillPokeballs
+    ) {
+      return {
+        status: 'queued',
+        enabled: Boolean(
+          state.enabled.refillPotions || state.enabled.refillPokeballs || state.enabled.refillRevives,
+        ),
+      };
+    }
+    const wcAfter = runtime.view?.webContents;
+    if (!wcAfter || wcAfter.isDestroyed() || !isOfficialPokeIdleUrl(wcAfter.getURL())) {
+      return {
+        status: 'queued',
+        enabled: Boolean(
+          state.enabled.refillPotions || state.enabled.refillPokeballs || state.enabled.refillRevives,
+        ),
+      };
+    }
+    route = routeResult;
+  }
   const plan = planAutoRestock({
     player: runtime.player,
     itemCatalog: runtime.welcome.worldRules.itemCatalog,
@@ -1754,6 +2017,17 @@ function applyAutoRestock(slotId, runtime) {
     if (plan.revive && plan.revive.stock < 1) {
       if (state.lastWarning !== 'insufficient-funds') {
         console.warn(`[Auto Restock] Could not buy a basic Revive for ${slotId}; insufficient gold.`);
+        if (typeof notificationManager !== 'undefined') {
+          const label = typeof slotDisplayLabel === 'function' ? slotDisplayLabel(slotId) : slotId;
+          notificationManager.notify({
+            category: 'restockWarning',
+            slotId,
+            title: `Auto Restock warning (${label})`,
+            body: 'Could not buy a basic Revive; insufficient gold.',
+            viewMode: 'automation',
+            icon: typeof STATION_ICON !== 'undefined' ? STATION_ICON : undefined,
+          });
+        }
       }
       state.lastWarning = 'insufficient-funds';
       state.lastAttemptSignature = signature;
@@ -1767,6 +2041,17 @@ function applyAutoRestock(slotId, runtime) {
       }
       if (state.lastWarning !== 'missing-basic-revive') {
         console.warn(`[Auto Restock] The basic Revive is missing from the item catalog for ${slotId}.`);
+        if (typeof notificationManager !== 'undefined') {
+          const label = typeof slotDisplayLabel === 'function' ? slotDisplayLabel(slotId) : slotId;
+          notificationManager.notify({
+            category: 'restockWarning',
+            slotId,
+            title: `Auto Restock warning (${label})`,
+            body: 'Basic Revive is missing from the item catalog.',
+            viewMode: 'automation',
+            icon: typeof STATION_ICON !== 'undefined' ? STATION_ICON : undefined,
+          });
+        }
       }
       requestCatalogExtraction(runtime);
       state.lastWarning = 'missing-basic-revive';
@@ -1966,6 +2251,14 @@ function scheduleSlotRecovery(slotId, runtime, reason) {
         `[Recovery] ${slotId} crashed ${recovery.crashTimes.length} times in 10 minutes; ` +
         'waiting for a manual restart.',
       );
+      notificationManager.notify({
+        category: 'slotCrash',
+        slotId,
+        title: `${slotDisplayLabel(slotId)} crashed repeatedly`,
+        body: 'Automatic recovery paused after repeated crashes. Click to inspect.',
+        viewMode: slotId,
+        icon: STATION_ICON,
+      });
       return false;
     }
   }
@@ -2022,11 +2315,19 @@ function ensureSlotViewStarted(slotId, retryFailed = false) {
       spellcheck: false,
     },
   });
+  view.setBackgroundColor?.(resolveThemeChromeColors(cfg.theme).bg);
   attachWebContentsUserAgentPolicy(view.webContents, USER_AGENTS);
+  attachShortcutForwarder(view.webContents, (command) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.send('client:shortcut', command);
+  });
 
   runtime.view = view;
   runtime.gameOrigin = gameOrigin;
   runtime.attached = false;
+  runtime.authPopupCount = 0;
+  runtime.authPopupOpen = false;
+  runtime.lastLayout = null;
   runtime.appliedBackgroundThrottling = Boolean(cfg.lowRamMode);
   runtime.appliedBoundsKey = null;
   runtime.status = 'loading';
@@ -2038,6 +2339,30 @@ function ensureSlotViewStarted(slotId, retryFailed = false) {
   // Events can still arrive from a view that was closed (hibernate, URL change) while a new
   // view already serves this slot; they must not touch the new session.
   const isCurrentView = () => runtime.view === view;
+
+  if (typeof view.webContents.on === 'function') {
+    view.webContents.on('did-create-window', (popupWindow) => {
+      if (!isCurrentView() || !popupWindow || popupWindow.isDestroyed?.()) return;
+      runtime.authPopupCount = (runtime.authPopupCount || 0) + 1;
+      runtime.authPopupOpen = true;
+      let settled = false;
+      const releasePopup = () => {
+        if (settled) return;
+        settled = true;
+        if (!isCurrentView()) return;
+        runtime.authPopupCount = Math.max(0, (runtime.authPopupCount || 0) - 1);
+        runtime.authPopupOpen = runtime.authPopupCount > 0;
+      };
+      if (typeof popupWindow.once === 'function') {
+        popupWindow.once('closed', releasePopup);
+      } else if (typeof popupWindow.on === 'function') {
+        popupWindow.on('closed', releasePopup);
+      }
+      if (popupWindow.isDestroyed?.()) {
+        releasePopup();
+      }
+    });
+  }
 
   // A session ends only when the view loads a new top-level document (first load, reload,
   // login redirect). `did-start-loading` cannot be used for this: it also fires when an
@@ -2061,13 +2386,24 @@ function ensureSlotViewStarted(slotId, retryFailed = false) {
     runtime.status = runtime.welcome && runtime.player ? 'running' : 'loading';
     runtime.url = view.webContents.getURL() || cfg.gameUrl;
     view.webContents.setAudioMuted(runtime.muted);
-    sendPerformancePolicy(runtime, slotId, view.webContents, configStore.get(), true);
+    const currentCfg = configStore.peek ? configStore.peek() : configStore.get();
+    sendPerformancePolicy(runtime, slotId, view.webContents, currentCfg, {
+      force: true,
+      windowFocused: isMainWindowFocused(),
+      windowHidden: !isMainWindowPresentable(),
+      viewMode,
+      buildFrameRateThrottleScript,
+      buildProfilePerformancePolicyScript,
+    });
+    if (!runtime.attached) {
+      scheduleHiddenTrim(runtime, { config: currentCfg });
+    }
     if (sharedCatalog.speciesMap.size === 0 || sharedItemCatalog.items.length === 0) {
       requestCatalogExtraction(runtime);
     }
     applyAutoBattlePass(slotId, runtime);
-    applyAutoRestock(slotId, runtime);
-    applyAutoSwitchXp(slotId, runtime);
+    void applyAutoRestock(slotId, runtime);
+    void applyAutoSwitchXp(slotId, runtime);
     scheduleStateBroadcast(80);
   });
 
@@ -2077,8 +2413,8 @@ function ensureSlotViewStarted(slotId, retryFailed = false) {
       runtime.status = 'running';
       runtime.url = view.webContents.getURL() || cfg.gameUrl;
       applyAutoBattlePass(slotId, runtime);
-      applyAutoRestock(slotId, runtime);
-      applyAutoSwitchXp(slotId, runtime);
+      void applyAutoRestock(slotId, runtime);
+      void applyAutoSwitchXp(slotId, runtime);
       scheduleStateBroadcast(80);
     }
   });
@@ -2088,7 +2424,9 @@ function ensureSlotViewStarted(slotId, retryFailed = false) {
     console.warn(
       `[Slot] ${slotId} failed to load ${redactUrlForLog(validatedUrl)}: ${errorDescription} (${errorCode}).`,
     );
+    cancelHiddenTrim(runtime);
     runtime.status = 'failed';
+    runtime.lastLayout = null;
     syncViewsLayout();
     scheduleSlotRecovery(slotId, runtime, 'failed');
     scheduleStateBroadcast(120);
@@ -2099,7 +2437,9 @@ function ensureSlotViewStarted(slotId, retryFailed = false) {
     console.error(
       `[Slot] ${slotId} renderer exited: ${details?.reason || 'unknown'} (exit code ${details?.exitCode ?? '?'}).`,
     );
+    cancelHiddenTrim(runtime);
     runtime.status = 'crashed';
+    runtime.lastLayout = null;
     // The page and its socket are gone; drop the stale game state and pending automation.
     resetSlotGameSession(runtime);
     syncViewsLayout();
@@ -2121,8 +2461,11 @@ function ensureSlotViewStarted(slotId, retryFailed = false) {
 }
 
 function hibernateSlot(slotId) {
+  staggeredStarter.cancel();
   const runtime = slots.get(slotId);
   if (!runtime) return;
+  cancelHiddenTrim(runtime);
+  runtime.lastLayout = null;
   resetSlotGameSession(runtime);
   clearSlotRecovery(runtime, { resetAttempts: true });
   if (runtime.view) {
@@ -2137,6 +2480,8 @@ function hibernateSlot(slotId) {
   }
   runtime.view = null;
   runtime.attached = false;
+  runtime.authPopupCount = 0;
+  runtime.authPopupOpen = false;
   runtime.status = 'hibernated';
   runtime.pid = null;
   runtime.appliedBackgroundThrottling = null;
@@ -2213,6 +2558,18 @@ function handleGamePacket({ slotId, packetType, payload }) {
 
   if (packetType === 'batalha') {
     streamFarm?.handleGameEvents(slotId, payload.ev);
+    const shiny = detectShinyCaptureEvent(payload.ev);
+    if (shiny) {
+      const speciesText = shiny.name || `#${shiny.speciesId ?? '?'}`;
+      notificationManager.notify({
+        category: 'shinyCatch',
+        slotId,
+        title: `Shiny ${speciesText} captured!`,
+        body: `${slotDisplayLabel(slotId)} caught a Shiny ${speciesText}.`,
+        viewMode: slotId,
+        icon: STATION_ICON,
+      });
+    }
     const summaryChanged = runtime.sessionSummary.recordEvents(payload.ev, {
       ballCatalog: runtime.welcome?.worldRules?.ballCatalog,
       itemPrices: runtime.welcome?.worldRules?.itemPrices,
@@ -2247,7 +2604,7 @@ function handleGamePacket({ slotId, packetType, payload }) {
     const rawZones = Array.isArray(payload.zones ?? payload.hunts)
       ? (payload.zones ?? payload.hunts)
       : [];
-    runtime.welcome = {
+    const baseWelcome = welcomeInterner.intern({
       zones: rawZones.map(normalizeWelcomeZone).filter(Boolean),
       worldRules: {
         typeChart: payload.typeChart ?? payload.tabelaTipos,
@@ -2256,16 +2613,16 @@ function handleGamePacket({ slotId, packetType, payload }) {
         wildDamageMultiplier: payload.wildDamageMultiplier ?? payload.multDanoSelvagem,
         boostTypes: payload.boostTypes ?? payload.tiposBoost,
         ballCatalog: payload.ballCatalog ?? payload.catalogoBolas,
-        ownItemCatalog: payload.itemCatalog ?? payload.itensNossos ?? [],
-        itemCatalog: [],
-        itemPrices: {},
-        baseItemCatalogLoaded: false,
         captureRules: payload.captureRules ?? payload.captura,
         shinyRate: payload.shinyRate ?? payload.chanceShiny,
         shinyLooks: payload.shinyLooks,
         bikes: payload.bikes ?? payload.bicicletas,
       },
-    };
+    });
+    runtime.welcome = createSlotCatalogView(
+      baseWelcome,
+      payload.itemCatalog ?? payload.itensNossos ?? [],
+    );
     refreshSlotItemCatalog(runtime);
     const rawState = payload.state ?? payload.estado;
     if (rawState) {
@@ -2281,8 +2638,8 @@ function handleGamePacket({ slotId, packetType, payload }) {
     if (runtime.player) runtime.status = 'running';
     streamFarm?.handleGameState(slotId);
     applyAutoBattlePass(slotId, runtime);
-    applyAutoRestock(slotId, runtime);
-    applyAutoSwitchXp(slotId, runtime);
+    void applyAutoRestock(slotId, runtime);
+    void applyAutoSwitchXp(slotId, runtime);
     applyAutoCapturePacket(slotId, packetType, payload);
     scheduleStateBroadcast(100);
     return;
@@ -2317,8 +2674,8 @@ function handleGamePacket({ slotId, packetType, payload }) {
       }
       runtime.telemetry.setActivePartner(runtime.player?.activeId, prevExtras);
       if (autoBattlePassNeedsUpdate(runtime)) applyAutoBattlePass(slotId, runtime);
-      if (autoRestockNeedsPlanning(runtime)) applyAutoRestock(slotId, runtime);
-      if (runtime.autoSwitchXp.enabled) applyAutoSwitchXp(slotId, runtime);
+      if (autoRestockNeedsPlanning(runtime)) void applyAutoRestock(slotId, runtime);
+      if (runtime.autoSwitchXp.enabled) void applyAutoSwitchXp(slotId, runtime);
       if (runtime.player?.activeId !== prevActive) {
         scheduleTelemetrySave();
       }
@@ -2350,7 +2707,7 @@ function handleGamePacket({ slotId, packetType, payload }) {
           : (payload.slug || null);
     runtime.telemetry.enterZone(payload);
     scheduleTelemetrySave();
-    if (runtime.autoSwitchXp.enabled) applyAutoSwitchXp(slotId, runtime);
+    if (runtime.autoSwitchXp.enabled) void applyAutoSwitchXp(slotId, runtime);
     applyAutoCapturePacket(slotId, packetType, payload);
     scheduleStateBroadcast(150);
     return;
@@ -2501,11 +2858,13 @@ function evaluateSlotScoutForUi(params = {}) {
 // Saving or resetting a different game URL recreates every open view so the preload gets
 // the matching origin; hibernated slots simply use the new URL on their next start.
 function restartSlotViewsForGameUrl(gameUrl) {
+  staggeredStarter.cancel();
   sharedCatalog.speciesMap.clear();
   sharedCatalog.version = null;
   sharedCatalog.revision++;
   sharedItemCatalog.items = [];
   sharedItemCatalog.revision++;
+  welcomeInterner.clear();
   clearCombatMemo();
   const isOfficial = isOfficialPokeIdleUrl(gameUrl);
   for (const slotId of ACCOUNT_IDS) {
@@ -2515,6 +2874,8 @@ function restartSlotViewsForGameUrl(gameUrl) {
       cancelAutoCaptureDispatch(runtime);
     }
     if (runtime.view && !runtime.view.webContents.isDestroyed()) {
+      cancelHiddenTrim(runtime);
+      runtime.lastLayout = null;
       resetSlotGameSession(runtime);
       clearSlotRecovery(runtime, { resetAttempts: true });
       if (runtime.attached && mainWindow && !mainWindow.isDestroyed()) {
@@ -2525,6 +2886,8 @@ function restartSlotViewsForGameUrl(gameUrl) {
       runtime.view.webContents.close();
       runtime.view = null;
       runtime.attached = false;
+      runtime.authPopupCount = 0;
+      runtime.authPopupOpen = false;
       runtime.status = 'loading';
       scoutWorker.forgetWorld(slotId);
       ensureSlotViewStarted(slotId);
@@ -2566,8 +2929,12 @@ function registerIpcHandlers() {
     });
   };
 
-  ipcMain.handle('game:needs-catalog', (event) => {
+  ipcMain.handle('game:needs-catalog', (event, pageVersion) => {
     if (!fromAnySlot(event)) throw new Error('Refused game:needs-catalog from an unexpected renderer.');
+    const reqVersion = typeof pageVersion === 'string' ? pageVersion.trim() : '';
+    if (reqVersion && reqVersion !== 'live' && sharedCatalog.version && sharedCatalog.version !== reqVersion) {
+      return { species: true, items: true };
+    }
     const hasRevive = sharedItemCatalog.items.some((item) => Number(item.id) === 205 || item.category === 'revive');
     return { species: sharedCatalog.speciesMap.size === 0, items: sharedItemCatalog.items.length === 0 || !hasRevive };
   });
@@ -2593,10 +2960,21 @@ function registerIpcHandlers() {
       runtime.autoRestock.lastPlanInputs = null;
       runtime.autoRestock.lastAttemptSignature = null;
       runtime.autoRestock.lastWarning = null;
-      if (runtime.player) applyAutoRestock(slotId, runtime);
+      if (runtime.player) void applyAutoRestock(slotId, runtime);
       if (runtime.autoSwitchXp.enabled) {
         runtime.autoSwitchXp.scoutSignature = null;
-        applyAutoSwitchXp(slotId, runtime);
+        void applyAutoSwitchXp(slotId, runtime);
+      }
+    }
+    if (sharedCatalog.speciesMap.size > 0) {
+      try {
+        saveCatalogCache(CATALOG_CACHE_PATH, {
+          version: sharedCatalog.version || 'live',
+          species: [...sharedCatalog.speciesMap.values()],
+          items: sharedItemCatalog.items,
+        });
+      } catch (error) {
+        console.warn('[Catalog Cache] Failed to save item catalog cache:', error);
       }
     }
     if (sessionSummaryChanged) scheduleStateBroadcast(80);
@@ -2614,11 +2992,20 @@ function registerIpcHandlers() {
         sharedCatalog.speciesMap.set(Number(sp.pokeId), sp);
       }
     }
+    try {
+      saveCatalogCache(CATALOG_CACHE_PATH, {
+        version: sharedCatalog.version,
+        species: [...sharedCatalog.speciesMap.values()],
+        items: sharedItemCatalog.items,
+      });
+    } catch (error) {
+      console.warn('[Catalog Cache] Failed to save catalog cache:', error);
+    }
     for (const [slotId, runtime] of slots) {
       invalidateAutoRestockScoutCache(runtime);
       if (runtime.autoSwitchXp.enabled) {
         runtime.autoSwitchXp.scoutSignature = null;
-        applyAutoSwitchXp(slotId, runtime);
+        void applyAutoSwitchXp(slotId, runtime);
       }
     }
     scheduleStateBroadcast(80);
@@ -2781,7 +3168,7 @@ function registerIpcHandlers() {
     }
     return applyAutoBattlePass(slotId, runtime);
   });
-  handleShellIpc('client:set-auto-restock', (_event, { slotId, kind, enabled } = {}) => {
+  handleShellIpc('client:set-auto-restock', async (_event, { slotId, kind, enabled } = {}) => {
     if (!ACCOUNT_IDS.includes(slotId)) {
       throw new Error(`Unknown account slot: ${slotId}`);
     }
@@ -2801,10 +3188,10 @@ function registerIpcHandlers() {
     state.enabled[kind] = enabled;
     invalidateAutoRestockScoutCache(runtime);
     cancelAutoRestockActions(runtime);
-    const result = applyAutoRestock(slotId, runtime);
+    const result = await applyAutoRestock(slotId, runtime);
     return { ...result, enabled: state.enabled[kind] };
   });
-  handleShellIpc('client:set-auto-restock-options', (_event, { slotId, options } = {}) => {
+  handleShellIpc('client:set-auto-restock-options', async (_event, { slotId, options } = {}) => {
     if (!ACCOUNT_IDS.includes(slotId)) {
       throw new Error(`Unknown account slot: ${slotId}`);
     }
@@ -2828,38 +3215,12 @@ function registerIpcHandlers() {
     );
     invalidateAutoRestockScoutCache(runtime);
     cancelAutoRestockActions(runtime);
-    const result = applyAutoRestock(slotId, runtime);
+    const result = await applyAutoRestock(slotId, runtime);
     return { ...result, enabled };
   });
 
   handleShellIpc('client:set-view-mode', (_event, mode) => {
-    const allowed = new Set(['dashboard', 'grid', 'automation', 'streams', 'settings', ...ACCOUNT_IDS]);
-    if (!allowed.has(mode)) {
-      throw new Error(`Unsupported view mode: ${mode}`);
-    }
-    // Leaving the stream viewer closes it (and reloads signed-out players).
-    if (viewMode === 'stream') {
-      if (attachedStreamViewer && mainWindow && !mainWindow.isDestroyed()) {
-        try { mainWindow.contentView.removeChildView(attachedStreamViewer); } catch {}
-        attachedStreamViewer = null;
-        attachedStreamViewerBoundsKey = null;
-      }
-      streamFarm?.closeViewer();
-    }
-    viewMode = mode;
-    if (ACCOUNT_IDS.includes(mode)) {
-      activeSlot = mode;
-      ensureSlotViewStarted(mode);
-    } else if (mode === 'grid') {
-      const anyRunning = ACCOUNT_IDS.some((id) => {
-        const rt = slots.get(id);
-        return rt.view && !rt.view.webContents.isDestroyed();
-      });
-      if (!anyRunning) {
-        ensureSlotViewStarted('main');
-      }
-    }
-    syncViewsLayout();
+    setViewModeInternal(mode);
     return buildPublicState();
   });
 
@@ -2902,7 +3263,7 @@ function registerIpcHandlers() {
         runtime.view.webContents.setAudioMuted(runtime.muted);
       }
       const saved = configStore.get();
-      configStore.update({
+      updateConfigWithRevision({
         mutedBySlot: { ...saved.mutedBySlot, [slotId]: runtime.muted },
       });
     } else if (action === 'clear-cache') {
@@ -2916,14 +3277,13 @@ function registerIpcHandlers() {
   });
 
   handleShellIpc('client:start-all-slots', () => {
-    for (const slotId of ACCOUNT_IDS) {
-      ensureSlotViewStarted(slotId, true);
-    }
+    staggeredStarter.startAll(activeSlot);
     syncViewsLayout();
     return buildPublicState();
   });
 
   handleShellIpc('client:hibernate-farm-slots', () => {
+    staggeredStarter.cancel();
     for (const slotId of ACCOUNT_IDS) {
       if (slotId !== 'main') {
         hibernateSlot(slotId);
@@ -2939,20 +3299,28 @@ function registerIpcHandlers() {
 
   handleShellIpc('client:save-config', (_event, partialConfig) => {
     const previous = configStore.get();
-    const updated = configStore.update(partialConfig);
+    const updated = updateConfigWithRevision(partialConfig);
     if (updated.gameUrl !== previous.gameUrl) restartSlotViewsForGameUrl(updated.gameUrl);
+    if (updated.theme !== previous.theme) {
+      applyThemeToChrome(mainWindow, getAllActiveViews(), updated.theme);
+    }
     syncSlotMuteDefaults(updated);
-    applyFpsAndThrottlePolicy();
+    syncPerformancePolicies(updated);
+    memoryMonitor.syncBackgroundPoll(updated);
     scheduleStateBroadcast(40);
     return buildPublicState();
   });
 
   handleShellIpc('client:reset-config', () => {
     const previous = configStore.get();
-    const updated = configStore.reset();
+    const updated = resetConfigWithRevision();
     if (updated.gameUrl !== previous.gameUrl) restartSlotViewsForGameUrl(updated.gameUrl);
+    if (updated.theme !== previous.theme) {
+      applyThemeToChrome(mainWindow, getAllActiveViews(), updated.theme);
+    }
     syncSlotMuteDefaults(updated);
-    applyFpsAndThrottlePolicy();
+    syncPerformancePolicies(updated);
+    memoryMonitor.syncBackgroundPoll(updated);
     scheduleStateBroadcast(40);
     return buildPublicState();
   });
@@ -3019,6 +3387,138 @@ function registerIpcHandlers() {
     syncViewsLayout();
     return buildPublicState();
   });
+
+  handleShellIpc('client:get-diagnostics', () => {
+    const diag = memoryMonitor.getDiagnostics();
+    memorySnapshot = {
+      totalMB: diag.totalMB,
+      sharedMB: diag.sharedMB,
+      slotsMB: diag.slotsMB,
+      streamsMB: diag.streamsMB,
+      bySlot: diag.bySlot,
+      byStream: diag.byStream,
+      history: memoryMonitor.getHistory(),
+    };
+    memorySnapshotAt = Date.now();
+    memoryMonitor?.evaluatePolicies?.(diag);
+    if (typeof updateTrayStatus === 'function') updateTrayStatus();
+    return {
+      ...diag,
+      processes: diag.processes.map((proc) => ({ ...proc, cpuPercent: proc.cpuPct })),
+      history: memorySnapshot.history,
+      version: pkg.version,
+      platform: process.platform,
+      arch: process.arch,
+      memory: memorySnapshot,
+      slots: Object.fromEntries(ACCOUNT_IDS.map((id) => {
+        const rt = slots.get(id);
+        return [id, {
+          status: rt?.status || 'hibernated',
+          connected: Boolean(rt?.welcome && rt?.player),
+          pid: rt?.pid || null,
+          memoryMB: diag.bySlot?.[id] ?? 0,
+        }];
+      })),
+    };
+  });
+  handleShellIpc('client:get-storage-usage', () => memoryMonitor.getStorageUsage(APP_DATA_DIR, ACCOUNT_IDS));
+  handleShellIpc('client:trim-memory', async () => {
+    const cfg = configStore.peek ? configStore.peek() : configStore.get();
+    const cdpPressure = getProfileDefaults(resolveProfileName(cfg)).cdpPressure;
+    const result = await memoryMonitor.trimMemory({ cdpPressure });
+    return { ok: true, ...result };
+  });
+  handleShellIpc('client:clear-all-caches', async () => {
+    const clearedSlots = [];
+    for (const slotId of ACCOUNT_IDS) {
+      const slotSession = session.fromPartition(partitionNameForSlot(slotId));
+      await slotSession.clearCache();
+      clearedSlots.push(slotId);
+    }
+    return { ok: true, clearedSlots, cleared: clearedSlots };
+  });
+  handleShellIpc('client:capture-stage-frame', async () => {
+    const stage = normalizeRect(stageBounds);
+    if (!stage) return null;
+    const visibleEntries = [];
+    for (const [slotId, runtime] of slots.entries()) {
+      if (
+        runtime?.view &&
+        !runtime.view.webContents?.isDestroyed?.() &&
+        runtime.lastLayout?.visible &&
+        runtime.lastLayout?.bounds
+      ) {
+        const b = runtime.lastLayout.bounds;
+        visibleEntries.push({
+          slotId,
+          view: runtime.view,
+          bounds: {
+            x: Math.max(0, b.x - stage.x),
+            y: Math.max(0, b.y - stage.y),
+            width: b.width,
+            height: b.height,
+          },
+        });
+      }
+    }
+    if (visibleEntries.length === 0) return null;
+    const frame = await captureStageFrame(mainWindow, visibleEntries, { maxWidth: 960, timeoutMs: 150 });
+    if (!frame) return null;
+    frame.width = stage.width;
+    frame.height = stage.height;
+    return frame;
+  });
+  handleShellIpc('client:set-grid-layout', (_event, payload = {}) => {
+    const patch = {};
+    if (payload && typeof payload === 'object') {
+      const nextGridLayout = payload.gridLayout !== undefined ? payload.gridLayout : payload.layout;
+      const nextFocusSlot = payload.gridFocusSlot !== undefined ? payload.gridFocusSlot : payload.focusSlot;
+      const nextPairSlots = payload.gridPairSlots !== undefined ? payload.gridPairSlots : payload.pairSlots;
+      if (nextGridLayout !== undefined) patch.gridLayout = nextGridLayout;
+      if (nextFocusSlot !== undefined) patch.gridFocusSlot = nextFocusSlot;
+      if (nextPairSlots !== undefined) patch.gridPairSlots = nextPairSlots;
+    }
+    if (Object.keys(patch).length > 0) {
+      updateConfigWithRevision(patch);
+      syncViewsLayout();
+      scheduleStateBroadcast(40);
+    }
+    return buildPublicState();
+  });
+  handleShellIpc('client:set-theme-overlay', (_event, theme) => {
+    const resolvedTheme = typeof theme === 'string' && theme.trim()
+      ? theme.trim()
+      : (configStore.peek ? configStore.peek() : configStore.get()).theme;
+    applyThemeToChrome(mainWindow, getAllActiveViews(), resolvedTheme);
+    return {
+      ok: true,
+      theme: resolvedTheme,
+    };
+  });
+  handleShellIpc('client:check-for-updates', () => {
+    if (!updateController) {
+      return {
+        status: 'unsupported',
+        version: null,
+        percent: null,
+        error: null,
+        manualOnly: process.platform === 'darwin',
+      };
+    }
+    return updateController.checkNow();
+  });
+  handleShellIpc('client:install-update', () => {
+    if (!updateController || updateController.getState().status !== 'downloaded') {
+      return { ok: false, reason: 'not-ready' };
+    }
+    quitLifecycle.markQuitting();
+    const ok = updateController.installNow();
+    if (!ok) {
+      quitLifecycle.reset();
+      return { ok: false, reason: 'not-ready' };
+    }
+    return { ok: true };
+  });
 }
 
 function resolveSafeWindowBounds(savedBounds = {}) {
@@ -3045,272 +3545,6 @@ function resolveSafeWindowBounds(savedBounds = {}) {
   return { width, height };
 }
 
-async function runSmokeVerification() {
-  const rendererErrors = [];
-  mainWindow.webContents.on('console-message', ({ level, message }) => {
-    if (level === 'error') rendererErrors.push(message);
-  });
-  mainWindow.webContents.on('render-process-gone', (_event, details) => {
-    rendererErrors.push(`render-process-gone:${details?.reason || 'unknown'}`);
-  });
-
-  try {
-    // Seed a synthetic species catalog + live game telemetry into 'main' slot for full Route Scout + Bounty E2E check
-    sharedCatalog.version = 'smoke-test';
-    sharedCatalog.revision += 1;
-    sharedCatalog.speciesMap.clear();
-    sharedCatalog.speciesMap.set(6, {
-      pokeId: 6,
-      name: 'Charizard',
-      looktype: 106,
-      type1: 'FIRE',
-      type2: 'FLYING',
-      baseHp: 78,
-      baseAtk: 84,
-      baseDef: 78,
-      baseSpAtk: 109,
-      baseSpDef: 85,
-      baseSpeed: 100,
-      priceNpc: 12000,
-      huntLevel: 100,
-      evolveLevel: 0,
-      evolvesToId: 0,
-      catchTier: 100,
-      attacks: [
-        { name: 'Flamethrower', type: 'FIRE', category: 'SPECIAL', power: 90, cooldownMs: 12000, learnLevel: 1 },
-      ],
-    });
-    sharedCatalog.speciesMap.set(3, {
-      pokeId: 3,
-      name: 'Venusaur',
-      looktype: 103,
-      type1: 'GRASS',
-      type2: 'POISON',
-      baseHp: 80,
-      baseAtk: 82,
-      baseDef: 83,
-      baseSpAtk: 100,
-      baseSpDef: 100,
-      baseSpeed: 80,
-      priceNpc: 10000,
-      huntLevel: 80,
-      evolveLevel: 0,
-      evolvesToId: 0,
-      catchTier: 100,
-      attacks: [
-        { name: 'Vine Whip', type: 'GRASS', category: 'PHYSICAL', power: 45, cooldownMs: 10000, learnLevel: 1 },
-      ],
-    });
-
-    const mainRt = slots.get('main');
-    mainRt.status = 'running';
-    const todayKey = resolveCycleDateKey();
-    handleGamePacket({
-      slotId: 'main',
-      packetType: 'welcome',
-      payload: {
-        hunts: [
-          { slug: 'viridian_grove', nome: 'Viridian Grove', area: 'kanto', nivel: 80, especies: [{ pokeId: 3, pontos: 10 }] },
-        ],
-        tabelaTipos: { FIRE: { GRASS: 2 }, GRASS: { FIRE: 0.5 } },
-        ampliacaoHunt: 1.5,
-        multHpSelvagem: 5,
-        multDanoSelvagem: 1.8,
-        catalogoBolas: [{ id: 1, nome: 'Ultra Ball', catchRate: 2, priceGold: 10, compravel: true }],
-        estado: {
-          level: 150,
-          xp: 1000,
-          xpProximo: 2000,
-          activeId: 'pk-char',
-          pokemons: [
-            {
-              id: 'pk-char',
-              speciesId: 6,
-              nome: 'Charizard',
-              level: 150,
-              xp: 500,
-              xpProximo: 900,
-              potencia: 2,
-              quality: 1.125,
-              ivs: { hp: 32, atk: 32, def: 32, spAtk: 32, spDef: 32, speed: 32 },
-              stats: { hp: 450, atk: 500, def: 420, spAtk: 820, spDef: 440, speed: 480 },
-            },
-          ],
-          automation: {
-            prey: {
-              dia: todayKey,
-              cartelas: [{ lista: [3], pk: 3, bonus: 'dano', est: 4, n: [1, 0, 0] }, null],
-            },
-          },
-        },
-      },
-    });
-    handleGamePacket({
-      slotId: 'main',
-      packetType: 'campo.init',
-      payload: { slug: 'viridian_grove', mapa: 'kanto_forest_1', mobs: [] },
-    });
-    handleGamePacket({
-      slotId: 'main',
-      packetType: 'batalha',
-      payload: {
-        ev: [
-          { k: 'morte', quem: 'selvagem', xpTreinador: 120, xpPokemon: 80, ouro: 25 },
-          { k: 'capturado', pokemon: { speciesId: 25 } },
-          { k: 'bola', ballId: 1 },
-        ],
-      },
-    });
-
-    const report = await mainWindow.webContents.executeJavaScript(`(async () => {
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-      for (let i = 0; i < 40; i += 1) {
-        if (document.querySelectorAll('#dashboard-accounts .account-card').length === 4) break;
-        await wait(50);
-      }
-      for (let i = 0; i < 20; i += 1) {
-        if (document.querySelectorAll('[data-card-slot="main"] .session-metric').length === 5) break;
-        await wait(50);
-      }
-      const state = await window.pokeidleClient.getState();
-      const cardCount = document.querySelectorAll('#dashboard-accounts .account-card').length;
-      const sessionMetricCount = document.querySelectorAll('[data-card-slot="main"] .session-metric').length;
-      const sessionSummary = state?.slots?.main?.sessionSummary;
-      const langSelect = document.getElementById('language');
-      const langOptions = langSelect?.options?.length || 0;
-      const brandText = document.querySelector('.brand-title')?.textContent?.trim() || '';
-
-      // Open Route Scout drawer and verify live route cards + Bounty Board tab render
-      document.getElementById('toggle-scout-drawer')?.click();
-      for (let i = 0; i < 30; i += 1) {
-        if (document.querySelector('.scout-featured-card')) break;
-        await wait(50);
-      }
-      const scoutDrawerOpen = !document.getElementById('scout-drawer')?.hidden;
-      const featuredRouteTitle = document.querySelector('.scout-featured-card .scout-featured-route-title')?.textContent?.trim() || '';
-      const routeCards = document.querySelectorAll('.scout-route-list .scout-route-card').length;
-      const routeEmblems = document.querySelectorAll('.scout-route-list .route-emblem svg path').length;
-      const featuredEmblem = Boolean(document.querySelector('.scout-featured-card .route-emblem svg path'));
-
-      // Switch to Bounties tab
-      document.querySelector('[data-scout-mode="bounties"]')?.click();
-      for (let i = 0; i < 20; i += 1) {
-        if (document.querySelector('.bounty-candidate strong')) break;
-        await wait(50);
-      }
-      const bountySlotsRendered = document.querySelectorAll('.bounty-slot-card').length;
-      const bountyCandidate = document.querySelector('.bounty-candidate strong')?.textContent;
-
-      // Switch locale to pt-BR and back to en
-      langSelect.value = 'pt-BR';
-      langSelect.dispatchEvent(new Event('change'));
-      await wait(100);
-      const ptSettingsLabel = document.querySelector('[data-view="settings"] .nav-label')?.textContent?.trim() || '';
-      langSelect.value = 'en';
-      langSelect.dispatchEvent(new Event('change'));
-      await wait(80);
-
-      // Verify Automation and Settings navigation
-      document.querySelector('[data-view="automation"]')?.click();
-      await wait(60);
-      const automationVisible = !document.getElementById('automation-panel')?.hidden;
-      const automationActive = document.querySelector('[data-view="automation"]')?.getAttribute('aria-current') === 'page';
-      const automationOptionCount = document.querySelectorAll('#automation-panel [data-automation-option]').length;
-      const automationAccountCount = document.querySelectorAll('#automation-account option').length;
-      const autoSwitchOption = document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]');
-      const automationAccountSelect = document.getElementById('automation-account');
-      autoSwitchOption?.click();
-      await wait(80);
-      if (automationAccountSelect) {
-        automationAccountSelect.value = 'farm-1';
-        automationAccountSelect.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-      const farmSwitchOption = document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]');
-      const farmSwitchIsolated = farmSwitchOption?.checked === false;
-      if (automationAccountSelect) {
-        automationAccountSelect.value = 'main';
-        automationAccountSelect.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-      const accountPreferencesIsolated = farmSwitchIsolated &&
-        document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]')?.checked === true;
-
-      document.querySelector('[data-view="settings"]')?.click();
-      await wait(60);
-      const settingsVisible = !document.getElementById('settings-panel')?.hidden;
-
-      document.querySelector('[data-view="streams"]')?.click();
-      await wait(80);
-      const streamsVisible = !document.getElementById('streams-panel')?.hidden;
-      const streamCards = document.querySelectorAll('#stream-accounts .stream-account').length;
-      const streamPlatforms = document.querySelectorAll('#stream-accounts [data-stream-platform]').length;
-      document.querySelector('[data-view="settings"]')?.click();
-      await wait(40);
-
-      return {
-        ok: Boolean(
-          state &&
-          cardCount === 4 &&
-          sessionMetricCount === 5 &&
-          sessionSummary?.trainerXp === 120 &&
-          sessionSummary?.pokemonXp === 80 &&
-          sessionSummary?.netProfit === 15 &&
-          sessionSummary?.defeats === 1 &&
-          sessionSummary?.captures === 1 &&
-          langOptions >= 3 &&
-          scoutDrawerOpen &&
-          featuredRouteTitle.includes('Viridian Grove') &&
-          routeCards === 1 &&
-          routeEmblems === routeCards && featuredEmblem &&
-          bountySlotsRendered === 2 && bountyCandidate === 'Venusaur' &&
-          ptSettingsLabel === 'Configurações' &&
-          automationVisible &&
-          automationActive &&
-          automationOptionCount === 9 &&
-          automationAccountCount === 4 &&
-          accountPreferencesIsolated &&
-          settingsVisible &&
-          streamsVisible && streamCards === 4 && streamPlatforms === 8
-        ),
-        version: state?.version,
-        cardCount,
-        sessionMetricCount,
-        sessionSummary,
-        langOptions,
-        brandText,
-        scoutDrawerOpen,
-        featuredRouteTitle,
-        routeCards,
-        routeEmblems,
-        featuredEmblem,
-        bountySlotsRendered,
-        bountyCandidate,
-        ptSettingsLabel,
-        automationVisible,
-        automationActive,
-        automationOptionCount,
-        automationAccountCount,
-        accountPreferencesIsolated,
-        settingsVisible,
-        streamsVisible,
-        streamCards,
-        streamPlatforms,
-      };
-    })()`);
-    report.rendererErrors = rendererErrors;
-    report.dashboardVisible = mainWindow.isVisible();
-    report.windowTitle = mainWindow.getTitle();
-    report.ok &&= report.dashboardVisible && report.windowTitle === pkg.productName &&
-      report.brandText === 'Field Station' && rendererErrors.length === 0;
-    process.stdout.write(`SMOKE_REPORT:${JSON.stringify(report)}\n`);
-    process.exitCode = report && report.ok ? 0 : 1;
-  } catch (err) {
-    process.stderr.write(`SMOKE_ERROR:${err?.stack || err}\n`);
-    process.exitCode = 1;
-  } finally {
-    app.quit();
-  }
-}
-
 function showDashboardWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -3321,57 +3555,70 @@ function showDashboardWindow() {
 function createMainWindow() {
   const cfg = configStore.get();
   const safeBounds = resolveSafeWindowBounds(cfg.windowBounds);
+  lastSentConfigRevision = 0;
 
-  mainWindow = new BrowserWindow({
-    ...safeBounds,
-    minWidth: 960,
-    minHeight: 620,
-    show: false,
+  const chromeOptions = buildWindowChromeOptions({
+    platform: process.platform,
+    theme: cfg.theme,
+    safeBounds,
+    preloadPath: path.join(__dirname, 'shell-preload.js'),
+    appIconPath: STATION_ICON,
     title: pkg.productName,
-    backgroundColor: '#10191e',
-    autoHideMenuBar: true,
-    icon: STATION_ICON,
-    webPreferences: {
-      preload: path.join(__dirname, 'shell-preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      spellcheck: false,
-    },
   });
+  mainWindow = new BrowserWindow(chromeOptions);
+  // Shell keyboard shortcuts (including Mod+R blocking and editable-input guards) are
+  // handled directly by modules/shortcuts.js; only slot WebContentsViews forward via IPC.
 
   const persistBounds = () => {
     if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isMaximized()) return;
     clearTimeout(boundsSaveTimer);
     boundsSaveTimer = setTimeout(() => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
+      boundsSaveTimer = null;
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized() || mainWindow.isMaximized()) return;
       try {
-        configStore.update({ windowBounds: mainWindow.getBounds() });
+        updateConfigWithRevision({ windowBounds: mainWindow.getBounds() });
       } catch {}
     }, 500);
   };
 
   const onPresentabilityChange = () => {
-    applyFpsAndThrottlePolicy();
+    syncPerformancePolicies();
+    memoryMonitor.syncBackgroundPoll();
     flushDeferredStateBroadcast();
   };
   const onVisibilityHide = () => {
-    applyFpsAndThrottlePolicy();
+    syncPerformancePolicies();
+    memoryMonitor.syncBackgroundPoll();
   };
   mainWindow.on('resize', persistBounds);
   mainWindow.on('move', persistBounds);
-  mainWindow.on('minimize', onVisibilityHide);
+  mainWindow.on('focus', onPresentabilityChange);
+  mainWindow.on('blur', onVisibilityHide);
+  mainWindow.on('minimize', () => {
+    onVisibilityHide();
+    const cfgNow = configStore.peek ? configStore.peek() : configStore.get();
+    if (cfgNow.minimizeToTray && !IS_SMOKE_TEST && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.hide();
+    }
+  });
   mainWindow.on('hide', onVisibilityHide);
   mainWindow.on('restore', onPresentabilityChange);
   mainWindow.on('show', onPresentabilityChange);
-  mainWindow.on('close', () => {
+  mainWindow.on('close', (event) => {
+    const cfgNow = configStore.peek ? configStore.peek() : configStore.get();
+    if (quitLifecycle.shouldHideOnClose({ closeToTray: cfgNow.closeToTray, isSmokeTest: IS_SMOKE_TEST })) {
+      event.preventDefault();
+      mainWindow.hide();
+      onVisibilityHide();
+      return;
+    }
     // Save a pending (debounced) window position before the window goes away.
     if (!boundsSaveTimer) return;
     clearTimeout(boundsSaveTimer);
     boundsSaveTimer = null;
     if (mainWindow.isMinimized() || mainWindow.isMaximized()) return;
     try {
-      configStore.update({ windowBounds: mainWindow.getBounds() });
+      updateConfigWithRevision({ windowBounds: mainWindow.getBounds() });
     } catch {}
   });
   mainWindow.on('closed', () => {
@@ -3383,6 +3630,8 @@ function createMainWindow() {
     if (viewMode === 'stream') viewMode = 'streams';
     clearTimeout(statePushTimer);
     statePushTimer = null;
+    staggeredStarter.cancel();
+    memoryMonitor.stopBackgroundPoll();
     // The stream farm's hidden players are windows too: stop them so the app can quit (and
     // so a window re-created on macOS 'activate' starts cleanly).
     if (process.platform === 'darwin') streamFarm?.pause();
@@ -3403,14 +3652,25 @@ function createMainWindow() {
   mainWindow.webContents.on('will-navigate', (event) => {
     event.preventDefault();
   });
+  mainWindow.webContents.on('did-finish-load', () => {
+    lastSentConfigRevision = 0;
+  });
 
   mainWindow.webContents.once('did-finish-load', () => {
     showDashboardWindow();
     streamFarm?.resume();
     if (IS_SMOKE_TEST) {
-      void runSmokeVerification();
+      void runSmokeVerification({
+        app,
+        mainWindow,
+        sharedCatalog,
+        slots,
+        resolveCycleDateKey,
+        handleGamePacket,
+        pkg,
+      });
     } else if (cfg.autoStartAll) {
-      for (const slotId of ACCOUNT_IDS) ensureSlotViewStarted(slotId);
+      staggeredStarter.startAll(activeSlot);
       scheduleStateBroadcast(100);
     }
   });
@@ -3452,12 +3712,26 @@ if (!gotSingleInstanceLock) {
     }
   });
 
-  app.commandLine?.appendSwitch?.('disk-cache-size', String(64 * 1024 * 1024));
-  app.commandLine?.appendSwitch?.('media-cache-size', String(24 * 1024 * 1024));
-
   app.whenReady().then(() => {
     if (process.platform === 'darwin') app.dock?.setIcon(STATION_ICON);
     initSlots();
+    if (!IS_SMOKE_TEST) {
+      const cachedCatalog = loadCatalogCache(CATALOG_CACHE_PATH);
+      if (cachedCatalog) {
+        sharedCatalog.version = cachedCatalog.version;
+        sharedCatalog.revision += 1;
+        sharedCatalog.speciesMap.clear();
+        for (const sp of cachedCatalog.species) {
+          if (sp && Number.isFinite(Number(sp.pokeId))) {
+            sharedCatalog.speciesMap.set(Number(sp.pokeId), sp);
+          }
+        }
+        if (Array.isArray(cachedCatalog.items) && cachedCatalog.items.length > 0) {
+          sharedItemCatalog.items = cachedCatalog.items;
+          sharedItemCatalog.revision += 1;
+        }
+      }
+    }
     registerIpcHandlers();
     streamFarm = createStreamFarm({
       BrowserWindow,
@@ -3466,27 +3740,113 @@ if (!gotSingleInstanceLock) {
       prepareSession: prepareSlotSessionForStreams,
       getPlayer: (slotId) => slots.get(slotId)?.player ?? null,
       getConfig: () => (configStore.peek ? configStore.peek() : configStore.get()).streamFarm,
-      updateConfig: (streamFarmConfig) => configStore.update({ streamFarm: streamFarmConfig }),
+      updateConfig: (streamFarmConfig) => updateConfigWithRevision({ streamFarm: streamFarmConfig }),
       isAllowed: () => isOfficialPokeIdleUrl((configStore.peek ? configStore.peek() : configStore.get()).gameUrl),
       isSlotHibernated: (slotId) => slots.get(slotId)?.status === 'hibernated',
-      onChange: () => scheduleStateBroadcast(400),
+      onChange: () => {
+        checkStreamAlertNotifications();
+        scheduleStateBroadcast(400);
+      },
       openExternal: (url) => shell.openExternal(url).catch(() => {}),
       dataDir: APP_DATA_DIR,
       logger: console,
     });
     if (!IS_SMOKE_TEST) streamFarm.start();
+    if (!IS_SMOKE_TEST) {
+      trayController = createTrayController({
+        Tray,
+        Menu,
+        nativeImage,
+        iconPngPath: STATION_ICON,
+        iconIcoPath: path.join(__dirname, '..', 'field-station', 'art', 'icons', 'station.ico'),
+        platform: process.platform,
+        onToggleWindow: () => {
+          if (!mainWindow || mainWindow.isDestroyed()) {
+            createMainWindow();
+            return;
+          }
+          if (mainWindow.isVisible() && !mainWindow.isMinimized()) {
+            mainWindow.hide();
+            syncPerformancePolicies();
+            memoryMonitor.syncBackgroundPoll();
+          } else {
+            showDashboardWindow();
+          }
+        },
+        onNavigate: (targetView) => {
+          if (!mainWindow || mainWindow.isDestroyed()) {
+            createMainWindow();
+          }
+          showDashboardWindow();
+          setViewModeInternal(targetView);
+          scheduleStateBroadcast(20);
+        },
+        onStartAll: () => {
+          staggeredStarter.startAll(activeSlot);
+          syncViewsLayout();
+          scheduleStateBroadcast(40);
+        },
+        onHibernateFarms: () => {
+          staggeredStarter.cancel();
+          for (const slotId of ACCOUNT_IDS) {
+            if (slotId !== 'main') hibernateSlot(slotId);
+          }
+          if (!['dashboard', 'automation', 'streams', 'stream', 'settings', 'grid'].includes(viewMode)) {
+            viewMode = 'main';
+            activeSlot = 'main';
+          }
+          syncViewsLayout();
+          scheduleStateBroadcast(40);
+        },
+        onTrimRam: () => {
+          const cfg = configStore.peek ? configStore.peek() : configStore.get();
+          const cdpPressure = getProfileDefaults(resolveProfileName(cfg)).cdpPressure;
+          void memoryMonitor.trimMemory({ cdpPressure });
+        },
+        onQuit: () => {
+          quitLifecycle.markQuitting();
+          app.quit();
+        },
+      });
+      updateTrayStatus();
+    }
     createMainWindow();
-    if (!IS_SMOKE_TEST) startAutoUpdate(app, autoUpdater);
+    if (!IS_SMOKE_TEST) {
+      updateController = createAutoUpdater({
+        app,
+        updater: autoUpdater,
+        logger: console,
+        platform: process.platform,
+        autoCheck: true,
+        onStatus: (status) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('client:update-status', status);
+          }
+          scheduleStateBroadcast(50);
+          if (status.status === 'downloaded') {
+            notificationManager.notify({
+              category: 'updateReady',
+              title: 'Update ready to install',
+              body: status.version ? `Version ${status.version} has been downloaded.` : 'Restart to apply the update.',
+              viewMode: 'settings',
+              icon: STATION_ICON,
+            });
+          }
+        },
+      });
+    }
+    memoryMonitor.syncBackgroundPoll();
 
     // Periodic memory monitor update: 5s on memory-displaying views, 20s elsewhere.
     let memoryTickCount = 0;
-    setInterval(() => {
+    memoryTickTimer = setInterval(() => {
       if (!isMainWindowPresentable()) return;
       memoryTickCount += 1;
       if (viewMode === 'dashboard' || viewMode === 'streams' || memoryTickCount % 4 === 0) {
         scheduleStateBroadcast(50);
       }
-    }, 5000).unref();
+    }, 5000);
+    memoryTickTimer.unref();
 
     app.on('activate', () => {
       if (!mainWindow || mainWindow.isDestroyed()) {
@@ -3498,6 +3858,17 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on('before-quit', () => {
+    quitLifecycle.markQuitting();
+    staggeredStarter.cancel();
+    if (memoryTickTimer) {
+      clearInterval(memoryTickTimer);
+      memoryTickTimer = null;
+    }
+    memoryMonitor?.stopBackgroundPoll();
+    trayController?.destroy();
+    trayController = null;
+    updateController?.dispose();
+    updateController = null;
     streamFarm?.dispose();
     for (const runtime of slots.values()) {
       runtime.telemetry.finalizeVisit(computeSlotExtraSpawns(runtime));

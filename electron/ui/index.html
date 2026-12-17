@@ -8,6 +8,14 @@
   <link rel="icon" type="image/png" href="assets/station.png">
   <link rel="stylesheet" href="styles.css">
   <script defer src="icons.js"></script>
+  <script defer src="modules/format.js"></script>
+  <script defer src="modules/motion.js"></script>
+  <script defer src="modules/stage-overlay.js"></script>
+  <script defer src="modules/hero-scene.js"></script>
+  <script defer src="modules/sparkline.js"></script>
+  <script defer src="modules/shortcuts.js"></script>
+  <script defer src="modules/command-palette.js"></script>
+  <script defer src="modules/resource-monitor.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -36,6 +44,10 @@
       </nav>
       <div class="rail-footer">
         <button class="nav-tab" id="open-about" type="button" data-i18n-attr="title:station.about"><span data-glyph="info" aria-hidden="true"></span><span data-i18n="station.about">About the client</span></button>
+        <button class="update-pill" id="update-pill" type="button" data-status="idle" hidden>
+          <span data-glyph="download" aria-hidden="true"></span>
+          <span id="update-pill-label"></span>
+        </button>
         <div class="client-build"><span class="build-pixel" aria-hidden="true"></span><span id="client-edition">Field Station</span><span id="client-version"></span></div>
       </div>
     </aside>
@@ -48,6 +60,11 @@
           <button class="icon-btn" id="quick-mute" type="button" data-i18n-attr="aria-label:topbar.mute;title:topbar.mute"><span id="quick-mute-icon" data-glyph="sound" aria-hidden="true"></span></button>
           <button id="quick-hibernate" type="button" data-i18n="topbar.hibernate">Hibernate</button>
         </div>
+        <button class="compact-btn secondary no-drag" id="open-command-palette" type="button" data-i18n-attr="title:palette.openTooltip">
+          <span data-glyph="search" aria-hidden="true"></span>
+          <span data-i18n="palette.trigger">Commands</span>
+          <kbd class="shortcut-pill" id="topbar-palette-kbd"></kbd>
+        </button>
         <label class="language-picker"><span data-glyph="globe" aria-hidden="true"></span><select id="language" aria-label="Language" data-i18n-attr="aria-label:language.label"></select><span data-glyph="chevron" aria-hidden="true"></span></label>
         <button class="scout-toggle" id="toggle-scout-drawer" type="button" aria-expanded="false" aria-controls="scout-drawer" data-i18n-attr="title:topbar.scoutTooltip"><span data-glyph="scout" aria-hidden="true"></span><span data-i18n="scout.title">Route Scout</span></button>
       </div>
@@ -76,7 +93,16 @@
               </article>
               <article class="summary-card ram">
                 <span class="stat-icon" data-glyph="memory" aria-hidden="true"></span>
-                <div><h2 class="micro" data-i18n="dashboard.summaryRam"></h2><strong id="summary-total-ram">—</strong><small id="summary-ram-sub"></small></div>
+                <div>
+                  <h2 class="micro" data-i18n="dashboard.summaryRam"></h2>
+                  <strong id="summary-total-ram">—</strong>
+                  <small id="summary-ram-sub"></small>
+                  <svg id="dashboard-ram-sparkline" class="sparkline-svg" aria-hidden="true"></svg>
+                </div>
+                <div class="card-tools">
+                  <button class="icon-btn" id="dashboard-trim-ram" type="button" data-i18n-attr="aria-label:diagnostics.trimBtn;title:diagnostics.trimBtn"><span data-glyph="zap" aria-hidden="true"></span></button>
+                  <button class="icon-btn" id="open-resource-monitor" type="button" data-i18n-attr="aria-label:diagnostics.openMonitor;title:diagnostics.openMonitor"><span data-glyph="activity" aria-hidden="true"></span></button>
+                </div>
               </article>
               <article class="summary-card performance">
                 <span class="stat-icon" data-glyph="leaf" aria-hidden="true"></span>
@@ -192,21 +218,134 @@
                 <button class="primary-btn" id="save-settings" type="submit" data-i18n="settings.save">Save settings</button>
               </div>
               <div class="settings-layout">
-                <section class="settings-block"><h2><span data-glyph="globe" aria-hidden="true"></span><span data-i18n="settings.urlLabel">Game URL</span></h2>
+                <section class="settings-block settings-block--inline">
+                  <div class="settings-block-head">
+                    <h2><span data-glyph="globe" aria-hidden="true"></span><span data-i18n="settings.urlLabel">Game URL</span></h2>
+                    <p class="field-hint" data-i18n="settings.urlHint"></p>
+                  </div>
                   <label class="field-label"><span class="sr-only" data-i18n="settings.urlLabel">Game URL</span><input id="game-url" type="url" required autocomplete="url" spellcheck="false"></label>
-                  <p class="field-hint" data-i18n="settings.urlHint"></p>
                 </section>
-                <section class="settings-block"><h2><span data-glyph="sessions" aria-hidden="true"></span><span data-i18n="settings.namesHeading">Account display names</span></h2><div class="names-grid" id="settings-account-names"></div></section>
-                <section class="settings-block"><h2><span data-glyph="memory" aria-hidden="true"></span><span data-i18n="settings.perfHeading">Memory and frame rate</span></h2>
+                <section class="settings-block settings-block--wide">
+                  <h2><span data-glyph="sessions" aria-hidden="true"></span><span data-i18n="settings.namesHeading">Account display names</span></h2>
+                  <div class="names-grid" id="settings-account-names"></div>
+                </section>
+                <section class="settings-block settings-block--wide">
+                  <h2><span data-glyph="palette" aria-hidden="true"></span><span data-i18n="settings.appearanceHeading">Appearance &amp; motion</span></h2>
+                  <div class="settings-fields-3">
+                    <label class="field-label"><span data-i18n="settings.themeLabel">Theme</span>
+                      <select id="setting-theme">
+                        <option value="lookout" data-i18n="settings.themeLookout">Field Lookout</option>
+                        <option value="midnight" data-i18n="settings.themeMidnight">Midnight OLED</option>
+                        <option value="pine-contrast" data-i18n="settings.themePineContrast">Pine High Contrast</option>
+                        <option value="amber-dusk" data-i18n="settings.themeAmberDusk">Amber Dusk</option>
+                      </select>
+                    </label>
+                    <label class="field-label"><span data-i18n="settings.motionLabel">Motion &amp; animations</span>
+                      <select id="setting-motion-mode">
+                        <option value="full" data-i18n="settings.motionFull">Full motion</option>
+                        <option value="subtle" data-i18n="settings.motionSubtle">Subtle motion</option>
+                        <option value="off" data-i18n="settings.motionOff">Off (reduced motion)</option>
+                      </select>
+                    </label>
+                    <label class="field-label"><span data-i18n="settings.heroCycleLabel">Lookout sky cycle</span>
+                      <select id="setting-hero-cycle">
+                        <option value="auto" data-i18n="settings.heroAuto">Automatic (clock)</option>
+                        <option value="dawn" data-i18n="settings.heroDawn">Dawn</option>
+                        <option value="day" data-i18n="settings.heroDay">Day</option>
+                        <option value="dusk" data-i18n="settings.heroDusk">Dusk</option>
+                        <option value="night" data-i18n="settings.heroNight">Night</option>
+                        <option value="static" data-i18n="settings.heroStatic">Static (paused)</option>
+                      </select>
+                    </label>
+                  </div>
+                </section>
+                <section class="settings-block">
+                  <h2><span data-glyph="memory" aria-hidden="true"></span><span data-i18n="settings.perfHeading">Memory and frame rate</span></h2>
+                  <label class="field-label"><span data-i18n="settings.perfProfileLabel">Performance profile</span>
+                    <select id="setting-performance-profile">
+                      <option value="performance" data-i18n="settings.perfProfilePerformance">Performance (full speed)</option>
+                      <option value="balanced" data-i18n="settings.perfProfileBalanced">Balanced (recommended)</option>
+                      <option value="ultra-eco" data-i18n="settings.perfProfileUltraEco">Ultra Eco (minimal RAM/CPU)</option>
+                    </select>
+                  </label>
                   <div class="checks-stack">
                     <label class="check-row"><span data-i18n="settings.autoStartAll"></span><input class="switch" id="auto-start-all" type="checkbox"></label>
                     <label class="check-row"><span data-i18n="settings.lowRamMode"></span><input class="switch" id="low-ram-mode" type="checkbox"></label>
                     <label class="check-row"><span data-i18n="settings.muteFarmsByDefault"></span><input class="switch" id="mute-farms-default" type="checkbox"></label>
+                    <label class="check-row"><span class="option-copy"><strong data-i18n="settings.hardwareAccel">Hardware acceleration</strong><small data-i18n="settings.hardwareAccelHint">Requires restarting the client to take effect.</small></span><input class="switch" id="setting-hardware-accel" type="checkbox"></label>
                   </div>
-                  <label class="field-label fps-field"><span data-i18n="settings.farmFpsCap"></span><select id="farm-fps-cap"><option value="10">10 FPS</option><option value="15">15 FPS</option><option value="24">24 FPS</option><option value="30">30 FPS</option><option value="60">60 FPS</option></select></label>
+                  <div class="settings-fields-2">
+                    <label class="field-label fps-field"><span data-i18n="settings.farmFpsCap"></span><select id="farm-fps-cap"><option value="5">5 FPS</option><option value="10">10 FPS</option><option value="15">15 FPS</option><option value="24">24 FPS</option><option value="30">30 FPS</option><option value="60">60 FPS</option></select></label>
+                    <label class="field-label"><span data-i18n="settings.unfocusedFpsCap">Background / unfocused FPS cap</span>
+                      <select id="setting-unfocused-fps">
+                        <option value="0" data-i18n="settings.unfocusedFpsUncapped">Uncapped</option>
+                        <option value="1">1 FPS</option>
+                        <option value="5">5 FPS</option>
+                        <option value="10">10 FPS</option>
+                        <option value="15">15 FPS</option>
+                        <option value="30">30 FPS</option>
+                      </select>
+                    </label>
+                  </div>
                 </section>
-                <section class="settings-block"><h2><span data-glyph="folder" aria-hidden="true"></span><span data-i18n="settings.partitionsHeading">Storage partitions</span></h2>
-                  <p class="field-hint" data-i18n="settings.partitionsHint"></p><div class="partitions-grid" id="settings-partitions"></div>
+                <section class="settings-block settings-block--desktop">
+                  <h2><span data-glyph="bell" aria-hidden="true"></span><span data-i18n="settings.desktopHeading">Desktop, tray &amp; notifications</span></h2>
+                  <div class="checks-stack">
+                    <label class="check-row"><span data-i18n="settings.minimizeToTray">Minimize to system tray</span><input class="switch" id="setting-minimize-to-tray" type="checkbox"></label>
+                    <label class="check-row"><span data-i18n="settings.closeToTray">Keep running in tray when closing window</span><input class="switch" id="setting-close-to-tray" type="checkbox"></label>
+                  </div>
+                  <div class="checks-stack settings-notif-group">
+                    <label class="check-row"><span data-i18n="settings.notificationsEnabled">Enable desktop notifications</span><input class="switch" id="setting-notifications-enabled" type="checkbox"></label>
+                    <div class="settings-subchecks">
+                      <label class="check-row"><span data-i18n="settings.notifSlotCrash">Slot crash or load failure</span><input class="switch" id="setting-notif-slot-crash" type="checkbox"></label>
+                      <label class="check-row"><span data-i18n="settings.notifStreamAlert">Stream Farm sign-out or challenge</span><input class="switch" id="setting-notif-stream-alert" type="checkbox"></label>
+                      <label class="check-row"><span data-i18n="settings.notifRestockWarning">Low restock funds warning</span><input class="switch" id="setting-notif-restock-warning" type="checkbox"></label>
+                      <label class="check-row"><span data-i18n="settings.notifUpdateReady">App update ready to install</span><input class="switch" id="setting-notif-update-ready" type="checkbox"></label>
+                      <label class="check-row"><span data-i18n="settings.notifShinyCatch">Shiny Pokémon catch alerts</span><input class="switch" id="setting-notif-shiny-catch" type="checkbox"></label>
+                    </div>
+                  </div>
+                </section>
+                <section class="settings-block settings-block--ram-guard">
+                  <h2><span data-glyph="cpu" aria-hidden="true"></span><span data-i18n="settings.ramGuardHeading">RAM Guard &amp; Watchdog</span></h2>
+                  <div class="checks-stack">
+                    <label class="check-row"><span data-i18n="settings.ramGuardEnabled">Enable automatic RAM Guard</span><input class="switch" id="setting-ram-guard-enabled" type="checkbox"></label>
+                  </div>
+                  <div class="settings-fields-stack settings-ram-guard-fields">
+                    <label class="field-label"><span data-i18n="settings.ramGuardThreshold">Total RAM threshold (MB)</span>
+                      <input id="setting-ram-guard-threshold" type="number" inputmode="numeric" min="512" max="32768" step="1" value="2500">
+                    </label>
+                    <label class="field-label"><span data-i18n="settings.ramGuardAction">Action when threshold exceeded</span>
+                      <select id="setting-ram-guard-action">
+                        <option value="notify" data-i18n="settings.ramGuardNotify">Notify only</option>
+                        <option value="trim" data-i18n="settings.ramGuardTrim">Trim renderer memory</option>
+                        <option value="hibernate-farms" data-i18n="settings.ramGuardHibernate">Hibernate Farm 1–3</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="checks-stack">
+                    <label class="check-row"><span class="option-copy"><strong data-i18n="settings.watchdogEnabled">Auto-reload leaked hidden slots (opt-in)</strong><small data-i18n="settings.watchdogHint">Soft-reloads a hidden slot if private RAM stays above 1,000 MB for 5+ minutes.</small></span><input class="switch" id="setting-watchdog-enabled" type="checkbox"></label>
+                  </div>
+                </section>
+                <section class="settings-block">
+                  <div class="settings-block-head">
+                    <h2><span data-glyph="folder" aria-hidden="true"></span><span data-i18n="settings.partitionsHeading">Storage partitions</span></h2>
+                    <p class="field-hint" data-i18n="settings.partitionsHint"></p>
+                  </div>
+                  <div class="partitions-grid" id="settings-partitions"></div>
+                  <div class="settings-card-footer">
+                    <button class="compact-btn secondary" id="settings-open-monitor" type="button"><span data-glyph="activity" aria-hidden="true"></span><span data-i18n="settings.openMonitor">Open Resource Monitor</span></button>
+                    <button class="compact-btn secondary" id="settings-trim-ram" type="button"><span data-glyph="zap" aria-hidden="true"></span><span data-i18n="diagnostics.trimBtn">Trim RAM now</span></button>
+                    <button class="compact-btn secondary" id="settings-clear-caches" type="button"><span data-glyph="trash" aria-hidden="true"></span><span data-i18n="diagnostics.clearCachesBtn">Clear all caches</span></button>
+                  </div>
+                </section>
+                <section class="settings-block settings-block--inline settings-block--action">
+                  <div class="settings-block-head">
+                    <h2><span data-glyph="download" aria-hidden="true"></span><span data-i18n="settings.updatesHeading">Client updates</span></h2>
+                    <p class="field-hint" id="settings-update-status">—</p>
+                  </div>
+                  <div class="settings-inline-actions">
+                    <button class="compact-btn secondary" id="settings-check-updates" type="button"><span data-glyph="reload" aria-hidden="true"></span><span data-i18n="settings.checkUpdates">Check for updates</span></button>
+                  </div>
                 </section>
               </div>
               <div class="settings-footer"><button id="open-data-folder" type="button"><span data-glyph="folder" aria-hidden="true"></span><span data-i18n="settings.openData">Open data folder</span></button><button id="reset-settings" type="button" data-i18n="settings.reset">Reset settings</button></div>
@@ -255,6 +394,104 @@
       </aside>
     </div>
   </div>
+
+  <canvas id="stage-overlay-canvas" aria-hidden="true"></canvas>
+
+  <dialog id="command-palette" aria-labelledby="command-palette-label">
+    <div class="command-palette-search">
+      <span data-glyph="search" aria-hidden="true"></span>
+      <label class="sr-only" id="command-palette-label" for="command-palette-input" data-i18n="palette.label">Command Palette</label>
+      <input id="command-palette-input" type="text" autocomplete="off" spellcheck="false" data-i18n-attr="placeholder:palette.placeholder">
+      <button class="icon-btn" id="command-palette-close" type="button" data-i18n-attr="aria-label:about.close;title:about.close">
+        <span data-glyph="close" aria-hidden="true"></span>
+      </button>
+    </div>
+    <ul id="command-palette-list" class="command-palette-list"></ul>
+    <p id="command-palette-empty" class="command-palette-empty" data-i18n="palette.noResults" hidden>No matching commands</p>
+  </dialog>
+
+  <dialog id="resource-monitor-dialog" aria-labelledby="rm-title">
+    <div class="dialog-heading">
+      <div>
+        <h2 id="rm-title" data-i18n="diagnostics.title">Resource Monitor</h2>
+        <p data-i18n="diagnostics.subtitle">Live memory, process, Stream Farm, and disk breakdown.</p>
+      </div>
+      <div class="card-tools">
+        <button class="icon-btn" id="rm-refresh-btn" type="button" data-i18n-attr="aria-label:diagnostics.refresh;title:diagnostics.refresh">
+          <span data-glyph="reload" aria-hidden="true"></span>
+        </button>
+        <button class="icon-btn" id="rm-close-btn" type="button" data-i18n-attr="aria-label:about.close;title:about.close">
+          <span data-glyph="close" aria-hidden="true"></span>
+        </button>
+      </div>
+    </div>
+
+    <section aria-labelledby="rm-ram-heading">
+      <div class="roster-heading">
+        <h3 id="rm-ram-heading" data-i18n="diagnostics.memoryHeading">Memory usage</h3>
+        <strong id="rm-total-ram">0 MB</strong>
+      </div>
+      <div id="rm-ram-bar" class="ram-stacked-bar" role="img" data-i18n-attr="aria-label:diagnostics.memoryBarLabel"></div>
+      <div id="rm-ram-legend" class="ram-legend"></div>
+      <div class="sparkline-card">
+        <svg id="rm-ram-sparkline" class="sparkline-svg" aria-hidden="true"></svg>
+      </div>
+    </section>
+
+    <section aria-labelledby="rm-proc-heading">
+      <h3 id="rm-proc-heading" data-i18n="diagnostics.processesHeading">Processes</h3>
+      <table class="resource-table">
+        <thead>
+          <tr>
+            <th data-i18n="diagnostics.colProcess">Process</th>
+            <th data-i18n="diagnostics.colRole">Role</th>
+            <th class="num" data-i18n="diagnostics.colPid">PID</th>
+            <th class="num" data-i18n="diagnostics.colMemory">Memory</th>
+            <th class="num" data-i18n="diagnostics.colCpu">CPU</th>
+          </tr>
+        </thead>
+        <tbody id="rm-processes-body"></tbody>
+      </table>
+    </section>
+
+    <section aria-labelledby="rm-streams-heading">
+      <h3 id="rm-streams-heading" data-i18n="diagnostics.streamsHeading">Stream Farm processes</h3>
+      <table class="resource-table">
+        <thead>
+          <tr>
+            <th data-i18n="diagnostics.colPlatform">Platform</th>
+            <th data-i18n="diagnostics.colMode">Mode</th>
+            <th class="num" data-i18n="diagnostics.colWorkers">Active</th>
+            <th class="num" data-i18n="diagnostics.colMemory">Memory</th>
+            <th class="num" data-i18n="diagnostics.colCpu">CPU</th>
+          </tr>
+        </thead>
+        <tbody id="rm-streams-body"></tbody>
+      </table>
+    </section>
+
+    <section aria-labelledby="rm-storage-heading">
+      <div class="roster-heading">
+        <h3 id="rm-storage-heading" data-i18n="diagnostics.storageHeading">Partition storage</h3>
+        <span id="rm-storage-total" class="micro"></span>
+      </div>
+      <table class="resource-table">
+        <thead>
+          <tr>
+            <th data-i18n="diagnostics.colPartition">Partition</th>
+            <th class="num" data-i18n="diagnostics.colDisk">Total</th>
+            <th class="num" data-i18n="diagnostics.colCache">Cache</th>
+          </tr>
+        </thead>
+        <tbody id="rm-storage-body"></tbody>
+      </table>
+    </section>
+
+    <div class="dialog-actions resource-actions">
+      <button id="rm-clear-caches-btn" type="button" data-i18n="diagnostics.clearCachesBtn">Clear all caches</button>
+      <button class="primary-btn" id="rm-trim-btn" type="button" data-i18n="diagnostics.trimBtn">Trim RAM now</button>
+    </div>
+  </dialog>
 
   <dialog id="about-dialog" aria-labelledby="about-title">
     <div class="dialog-heading"><img src="assets/station.png" width="44" height="44" alt=""><h2 id="about-title" data-i18n="about.title">About Field Station</h2></div>

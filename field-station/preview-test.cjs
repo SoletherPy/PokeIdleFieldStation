@@ -63,6 +63,12 @@ async function checkControls() {
   await until(() => find('#summary-active-sessions').textContent === '1 / 4', 'Hibernate farms failed');
   click('#topbar-nav [data-view="grid"]');
   await until(() => all('[data-stage-slot]').length === 4, 'Grid did not open');
+  click('[data-grid-layout="focus"]');
+  await until(() => find('#viewport-stage.layout-focus') && all('[data-stage-slot]').length === 4, 'Focus grid layout failed');
+  click('[data-grid-layout="1x2"]');
+  await until(() => find('#viewport-stage.layout-1x2') && all('[data-stage-slot]').length === 2, '1x2 grid layout failed');
+  click('[data-grid-layout="2x2"]');
+  await until(() => find('#viewport-stage.layout-2x2') && all('[data-stage-slot]').length === 4, '2x2 grid restore failed');
   click('[data-grid-focus="farm-2"]');
   await until(() => find('#quick-hibernate').textContent.includes('Farm 2'), 'Grid focus failed');
   click('#quick-hibernate');
@@ -81,7 +87,17 @@ async function checkControls() {
   await until(() => find('#reset-confirm-dialog').open, 'Second reset dialog failed');
   click('#confirm-reset-btn');
   await until(() => find(nameField).value === 'Farm 1', 'Reset did not restore the default account');
-  for (const language of ['es', 'pt-BR', 'en']) {
+  for (const theme of ['midnight', 'pine-contrast', 'amber-dusk', 'lookout']) {
+    change('#setting-theme', theme);
+    await until(() => document.documentElement.dataset.theme === theme, 'Theme did not switch to ' + theme);
+  }
+  for (const motion of ['subtle', 'off', 'full']) {
+    change('#setting-motion-mode', motion);
+    await until(() => document.documentElement.dataset.motion === motion, 'Motion mode did not switch to ' + motion);
+  }
+  click('#save-settings');
+  await until(() => !find('#save-settings').classList.contains('dirty'), 'Settings save after theme/motion restore failed');
+  for (const language of ['es', 'pt-BR', 'it', 'en']) {
     change('#language', language);
     await until(() => document.documentElement.lang === language, 'Language did not change');
     expect(all('[data-i18n]').every(n => n.textContent.trim() && n.textContent !== n.dataset.i18n), 'Missing translation in ' + language);
@@ -107,6 +123,30 @@ async function checkControls() {
   click('#close-about');
   click('#topbar-nav [data-view="dashboard"]');
   await until(() => !find('#dashboard-panel').hidden, 'Dashboard did not reopen');
+  click('#open-resource-monitor');
+  await until(() => find('#resource-monitor-dialog').open, 'Resource Monitor did not open');
+  await until(
+    () => all('#rm-processes-body tr').length >= 4 && all('#rm-storage-body tr').length === 4,
+    'Resource Monitor tables did not populate',
+  );
+  click('#rm-trim-btn');
+  await until(() => !find('#rm-trim-btn').disabled, 'Trim RAM button stayed disabled');
+  click('#rm-close-btn');
+  await until(() => !find('#resource-monitor-dialog').open, 'Resource Monitor did not close');
+  click('#open-command-palette');
+  await until(() => find('#command-palette').open, 'Command Palette did not open');
+  await until(() => all('#command-palette-list .cp-item').length > 0, 'Command Palette had no commands');
+  const cpInput = find('#command-palette-input');
+  cpInput.value = 'settings';
+  cpInput.dispatchEvent(new Event('input', { bubbles: true }));
+  await until(
+    () => all('#command-palette-list .cp-item').length > 0 && find('[data-command-id="view-settings"]'),
+    'Command Palette filter did not match view-settings',
+  );
+  click('[data-command-id="view-settings"]');
+  await until(() => !find('#command-palette').open && !find('#settings-panel').hidden, 'Command Palette selection failed');
+  click('#topbar-nav [data-view="dashboard"]');
+  await until(() => !find('#dashboard-panel').hidden, 'Dashboard did not reopen after Command Palette');
 }
 
 async function checkNarrowLayout(targetWidth) {

@@ -1,0 +1,669 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+
+const {
+  createQuitLifecycle,
+  createTrayController,
+} = require('../electron/tray');
+
+const {
+  createNotificationManager,
+  detectShinyCaptureEvent,
+} = require('../electron/notifications');
+
+const {
+  THEME_CHROME_COLORS,
+  buildWindowChromeOptions,
+  applyThemeToChrome,
+  attachShortcutForwarder,
+  bgraToRgba,
+  captureStageFrame,
+} = require('../electron/window-chrome');
+
+const {
+  createAutoUpdater,
+  startAutoUpdate,
+} = require('../electron/auto-update');
+
+const { ACCOUNT_IDS } = require('../electron/config-store');
+const { computeViewLayout } = require('../electron/layout');
+
+// ---------------------------------------------------------------------------
+// 1. electron/tray.js
+// ---------------------------------------------------------------------------
+
+test('tray controller selects platform-appropriate icon, builds localized menu, and updates tooltip', () => {
+  const constructedIcons = [];
+  const builtMenus = [];
+  let createdTray = null;
+
+  class FakeTray extends EventEmitter {
+    constructor(icon) {
+      super();
+      constructedIcons.push(icon);
+      this.menu = null;
+      this.tooltip = '';
+      this.destroyed = false;
+      createdTray = this;
+    }
+    setContextMenu(menu) { this.menu = menu; }
+    setToolTip(tip) { this.tooltip = tip; }
+    isDestroyed() { return this.destroyed; }
+    destroy() { this.destroyed = true; }
+  }
+
+  const fakeMenu = {
+    buildFromTemplate(template) {
+      builtMenus.push(template);
+      return { template };
+    },
+  };
+
+  const resizeCalls = [];
+  const fakeNativeImage = {
+    createFromPath(filePath) {
+      return {
+        source: filePath,
+        isEmpty: () => false,
+        resize(opts) {
+          resizeCalls.push({ filePath, ...opts });
+          return { resized: true, filePath, ...opts };
+        },
+      };
+    },
+    createEmpty() {
+      return { empty: true };
+    },
+  };
+
+  const calls = [];
+  const winCtrl = createTrayController({
+    Tray: FakeTray,
+    Menu: fakeMenu,
+    nativeImage: fakeNativeImage,
+    iconPngPath: '/app/station.png',
+    iconIcoPath: 'C:\\app\\station.ico',
+    platform: 'win32',
+    onToggleWindow: () => calls.push('toggle'),
+    onNavigate: (view) => calls.push(`nav:${view}`),
+    onStartAll: () => calls.push('startAll'),
+    onHibernateFarms: () => calls.push('hibernate'),
+    onTrimRam: () => calls.push('trim'),
+    onQuit: () => calls.push('quit'),
+  });
+
+  assert.equal(winCtrl.supported, true);
+  assert.equal(constructedIcons[0], 'C:\\app\\station.ico');
+  assert.equal(resizeCalls.length, 0);
+
+  winCtrl.update({
+    labels: {
+      title: 'Estación',
+      active: 'activos',
+      showHide: 'Mostrar / Ocultar',
+      dashboard: 'Panel',
+      grid: 'Cuadrícula',
+      startAll: 'Iniciar todo',
+      hibernateFarms: 'Hibernar granjas',
+      trimRam: 'Liberar RAM',
+      quit: 'Salir',
+    },
+    activeCount: 4,
+    totalSlots: 4,
+    totalMB: 820,
+  });
+
+  assert.equal(createdTray.tooltip, 'Estación — 4/4 activos · 820 MB');
+  const latestTemplate = builtMenus[builtMenus.length - 1];
+  assert.equal(latestTemplate.length, 10);
+  assert.equal(latestTemplate[0].label, 'Mostrar / Ocultar');
+  assert.equal(latestTemplate[1].type, 'separator');
+  assert.equal(latestTemplate[2].label, 'Panel');
+  assert.equal(latestTemplate[3].label, 'Cuadrícula');
+  assert.equal(latestTemplate[5].label, 'Iniciar todo');
+  assert.equal(latestTemplate[6].label, 'Hibernar granjas');
+  assert.equal(latestTemplate[7].label, 'Liberar RAM');
+  assert.equal(latestTemplate[9].label, 'Salir');
+
+  // Menu clicks + tray click/double-click
+  latestTemplate[0].click();
+  latestTemplate[2].click();
+  latestTemplate[3].click();
+  latestTemplate[5].click();
+  latestTemplate[6].click();
+  latestTemplate[7].click();
+  latestTemplate[9].click();
+  createdTray.emit('click');
+  createdTray.emit('double-click');
+
+  assert.deepEqual(calls, [
+    'toggle',
+    'nav:dashboard',
+    'nav:grid',
+    'startAll',
+    'hibernate',
+    'trim',
+    'quit',
+    'toggle',
+    'toggle',
+  ]);
+
+  winCtrl.destroy();
+  assert.equal(createdTray.destroyed, true);
+  assert.equal(winCtrl.getTray(), null);
+
+  // macOS & Linux resize PNG to 18x18
+  for (const plat of ['darwin', 'linux']) {
+    const ctrl = createTrayController({
+      Tray: FakeTray,
+      Menu: fakeMenu,
+      nativeImage: fakeNativeImage,
+      iconPngPath: '/app/station.png',
+      iconIcoPath: 'C:\\app\\station.ico',
+      platform: plat,
+    });
+    assert.equal(ctrl.supported, true);
+    const lastIcon = constructedIcons[constructedIcons.length - 1];
+    assert.deepEqual(lastIcon, { resized: true, filePath: '/app/station.png', width: 18, height: 18 });
+    ctrl.destroy();
+  }
+
+  // Missing nativeImage / empty PNG falls back gracefully
+  const emptyTray = createTrayController({
+    Tray: FakeTray,
+    Menu: fakeMenu,
+    nativeImage: {
+      createFromPath: () => ({ isEmpty: () => true }),
+      createEmpty: () => ({ fallbackEmpty: true }),
+    },
+    iconPngPath: '/missing/station.png',
+    platform: 'linux',
+  });
+  assert.equal(emptyTray.supported, true);
+  assert.deepEqual(constructedIcons[constructedIcons.length - 1], { fallbackEmpty: true });
+  emptyTray.destroy();
+});
+
+test('quit lifecycle allows closeToTray hiding normally but never traps before-quit', () => {
+  const lifecycle = createQuitLifecycle();
+  assert.equal(lifecycle.isQuitting(), false);
+  assert.equal(lifecycle.shouldHideOnClose({ closeToTray: true, isSmokeTest: false }), true);
+  assert.equal(lifecycle.shouldHideOnClose({ closeToTray: false, isSmokeTest: false }), false);
+  assert.equal(lifecycle.shouldHideOnClose({ closeToTray: true, isSmokeTest: true }), false);
+
+  lifecycle.markQuitting();
+  assert.equal(lifecycle.isQuitting(), true);
+  assert.equal(lifecycle.shouldHideOnClose({ closeToTray: true, isSmokeTest: false }), false);
+});
+
+// ---------------------------------------------------------------------------
+// 2. electron/notifications.js
+// ---------------------------------------------------------------------------
+
+test('notification manager enforces support guard, category toggles, 60s per-(category, slot) cooldown, and click routing', () => {
+  let now = 10_000;
+  const shown = [];
+  const activated = [];
+
+  class FakeNotification extends EventEmitter {
+    static isSupported() { return true; }
+    constructor(opts) {
+      super();
+      this.opts = opts;
+      this.shown = false;
+    }
+    show() {
+      this.shown = true;
+      shown.push(this);
+    }
+  }
+
+  const config = {
+    notifications: {
+      enabled: true,
+      slotCrash: true,
+      streamAlert: false,
+      restockWarning: true,
+      updateReady: true,
+      shinyCatch: true,
+    },
+  };
+
+  const mgr = createNotificationManager({
+    Notification: FakeNotification,
+    configGetter: () => config,
+    onActivate: (payload) => activated.push(payload),
+    nowFn: () => now,
+  });
+
+  // Disabled category is blocked
+  assert.equal(mgr.notify({ category: 'streamAlert', slotId: 'main', title: 'Stream offline' }), false);
+  assert.equal(shown.length, 0);
+
+  // Enabled category sends and triggers 60s cooldown for (slotCrash, main)
+  assert.equal(mgr.notify({ category: 'slotCrash', slotId: 'main', title: 'Slot crashed', body: 'Restarting' }), true);
+  assert.equal(shown.length, 1);
+  assert.equal(mgr.notify({ category: 'slotCrash', slotId: 'main', title: 'Slot crashed again' }), false);
+
+  // Different slot or category is NOT blocked by main's slotCrash cooldown
+  assert.equal(mgr.notify({ category: 'slotCrash', slotId: 'farm-1', title: 'Farm 1 crashed' }), true);
+  assert.equal(mgr.notify({ category: 'shinyCatch', slotId: 'main', title: 'Shiny!', viewMode: 'main' }), true);
+  assert.equal(shown.length, 3);
+
+  // After 60 seconds, same (category, slotId) is allowed again
+  now += 59_999;
+  assert.equal(mgr.notify({ category: 'slotCrash', slotId: 'main', title: 'Still cooling down' }), false);
+  now += 1;
+  assert.equal(mgr.notify({ category: 'slotCrash', slotId: 'main', title: 'After 60s' }), true);
+  assert.equal(shown.length, 4);
+
+  // Click routes through onActivate({ viewMode, slotId })
+  shown[2].emit('click');
+  assert.deepEqual(activated, [{ viewMode: 'main', slotId: 'main' }]);
+
+  // Master toggle off blocks all
+  config.notifications.enabled = false;
+  now += 120_000;
+  assert.equal(mgr.notify({ category: 'updateReady', title: 'Update ready' }), false);
+
+  // Unsupported Notification guard
+  class UnsupportedNotification extends FakeNotification {
+    static isSupported() { return false; }
+  }
+  config.notifications.enabled = true;
+  const unsupportedMgr = createNotificationManager({
+    Notification: UnsupportedNotification,
+    configGetter: () => config,
+  });
+  assert.equal(unsupportedMgr.notify({ category: 'updateReady', title: 'Update ready' }), false);
+});
+
+test('detectShinyCaptureEvent passively observes batalha arrays without throwing on absent or non-shiny events', () => {
+  assert.equal(detectShinyCaptureEvent(null), null);
+  assert.equal(detectShinyCaptureEvent([]), null);
+  assert.equal(detectShinyCaptureEvent([{ k: 'dano', dmg: 10 }]), null);
+  assert.equal(detectShinyCaptureEvent([{ k: 'capturado', pokemon: { speciesId: 25, name: 'Pikachu', shiny: false } }]), null);
+
+  assert.deepEqual(
+    detectShinyCaptureEvent([
+      { k: 'dano' },
+      { k: 'capturado', pokemon: { speciesId: 133, name: 'Eevee', shiny: true } },
+    ]),
+    { speciesId: 133, name: 'Eevee' },
+  );
+
+  assert.deepEqual(
+    detectShinyCaptureEvent([
+      { k: 'capturado', pokemon: { pokeId: '150', nome: 'Mewtwo', brilhante: true } },
+    ]),
+    { speciesId: 150, name: 'Mewtwo' },
+  );
+
+  assert.deepEqual(
+    detectShinyCaptureEvent([
+      { k: 'capturado', shiny: true, speciesId: 6, name: 'Charizard' },
+    ]),
+    { speciesId: 6, name: 'Charizard' },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 3. electron/window-chrome.js
+// ---------------------------------------------------------------------------
+
+test('window-chrome builds cross-platform options and falls back cleanly on unsupported setTitleBarOverlay', () => {
+  assert.deepEqual(Object.keys(THEME_CHROME_COLORS).sort(), ['amber-dusk', 'lookout', 'midnight', 'pine-contrast']);
+
+  const winOpts = buildWindowChromeOptions({
+    platform: 'win32',
+    theme: 'midnight',
+    safeBounds: { width: 1280, height: 800 },
+    preloadPath: '/preload.js',
+    appIconPath: '/icon.png',
+  });
+  assert.equal(winOpts.titleBarStyle, 'hidden');
+  assert.deepEqual(winOpts.titleBarOverlay, { color: '#0e141c', symbolColor: '#e6edf5', height: 42 });
+  assert.equal(winOpts.backgroundColor, '#090d12');
+
+  const macOpts = buildWindowChromeOptions({
+    platform: 'darwin',
+    theme: 'amber-dusk',
+    safeBounds: { width: 1280, height: 800 },
+    preloadPath: '/preload.js',
+  });
+  assert.equal(macOpts.titleBarStyle, 'hiddenInset');
+  assert.deepEqual(macOpts.trafficLightPosition, { x: 14, y: 14 });
+  assert.equal(macOpts.titleBarOverlay, undefined);
+  assert.equal(macOpts.backgroundColor, '#15100d');
+
+  const linuxOpts = buildWindowChromeOptions({
+    platform: 'linux',
+    theme: 'pine-contrast',
+    safeBounds: { width: 1280, height: 800 },
+    preloadPath: '/preload.js',
+  });
+  assert.equal(linuxOpts.titleBarStyle, 'hidden');
+  assert.equal(linuxOpts.autoHideMenuBar, true);
+  assert.deepEqual(linuxOpts.titleBarOverlay, { color: '#0c130f', symbolColor: '#f4f8f5', height: 42 });
+
+  // Linux WM throwing on setTitleBarOverlay must not throw out of applyThemeToChrome
+  const applied = { winBg: null, viewBgs: [] };
+  const fakeWindow = {
+    isDestroyed: () => false,
+    setBackgroundColor: (bg) => { applied.winBg = bg; },
+    setTitleBarOverlay: () => { throw new Error('TitleBarOverlay unsupported by WM'); },
+  };
+  const fakeViews = [
+    { webContents: { isDestroyed: () => false }, setBackgroundColor: (bg) => applied.viewBgs.push(bg) },
+    { webContents: { isDestroyed: () => true }, setBackgroundColor: () => { throw new Error('destroyed'); } },
+  ];
+  applyThemeToChrome(fakeWindow, fakeViews, 'lookout');
+  assert.equal(applied.winBg, '#0c1411');
+  assert.deepEqual(applied.viewBgs, ['#0c1411']);
+});
+
+test('attachShortcutForwarder intercepts registered commands, prevents default on Mod+R, and ignores edit/DevTools keys', () => {
+  const wc = new EventEmitter();
+  const commands = [];
+  attachShortcutForwarder(wc, (cmd) => commands.push(cmd), { platform: 'win32' });
+
+  const dispatch = (input) => {
+    let prevented = false;
+    wc.emit('before-input-event', { preventDefault: () => { prevented = true; } }, {
+      type: 'keyDown',
+      ...input,
+    });
+    return prevented;
+  };
+
+  assert.equal(dispatch({ control: true, key: 'k' }), true);
+  assert.equal(dispatch({ control: true, key: '0' }), true);
+  assert.equal(dispatch({ control: true, key: '1' }), true);
+  assert.equal(dispatch({ control: true, key: '2' }), true);
+  assert.equal(dispatch({ control: true, key: '3' }), true);
+  assert.equal(dispatch({ control: true, key: '4' }), true);
+  assert.equal(dispatch({ control: true, key: 'g' }), true);
+  assert.equal(dispatch({ control: true, shift: true, key: 'A' }), true);
+  assert.equal(dispatch({ control: true, shift: true, key: 'S' }), true);
+  assert.equal(dispatch({ control: true, key: ',' }), true);
+  assert.equal(dispatch({ control: true, key: 'b' }), true);
+  assert.equal(dispatch({ control: true, key: 'm' }), true);
+  assert.equal(dispatch({ control: true, key: 'r' }), true); // Mod+R MUST preventDefault()
+  assert.equal(dispatch({ control: true, shift: true, key: 'H' }), true);
+
+  assert.deepEqual(commands, [
+    'open-palette',
+    'view-dashboard',
+    'view-slot-1',
+    'view-slot-2',
+    'view-slot-3',
+    'view-slot-4',
+    'view-grid',
+    'view-automation',
+    'view-streams',
+    'view-settings',
+    'toggle-scout',
+    'toggle-mute',
+    'reload-slot',
+    'hibernate-farms',
+  ]);
+
+  // Never intercept plain keys, Ctrl+C/V/X/A/Z, or DevTools
+  const ignored = [
+    { key: 'r' },
+    { control: true, key: 'c' },
+    { control: true, key: 'v' },
+    { control: true, key: 'x' },
+    { control: true, key: 'a' },
+    { control: true, key: 'z' },
+    { control: true, shift: true, key: 'I' },
+    { key: 'F12' },
+    { control: true, alt: true, key: 'r' },
+    { meta: true, key: '1' }, // Windows key on win32
+  ];
+  for (const input of ignored) {
+    assert.equal(dispatch(input), false);
+  }
+  assert.equal(commands.length, 14);
+
+  // macOS uses meta (Cmd) rather than control
+  const macWc = new EventEmitter();
+  const macCommands = [];
+  attachShortcutForwarder(macWc, (cmd) => macCommands.push(cmd), { platform: 'darwin' });
+  let macPrevented = false;
+  macWc.emit('before-input-event', { preventDefault: () => { macPrevented = true; } }, { type: 'keyDown', meta: true, key: 'r' });
+  macWc.emit('before-input-event', { preventDefault: () => { macPrevented = false; } }, { type: 'keyDown', control: true, key: 'r' });
+  assert.equal(macPrevented, true);
+  assert.deepEqual(macCommands, ['reload-slot']);
+});
+
+test('bgraToRgba swaps B and R channels and captureStageFrame preserves stage rect vs downscaled bitmap', async () => {
+  const bgra = Buffer.from([
+    10, 20, 30, 255, // pixel 0: B=10, G=20, R=30, A=255
+    40, 50, 60, 128, // pixel 1: B=40, G=50, R=60, A=128
+  ]);
+  const rgba = bgraToRgba(bgra);
+  assert.ok(rgba instanceof Uint8Array);
+  assert.deepEqual(Array.from(rgba), [
+    30, 20, 10, 255,
+    60, 50, 40, 128,
+  ]);
+
+  const resizeCalls = [];
+  const fakeWindow = {
+    isDestroyed: () => false,
+    getContentBounds: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+  };
+  const fakeView = {
+    webContents: {
+      isDestroyed: () => false,
+      async capturePage() {
+        return {
+          getSize: () => ({ width: 1920, height: 1080 }),
+          resize({ width }) {
+            resizeCalls.push(width);
+            return {
+              getSize: () => ({ width, height: 540 }),
+              toBitmap: () => Buffer.from([1, 2, 3, 255, 4, 5, 6, 200]),
+            };
+          },
+        };
+      },
+    },
+  };
+
+  const frame = await captureStageFrame(
+    fakeWindow,
+    [{ slotId: 'main', view: fakeView, bounds: { x: 12, y: 54, width: 1200, height: 675 } }],
+    { maxWidth: 960, timeoutMs: 150 },
+  );
+
+  assert.deepEqual(resizeCalls, [960]);
+  assert.equal(frame.width, 1920);
+  assert.equal(frame.height, 1080);
+  assert.equal(frame.slots.length, 1);
+  assert.equal(frame.slots[0].slotId, 'main');
+  assert.equal(frame.slots[0].x, 12);
+  assert.equal(frame.slots[0].y, 54);
+  assert.equal(frame.slots[0].width, 1200);
+  assert.equal(frame.slots[0].height, 675);
+  assert.equal(frame.slots[0].bitmapWidth, 960);
+  assert.equal(frame.slots[0].bitmapHeight, 540);
+  assert.equal(frame.slots[0].stride, 960 * 4);
+  assert.deepEqual(Array.from(frame.slots[0].buffer), [3, 2, 1, 255, 6, 5, 4, 200]);
+
+  // Timeout fallback returns null
+  const slowView = {
+    webContents: {
+      isDestroyed: () => false,
+      capturePage: () => new Promise(() => {}),
+    },
+  };
+  const timedOut = await captureStageFrame(
+    fakeWindow,
+    [{ slotId: 'main', view: slowView, bounds: { x: 0, y: 0, width: 800, height: 600 } }],
+    { timeoutMs: 25 },
+  );
+  assert.equal(timedOut, null);
+});
+
+// ---------------------------------------------------------------------------
+// 4. electron/auto-update.js
+// ---------------------------------------------------------------------------
+
+test('createAutoUpdater tracks status transitions, handles darwin manualOnly, and preserves startAutoUpdate compat', async () => {
+  const statuses = [];
+  const emitter = new EventEmitter();
+  let quitCalls = 0;
+  emitter.autoDownload = false;
+  emitter.autoInstallOnAppQuit = false;
+  emitter.checkForUpdatesAndNotify = () => Promise.resolve(null);
+  emitter.quitAndInstall = () => { quitCalls += 1; };
+
+  const ctrl = createAutoUpdater({
+    app: { isPackaged: true },
+    updater: emitter,
+    logger: { error() {} },
+    platform: 'win32',
+    checkIntervalMs: 0,
+    onStatus: (state) => statuses.push(state),
+  });
+
+  assert.equal(ctrl.active, true);
+  assert.deepEqual(ctrl.getState(), {
+    status: 'idle',
+    version: null,
+    percent: null,
+    error: null,
+    manualOnly: false,
+  });
+
+  await ctrl.checkNow();
+  emitter.emit('update-available', { version: '0.4.0' });
+  emitter.emit('download-progress', { percent: 42.6 });
+  assert.equal(ctrl.installNow(), false); // not downloaded yet
+  emitter.emit('update-downloaded', { version: '0.4.0' });
+  assert.equal(ctrl.installNow(), true);
+  assert.equal(quitCalls, 1);
+
+  emitter.emit('update-not-available', { version: '0.4.0' });
+  emitter.emit('error', new Error('network error'));
+
+  assert.deepEqual(
+    statuses.map((s) => s.status),
+    ['checking', 'available', 'downloading', 'downloaded', 'up-to-date', 'error'],
+  );
+  assert.equal(statuses[1].version, '0.4.0');
+  assert.equal(statuses[2].percent, 43);
+  assert.equal(statuses[3].percent, 100);
+  assert.equal(statuses[5].error, 'network error');
+
+  ctrl.dispose();
+
+  // macOS returns manualOnly: true and inactive updater
+  const macCtrl = createAutoUpdater({
+    app: { isPackaged: true },
+    updater: emitter,
+    platform: 'darwin',
+  });
+  assert.equal(macCtrl.active, false);
+  assert.deepEqual(macCtrl.getState(), {
+    status: 'unsupported',
+    version: null,
+    percent: null,
+    error: null,
+    manualOnly: true,
+  });
+  assert.equal(macCtrl.installNow(), false);
+
+  // Backwards compatibility: startAutoUpdate without onStatus only attaches 'error'
+  const seenEvents = [];
+  const legacyUpdater = {
+    on(name) { seenEvents.push(name); },
+    checkForUpdatesAndNotify: () => Promise.resolve(null),
+  };
+  assert.equal(startAutoUpdate({ isPackaged: true }, legacyUpdater, { error() {} }, 'win32', { checkIntervalMs: 0 }), true);
+  assert.deepEqual(seenEvents, ['error']);
+});
+
+// ---------------------------------------------------------------------------
+// 5. electron/layout.js
+// ---------------------------------------------------------------------------
+
+test('computeViewLayout supports 2x2, focus (1+3), 1x2 side-by-side, and overlay hiding', () => {
+  const stageBounds = { x: 0, y: 42, width: 1008, height: 616 };
+
+  // Focus (1+3) layout
+  const focusLayout = computeViewLayout({
+    viewMode: 'grid',
+    stageBounds,
+    runningSlots: ACCOUNT_IDS,
+    gap: 8,
+    gridLayout: 'focus',
+    gridFocusSlot: 'farm-2',
+  });
+  assert.equal(focusLayout['farm-2'].visible, true);
+  assert.equal(focusLayout['farm-2'].bounds.x, 0);
+  assert.equal(focusLayout['farm-2'].bounds.y, 42);
+  assert.equal(focusLayout['farm-2'].bounds.width, 680);
+  assert.equal(focusLayout['farm-2'].bounds.height, 616);
+
+  const rightSlots = ['main', 'farm-1', 'farm-3'];
+  rightSlots.forEach((slotId, index) => {
+    assert.equal(focusLayout[slotId].visible, true);
+    assert.equal(focusLayout[slotId].bounds.x, 688);
+    assert.equal(focusLayout[slotId].bounds.width, 320);
+    assert.equal(focusLayout[slotId].bounds.height, 200);
+    assert.equal(focusLayout[slotId].bounds.y, 42 + index * 208);
+  });
+
+  // Focus layout when gridFocusSlot is not running: only running slots are visible
+  const partialFocus = computeViewLayout({
+    viewMode: 'grid',
+    stageBounds,
+    runningSlots: ['farm-1', 'farm-3'],
+    gap: 8,
+    gridLayout: 'focus',
+    gridFocusSlot: 'main',
+  });
+  assert.equal(partialFocus.main.visible, false);
+  assert.equal(partialFocus.main.bounds, null);
+  assert.equal(partialFocus['farm-1'].visible, true);
+  assert.equal(partialFocus['farm-3'].visible, true);
+  assert.equal(partialFocus['farm-2'].visible, false);
+
+  // 1x2 side-by-side layout
+  const pairLayout = computeViewLayout({
+    viewMode: 'grid',
+    stageBounds,
+    runningSlots: ACCOUNT_IDS,
+    gap: 8,
+    gridLayout: '1x2',
+    gridPairSlots: ['farm-1', 'farm-3'],
+  });
+  assert.deepEqual(pairLayout['farm-1'], {
+    visible: true,
+    bounds: { x: 0, y: 42, width: 500, height: 616 },
+  });
+  assert.deepEqual(pairLayout['farm-3'], {
+    visible: true,
+    bounds: { x: 508, y: 42, width: 500, height: 616 },
+  });
+  assert.deepEqual(pairLayout.main, { visible: false, bounds: null });
+  assert.deepEqual(pairLayout['farm-2'], { visible: false, bounds: null });
+
+  // Overlay open hides all views in focus & 1x2 modes too
+  const hiddenFocus = computeViewLayout({
+    viewMode: 'grid',
+    stageBounds,
+    overlayOpen: true,
+    runningSlots: ACCOUNT_IDS,
+    gridLayout: 'focus',
+  });
+  for (const id of ACCOUNT_IDS) {
+    assert.deepEqual(hiddenFocus[id], { visible: false, bounds: null });
+  }
+});
