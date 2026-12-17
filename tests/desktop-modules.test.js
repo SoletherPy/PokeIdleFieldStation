@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const path = require('node:path');
 const { EventEmitter } = require('node:events');
 
 const {
@@ -508,6 +510,29 @@ test('bgraToRgba swaps B and R channels and captureStageFrame preserves stage re
     { timeoutMs: 25 },
   );
   assert.equal(timedOut, null);
+
+  // Timeout timer must stay ref'd so an idle event loop resolves to null instead of exiting early (Node 22).
+  const modulePath = path.resolve(__dirname, '..', 'electron', 'window-chrome.js');
+  const probe = spawnSync(
+    process.execPath,
+    [
+      '-e',
+      [
+        'const { captureStageFrame } = require(process.argv[1]);',
+        'let settled = false;',
+        'const win = { isDestroyed: () => false, getContentBounds: () => ({ x: 0, y: 0, width: 100, height: 100 }) };',
+        'const view = { webContents: { isDestroyed: () => false, capturePage: () => new Promise(() => {}) } };',
+        'captureStageFrame(win, [{ slotId: "main", view, bounds: { x: 0, y: 0, width: 100, height: 100 } }], { timeoutMs: 25 })',
+        '  .then((res) => { settled = res === null; process.stdout.write(settled ? "OK" : "BAD"); });',
+        'process.on("beforeExit", () => { if (!settled) process.exitCode = 2; });',
+      ].join('\n'),
+      modulePath,
+    ],
+    { encoding: 'utf8', timeout: 15000 },
+  );
+  assert.equal(probe.error, undefined);
+  assert.equal(probe.status, 0, probe.stderr);
+  assert.equal(probe.stdout, 'OK');
 });
 
 // ---------------------------------------------------------------------------

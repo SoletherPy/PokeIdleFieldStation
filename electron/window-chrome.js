@@ -164,8 +164,9 @@ async function capturePageWithTimeout(wc, timeoutMs) {
   try {
     const capturePromise = Promise.resolve(wc.capturePage());
     const timeoutPromise = new Promise((_, reject) => {
+      // Keep the timer ref'd until cleared in finally so Node's event loop does not exit
+      // before an awaited capturePage() timeout can fire (Node 22 node:test).
       timer = setTimeout(() => reject(new Error('capturePage timeout')), timeoutMs);
-      timer.unref?.();
     });
     return await Promise.race([capturePromise, timeoutPromise]);
   } catch {
