@@ -26,14 +26,30 @@ function createFakeElectron({ probe = () => ({}), locate = () => ({ found: false
       this.urls = [];
       this.inputs = [];
       this.handlers = {};
+      this.responseBodies = new Map();
+      this.debuggerListeners = {};
       this.debugger = {
         attached: false,
         isAttached: () => this.debugger.attached,
         attach: () => { this.debugger.attached = true; },
         detach: () => { this.debugger.attached = false; },
-        on: () => {},
-        sendCommand: async () => ({}),
+        on: (event, handler) => { this.debuggerListeners[event] = handler; },
+        sendCommand: async (method, params) => {
+          if (method === 'Fetch.getResponseBody') return { body: this.responseBodies.get(params.requestId) ?? '', base64Encoded: false };
+          return {};
+        },
       };
+    }
+    // Simulates the player fetching an HLS master playlist through the quality guard.
+    async servePlaylist(url, body, { status = 200 } = {}) {
+      const requestId = `req-${this.responseBodies.size + 1}`;
+      this.responseBodies.set(requestId, body);
+      await this.debuggerListeners.message?.({}, 'Fetch.requestPaused', {
+        requestId,
+        request: { url },
+        responseStatusCode: status,
+        responseHeaders: [{ name: 'Content-Type', value: 'application/vnd.apple.mpegurl' }],
+      }, undefined);
     }
     isDestroyed() { return this.destroyed; }
     setFrameRate(fps) { this.fps = fps; }
@@ -45,7 +61,7 @@ function createFakeElectron({ probe = () => ({}), locate = () => ({ found: false
     close() { this.destroyed = true; }
     async executeJavaScriptInIsolatedWorld(_world, [{ code }]) {
       const options = JSON.parse(code.slice(code.lastIndexOf(')(') + 2, -1));
-      return options.mode ? locate(options, this) : probe(options, this);
+      return options.mode ? locate(options, this) : { liveSignal: true, ...probe(options, this) };
     }
   }
   class FakeBrowserWindow {
@@ -436,5 +452,109 @@ test('raid or SPA navigation away from the assigned channel reloads back to it',
   await farm.tick();
   await farm.tick();
   assert.equal(fake.windows[0].webContents.urls.filter((u) => u === 'https://www.twitch.tv/alpha').length >= 2, true);
+  farm.dispose();
+});
+
+const LIVE_MASTER = [
+  '#EXTM3U',
+  '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="chunked",NAME="1080p60",AUTOSELECT=YES,DEFAULT=YES',
+  '#EXT-X-STREAM-INF:BANDWIDTH=9155964,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000',
+  'https://example.playlist.live-video.net/v1/playlist/source.m3u8',
+  '#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="160p30",NAME="160p",AUTOSELECT=YES,DEFAULT=YES',
+  '#EXT-X-STREAM-INF:BANDWIDTH=230000,RESOLUTION=284x160,CODECS="avc1.4D401F,mp4a.40.2",VIDEO="160p30",FRAME-RATE=30.000',
+  'https://example.playlist.live-video.net/v1/playlist/160p.m3u8',
+  '',
+].join('\n');
+
+test('an offline channel page playing a VOD or preview is not counted and gets rested', async () => {
+  let now = 1_000_000;
+  let time = 0;
+  const { farm, fake, setPlayer } = makeFarm({
+    now: () => now,
+    // Offline Kick/Twitch pages autoplay a VOD or preview (often 1080p) without a LIVE badge.
+    probe: (_options, wc) => {
+      time += 20;
+      const onBeta = wc.urls.at(-1)?.endsWith('/beta');
+      return {
+        video: { width: onBeta ? 284 : 1920, height: onBeta ? 160 : 1080, paused: false, currentTime: time, readyState: 4 },
+        liveSignal: onBeta,
+        loggedIn: true,
+        balance: 50,
+        clicks: [],
+      };
+    },
+  });
+  setPlayer(samplePlayer([
+    { login: 'alpha', nome: 'Alpha', aoVivo: true, ativo: true, espectadores: 50 },
+    { login: 'beta', nome: 'Beta', aoVivo: true, ativo: true, espectadores: 5 },
+  ]));
+  farm.setOptions('main', 'twitch', { maxStreams: 1 });
+  await farm.tick();
+  now += 20_000;
+  await farm.tick();
+  let stream = farm.getPublicState().accounts.main.twitch.streams[0];
+  assert.equal(stream.login, 'alpha');
+  assert.notEqual(stream.status, 'watching', 'a VOD on an offline page is not watching');
+  assert.equal(stream.watchingSince, null);
+  assert.equal(stream.live, false);
+
+  now += 60_000;
+  await farm.tick();
+  const state = farm.getPublicState().accounts.main.twitch;
+  assert.ok(state.totals.watchMs === 0, 'no watch time was credited to the offline channel');
+  assert.ok(farm.getPublicState().log.some((entry) => entry.code === 'channel-not-live'));
+
+  await farm.tick();
+  assert.equal(fake.windows[0].webContents.urls.at(-1), 'https://www.twitch.tv/beta', 'the player moves to a live channel');
+  now += 20_000;
+  await farm.tick();
+  now += 20_000;
+  await farm.tick();
+  stream = farm.getPublicState().accounts.main.twitch.streams[0];
+  assert.equal(stream.status, 'watching');
+  assert.equal(stream.live, true);
+  farm.dispose();
+});
+
+test('the live master playlist through the quality guard confirms a live stream without a LIVE badge', async () => {
+  let now = 1_000_000;
+  let time = 0;
+  const { farm, fake } = makeFarm({
+    now: () => now,
+    probe: () => {
+      time += 20;
+      return { video: { width: 284, height: 160, paused: false, currentTime: time, readyState: 4 }, liveSignal: false, loggedIn: true, balance: 10, clicks: [] };
+    },
+  });
+  await farm.tick();
+  const wc = fake.windows[0].webContents;
+  await wc.servePlaylist('https://usher.ttvnw.net/api/v2/channel/hls/alpha.m3u8?sig=1', LIVE_MASTER);
+  now += 20_000;
+  await farm.tick();
+  now += 70_000;
+  await farm.tick();
+  const stream = farm.getPublicState().accounts.main.twitch.streams[0];
+  assert.equal(stream.live, true);
+  assert.equal(stream.status, 'watching');
+  assert.equal(stream.rendition.height, 160);
+  assert.ok(!farm.getPublicState().log.some((entry) => entry.code === 'channel-not-live'));
+  farm.dispose();
+});
+
+test('a failed live master request (offline channel) does not confirm the stream', async () => {
+  let now = 1_000_000;
+  let time = 0;
+  const { farm, fake } = makeFarm({
+    now: () => now,
+    probe: () => {
+      time += 20;
+      return { video: { width: 1920, height: 1080, paused: false, currentTime: time, readyState: 4 }, liveSignal: false, loggedIn: true, balance: 10, clicks: [] };
+    },
+  });
+  await farm.tick();
+  await fake.windows[0].webContents.servePlaylist('https://usher.ttvnw.net/api/v2/channel/hls/alpha.m3u8', 'Not found', { status: 404 });
+  now += 61_000;
+  await farm.tick();
+  assert.ok(farm.getPublicState().log.some((entry) => entry.code === 'channel-not-live'));
   farm.dispose();
 });

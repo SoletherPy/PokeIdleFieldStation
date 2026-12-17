@@ -311,3 +311,15 @@ test('page-scripts probe cleans up hideChat style element when toggled off', () 
     delete global.getComputedStyle;
   }
 });
+
+test('the quality guard intercepts live master playlists (Twitch usher v1/v2, Kick IVS) but not VODs', () => {
+  const { MASTER_PLAYLIST_URL_PATTERNS } = require('../electron/stream-farm/hls');
+  // CDP Fetch URL patterns: '*' matches any run of characters.
+  const matchers = MASTER_PLAYLIST_URL_PATTERNS.map((pattern) => new RegExp(`^${pattern.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`));
+  const intercepted = (url) => matchers.some((matcher) => matcher.test(url));
+  assert.equal(intercepted('https://usher.ttvnw.net/api/channel/hls/alpha.m3u8?sig=1'), true);
+  assert.equal(intercepted('https://usher.ttvnw.net/api/v2/channel/hls/faturetosl.m3u8?acmb=1&sig=2'), true);
+  assert.equal(intercepted('https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/us-west-2.196233775518.channel.q1Y9C8vZj4A1.m3u8?token=x'), true);
+  assert.equal(intercepted('https://usher.ttvnw.net/vod/v2/2906071983.m3u8?sig=3'), false);
+  assert.equal(intercepted('https://euc12.playlist.ttvnw.net/v1/playlist/abc.m3u8'), false);
+});

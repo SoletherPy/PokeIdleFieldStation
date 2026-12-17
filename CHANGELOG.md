@@ -4,6 +4,11 @@ All notable changes to PokeIdle Field Station are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Stream Farm live check**: a player only counts as watching once the channel's live HLS master playlist went through the quality guard (or the page shows its LIVE badge). Channels the game still lists as live but that are offline on Kick/Twitch (their page autoplays a VOD or preview, often at 1080p) are no longer reported as "Watching", earn no watch time, and are rested for 15 minutes so the player moves to a channel that is actually live. New "Not live" status and activity-log entry.
+- **Twitch lowest-quality guard**: Twitch's player now requests the live master playlist from `usher.ttvnw.net/api/v2/channel/hls/`, which the guard did not intercept (players ran at 360p–720p instead of 160p). Both usher endpoints are intercepted again; VOD playlists stay untouched.
+
 ## [0.3.1] - 2026-12-16
 
 ### Changed

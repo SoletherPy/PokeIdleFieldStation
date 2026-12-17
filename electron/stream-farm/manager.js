@@ -34,7 +34,13 @@ const SAVE_DEBOUNCE_MS = 15_000;
 const ISOLATED_WORLD_ID = 1207;
 const STREAM_VIEWPORT = Object.freeze({ width: 960, height: 540 });
 const OFFLINE_COOLDOWN_MS = 10 * 60_000;
+// The game's live list can lag behind the platform for a long time after a stream ends.
+const NOT_LIVE_COOLDOWN_MS = 15 * 60_000;
 const STALL_GRACE_MS = 75_000;
+// A player only counts as watching a live stream once the live HLS master playlist went
+// through the quality guard (or the page shows its LIVE badge). Offline channel pages play
+// VODs, clips or previews (often at 1080p) that earn no points.
+const LIVE_CONFIRM_GRACE_MS = 60_000;
 const RELOAD_MIN_INTERVAL_MS = 4 * 60_000;
 const PENDING_TIMEOUT_MS = 2 * 60_000;
 const INFO_MAX_AGE_MS = 30 * 60_000;
@@ -375,6 +381,7 @@ function createStreamFarm({
             if (rewritten) {
               stream.rendition = rewritten.chosen;
               stream.rewrites += 1;
+              stream.liveMasterAt = now();
               await send('Fetch.fulfillRequest', {
                 requestId,
                 responseCode: responseStatusCode,
@@ -454,6 +461,8 @@ function createStreamFarm({
       keepPainting: false,
       qualityGuard: false,
       rewrites: 0,
+      liveMasterAt: 0,
+      live: null,
       probing: false,
       lastError: null,
     };
@@ -511,6 +520,9 @@ function createStreamFarm({
     stream.raidStrikes = 0;
     stream.lastChestClickAt = 0;
     stream.lastError = null;
+    stream.live = null;
+    stream.rendition = null;
+    stream.quality = null;
     if (isAlive(stream)) stream.wc.loadURL(channelUrl(stream.platform, channel.login)).catch(() => {});
     addLog(stream.slotId, stream.platform, 'info', 'watch-switch', { channel: stream.name });
   }
@@ -557,6 +569,7 @@ function createStreamFarm({
     stream.lastProgressAt = 0;
     stream.playing = false;
     stream.raidStrikes = 0;
+    stream.live = null;
     stream.status = 'loading';
     stream.wc.loadURL(channelUrl(stream.platform, stream.login)).catch(() => {});
     addLog(stream.slotId, stream.platform, 'info', 'stream-reload', { channel: stream.name, reason });
@@ -789,10 +802,30 @@ function createStreamFarm({
     }
     stream.raidStrikes = 0;
 
+    // Live check: the live master playlist went through the quality guard since the page
+    // loaded, or the page shows its LIVE badge. Without the guard (e.g. DevTools hold the
+    // debugger) only the page signals are left.
+    const liveMasterSeen = stream.liveMasterAt > 0 && stream.liveMasterAt >= stream.loadedAt;
+    const liveConfirmed = liveMasterSeen || result.liveSignal === true;
+    const countsAsLive = liveConfirmed || (!stream.qualityGuard && !result.offlineSignal);
+    stream.live = liveConfirmed ? true : (countsAsLive ? null : false);
+    if (stream.qualityGuard && !liveConfirmed && t - stream.loadedAt >= LIVE_CONFIRM_GRACE_MS) {
+      stream.playing = false;
+      stream.accruedAt = null;
+      stream.status = 'offline';
+      const watcher = watcherFor(stream.slotId, stream.platform);
+      watcher.offlineUntil[stream.login] = t + NOT_LIVE_COOLDOWN_MS;
+      addLog(stream.slotId, stream.platform, 'warn', 'channel-not-live', { channel: stream.name });
+      stream.offlineStrikes = 0;
+      stream.stallStrikes = 0;
+      scheduleSync(500);
+      return;
+    }
+
     const video = result.video;
     if (video) {
       if (video.height > 0) stream.quality = { width: video.width, height: video.height };
-      if (stream.lastTime != null && video.currentTime > stream.lastTime + 0.5 && !video.paused) {
+      if (countsAsLive && stream.lastTime != null && video.currentTime > stream.lastTime + 0.5 && !video.paused) {
         if (!stream.playing) {
           stream.watchStartedAt = t;
           stream.accruedAt = t;
@@ -802,7 +835,7 @@ function createStreamFarm({
         stream.lastProgressAt = t;
         stream.stallStrikes = 0;
         stream.offlineStrikes = 0;
-      } else if (stream.playing && t - stream.lastProgressAt > 30_000) {
+      } else if (stream.playing && (!countsAsLive || t - stream.lastProgressAt > 30_000)) {
         stream.playing = false;
         stream.accruedAt = null;
         if (stream.paintingStopped) {
@@ -1346,6 +1379,7 @@ function createStreamFarm({
       quality: stream.quality,
       rendition: stream.rendition,
       qualityGuard: stream.qualityGuard,
+      live: stream.live,
       loggedIn: stream.loggedIn,
       balance: Number.isFinite(stream.balance) ? stream.balance : null,
       balanceAt: stream.balanceAt || null,

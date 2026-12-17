@@ -8,6 +8,8 @@
 
 const MASTER_PLAYLIST_URL_PATTERNS = Object.freeze([
   '*://usher.ttvnw.net/api/channel/hls/*.m3u8*',
+  // Twitch's player moved to the v2 usher endpoint (seen 2026-12); VODs use /vod/ and stay out.
+  '*://usher.ttvnw.net/api/v2/channel/hls/*.m3u8*',
   '*://*.playback.live-video.net/api/video/v1/*.m3u8*',
 ]);
 
