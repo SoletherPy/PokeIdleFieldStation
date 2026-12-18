@@ -112,11 +112,14 @@ function raceWithDeadline(promise, timeoutMs, task) {
 
 function clickGates(stream, probe, clickPoint) {
   const clicks = Array.isArray(probe?.clicks) ? probe.clicks : [];
+  let clicked = 0;
   for (const click of clicks) {
     if (click && (click.reason === 'gate' || click.reason === 'consent')) {
       clickPoint(stream, click);
+      clicked += 1;
     }
   }
+  return clicked;
 }
 
 function createRedemptionBroker({
@@ -287,6 +290,7 @@ function createRedemptionBroker({
         remaining,
       }) => {
         const readinessBudget = Math.min(readinessTimeoutMs, maxOpenMs);
+        let gateRounds = 0;
 
         while (!task.cancelled && !disposed) {
           const budgetLeft = remaining();
@@ -297,11 +301,19 @@ function createRedemptionBroker({
           if (probe && probe.__aborted) return { ok: false, detail: probe.__aborted };
           if (probe && probe.__timedOut) return { ok: false, detail: 'timeout' };
 
-          clickGates(stream, probe, clickPoint);
+          const clickedGates = gateRounds < 2 ? clickGates(stream, probe, clickPoint) : 0;
+          if (clickedGates > 0) gateRounds += 1;
           if (probe?.loggedIn === false) {
             return { ok: false, detail: 'signed-out' };
           }
-          if (probe?.loggedIn === true || Number.isFinite(probe?.balance)) {
+          // Wait for the clickable channel points button to mount, not only the navbar user
+          // menu: Twitch mounts user-menu-toggle seconds before community-points-summary, and
+          // Kick mounts chat-input before channel-points-button finishes loading.
+          const authOrBalanceReady = probe?.loggedIn === true || Number.isFinite(probe?.balance);
+          const pointsReady = probe?.hasPointsButton === true
+            ? authOrBalanceReady
+            : (probe?.hasPointsButton === undefined && Number.isFinite(probe?.balance));
+          if (pointsReady && clickedGates === 0) {
             break;
           }
           const readinessLeft = readinessBudget - elapsed();

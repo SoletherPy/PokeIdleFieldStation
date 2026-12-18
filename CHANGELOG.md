@@ -2,6 +2,14 @@
 
 All notable changes to PokeIdle Field Station are documented in this file.
 
+## [0.4.1] - 2026-12-18
+
+### Fixed
+
+- **Twitch channel-points redemption (`electron/stream-farm/`)**: `RedemptionBroker` now waits for the channel-points button to mount and for consent/gate clicks to settle before opening the panel (with opener retries), preventing false `points-button-missing` errors when logged in. Updated `page-scripts.js` and `manager.js` for Twitch's merged Bits & Channel Points UI: read `copo-balance-string` instead of concatenating Bits, exclude the bonus chest button when opening, dismiss the Power-ups & Rewards onboarding screen, switch to the Rewards tab, exclude Bits cards/checkout buttons, match inline-cost `Redeem` buttons, and report `signed-out` if the login modal opens.
+- **Kick channel-points redemption (`electron/stream-farm/`)**: targeted `channel-points-button` / `channel-points-error-button` and `#rewards-panel` (mobile Vaul drawer and desktop `[data-card]` `[data-expanded]`) instead of the Drops / Rewards Hub controls or unrelated dialogs; scoped `[data-state="closed"]` checks so Radix tooltip triggers stay clickable while unhovered; retried `channel-points-loading-button`; excluded Radix tooltip poppers and unrelated dialogs (promo/privacy/login) when `#rewards-panel` is closed; fixed reward title/cost parsing so Kick's leading numeric `<span dir="auto" title="...">` cost badge no longer shadows `<p title="...">` reward names; classified enabled narrow-viewport insufficient-points / out-of-stock buttons as unavailable; and captured Sonner error toasts.
+- **Stage capture timeout (`electron/window-chrome.js`)**: fixed `captureStageFrame` timeout timer `unref` handling on Node 22.
+
 ## [0.4.0] - 2026-12-17
 
 ### Added

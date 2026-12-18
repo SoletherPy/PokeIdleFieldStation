@@ -1014,31 +1014,65 @@ function createStreamFarm({
     return found;
   }
 
-  async function runRedeemSteps(stream, plan, onConfirmClick = null) {
+  async function runRedeemSteps(stream, plan, onConfirmClick = null, { openerAttempts = 1 } = {}) {
     const wasStopped = stream.paintingStopped;
     ensureStreamPainting(stream);
     if (wasStopped) await delay(80);
     try {
-      const opener = await locate(stream, { mode: 'opener' });
-      if (!opener.found) return { ok: false, detail: opener.detail };
+      const maxOpenerAttempts = Math.max(openerAttempts > 1 ? openerAttempts : 4, 1);
+      const opener = await retryLocate(
+        stream,
+        { mode: 'opener' },
+        maxOpenerAttempts,
+        700,
+        (found) => found.detail === 'points-button-loading' ||
+          (openerAttempts > 1 && (found.detail === 'points-button-missing' || found.detail === 'points-button-hidden')),
+      );
+      if (!opener.found) {
+        return { ok: false, detail: opener.detail === 'points-button-loading' ? 'points-button-missing' : opener.detail };
+      }
       if (!opener.panelOpen) {
         trustedClick(stream, opener.point);
         await delay(1_200);
       }
-      const reward = await retryLocate(
-        stream,
-        { mode: 'reward', type: plan.type, cost: plan.cost, keyword: BONUS_KEYWORDS[plan.type].source },
-        4,
-        800,
-        (found) => found.detail === 'rewards-loading' || found.detail === 'rewards-panel-missing',
-      );
-      if (!reward.found) {
+      let prepClicks = 0;
+      let reward = null;
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        reward = await locate(stream, {
+          mode: 'reward',
+          type: plan.type,
+          cost: plan.cost,
+          keyword: BONUS_KEYWORDS[plan.type].source,
+          preferRewardsTab: prepClicks < 2,
+        });
+        if (reward.found) break;
+        if ((reward.detail === 'rewards-onboarding' || reward.detail === 'rewards-filter-tab') && reward.point && prepClicks < 2) {
+          prepClicks += 1;
+          trustedClick(stream, reward.point);
+          await delay(1_000);
+          continue;
+        }
+        if (reward.detail !== 'rewards-loading' && reward.detail !== 'rewards-panel-missing' && reward.detail !== 'reward-hidden') {
+          break;
+        }
+        await delay(800);
+      }
+      if (!reward || !reward.found) {
         pressEscape(stream);
-        return { ok: false, detail: reward.detail, items: reward.items };
+        const detail = !reward || reward.detail === 'rewards-onboarding' || reward.detail === 'rewards-filter-tab'
+          ? 'rewards-loading'
+          : reward.detail;
+        return { ok: false, detail, items: reward?.items };
       }
       trustedClick(stream, reward.point);
       await delay(900);
-      const confirm = await retryLocate(stream, { mode: 'confirm' }, 4, 600, (found) => found.detail !== 'redeem-disabled');
+      const confirm = await retryLocate(
+        stream,
+        { mode: 'confirm' },
+        4,
+        600,
+        (found) => found.detail !== 'redeem-disabled' && found.detail !== 'signed-out',
+      );
       if (!confirm.found) {
         pressEscape(stream);
         return { ok: false, detail: confirm.detail, title: reward.title };
@@ -1135,7 +1169,7 @@ function createStreamFarm({
         return { loggedIn: null, balance: null, clicks: [] };
       }
     },
-    runRedeemSteps,
+    runRedeemSteps: (stream, plan, onConfirmClick) => runRedeemSteps(stream, plan, onConfirmClick, { openerAttempts: 4 }),
     destroyChannelWindow: (stream) => {
       destroyStream(stream);
       markDirty();

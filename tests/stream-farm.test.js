@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { rewriteMasterPlaylist, isMasterPlaylist } = require('../electron/stream-farm/hls');
-const { buildProbeScript } = require('../electron/stream-farm/page-scripts');
+const { buildProbeScript, buildLocateScript } = require('../electron/stream-farm/page-scripts');
 const {
   readPlatformInfo,
   normalizePlatformPreferences,
@@ -324,4 +324,436 @@ test('the quality guard intercepts live master playlists (Twitch usher v1/v2, Ki
   assert.equal(intercepted('https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/us-west-2.196233775518.channel.q1Y9C8vZj4A1.m3u8?token=x'), true);
   assert.equal(intercepted('https://usher.ttvnw.net/vod/v2/2906071983.m3u8?sig=3'), false);
   assert.equal(intercepted('https://euc12.playlist.ttvnw.net/v1/playlist/abc.m3u8'), false);
+});
+
+function makeMiniDom(tree, { href = 'https://www.twitch.tv/rodil', width = 960, height = 540 } = {}) {
+  const matchesSimple = (node, simple) => {
+    if (!node || !simple) return false;
+    let rest = simple.trim();
+    const tagMatch = /^[a-z0-9-]+/i.exec(rest);
+    if (tagMatch) {
+      if (node.tagName !== tagMatch[0].toUpperCase()) return false;
+      rest = rest.slice(tagMatch[0].length);
+    }
+    while (rest.length) {
+      if (rest[0] === '#') {
+        const m = /^#([a-z0-9_-]+)/i.exec(rest);
+        if (!m || node.id !== m[1]) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '.') {
+        const m = /^\.([a-z0-9_-]+)/i.exec(rest);
+        const classes = String(node.className || '').split(/\s+/).filter(Boolean);
+        if (!m || !classes.includes(m[1])) return false;
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '[') {
+        const m = /^\[([a-z0-9_-]+)(?:(\*?=)"([^"]*)"(\s*i)?)?\]/i.exec(rest);
+        if (!m) return false;
+        const [, attr, op, val, ci] = m;
+        if (!node.hasAttribute(attr)) return false;
+        if (op) {
+          const actual = String(node.getAttribute(attr) ?? '');
+          const a = ci ? actual.toLowerCase() : actual;
+          const b = ci ? val.toLowerCase() : val;
+          if (op === '=' ? a !== b : !a.includes(b)) return false;
+        }
+        rest = rest.slice(m[0].length);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+  const matchesCompound = (node, selector, scope = null) => {
+    const trimmed = selector.trim();
+    if (trimmed.startsWith(':scope >')) {
+      const target = trimmed.slice(':scope >'.length).trim();
+      return node.parentElement === scope && matchesSimple(node, target);
+    }
+    const parts = trimmed.match(/(?:\[[^\]]*\]|[^\s])+/g) || [];
+    if (!matchesSimple(node, parts[parts.length - 1])) return false;
+    let cur = node.parentElement;
+    for (let i = parts.length - 2; i >= 0; i -= 1) {
+      while (cur && !matchesSimple(cur, parts[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+  const matchesSelectorList = (node, selectorList, scope = null) => (
+    selectorList.split(',').some((sel) => matchesCompound(node, sel, scope))
+  );
+  const build = (spec, parent = null) => {
+    const attrs = { ...(spec.attrs || {}) };
+    if (spec.id != null) attrs.id = spec.id;
+    if (spec.cls != null) attrs.class = spec.cls;
+    const node = {
+      tagName: (spec.tag || 'div').toUpperCase(),
+      id: attrs.id || '',
+      className: attrs.class || '',
+      type: attrs.type || '',
+      disabled: Boolean(spec.disabled),
+      parentElement: parent,
+      children: [],
+      _text: spec.text || '',
+      _shown: spec.shown !== false,
+      _rect: spec.rect || { left: 100, top: 100, width: 80, height: 32 },
+      get childElementCount() { return this.children.length; },
+      get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
+      getClientRects() { return this._shown ? [this._rect] : []; },
+      getBoundingClientRect() { return this._shown ? this._rect : { left: 0, top: 0, width: 0, height: 0 }; },
+      scrollIntoView() {},
+      matches(sel) { return matchesSelectorList(this, sel, null); },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (matchesSelectorList(cur, sel, null)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const child of n.children) {
+            if (matchesSelectorList(child, sel, this)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    };
+    for (const childSpec of spec.children || []) node.children.push(build(childSpec, node));
+    return node;
+  };
+  const root = build({ tag: 'body', children: tree });
+  const styleNode = { id: 'field-station-stream-farm-style', textContent: '', remove() {} };
+  const doc = {
+    title: 'Test',
+    head: { appendChild() {} },
+    documentElement: root,
+    getElementById: (id) => (id === 'field-station-stream-farm-style' ? styleNode : null),
+    createElement: () => styleNode,
+    querySelector: (sel) => root.querySelector(sel),
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+  };
+  return {
+    run(script) {
+      const prevDoc = global.document;
+      const prevLoc = global.location;
+      const prevWin = global.window;
+      global.document = doc;
+      global.location = { href };
+      global.window = { innerWidth: width, innerHeight: height };
+      try {
+        return eval(script); // eslint-disable-line no-eval
+      } finally {
+        if (prevDoc === undefined) delete global.document; else global.document = prevDoc;
+        if (prevLoc === undefined) delete global.location; else global.location = prevLoc;
+        if (prevWin === undefined) delete global.window; else global.window = prevWin;
+      }
+    },
+  };
+}
+
+test('page-scripts Twitch probe and locate handle merged Bits/Points, FTUE, filter tab, rewardListItem, and Redeem300', () => {
+  const dom = makeMiniDom([
+    { tag: 'button', attrs: { 'data-a-target': 'user-menu-toggle' } },
+    {
+      tag: 'div',
+      attrs: { 'data-test-selector': 'community-points-summary' },
+      children: [{
+        tag: 'button',
+        attrs: { 'aria-label': 'Bits and Points Balances' },
+        rect: { left: 630, top: 447, width: 100, height: 32 },
+        children: [
+          { tag: 'div', attrs: { 'data-test-selector': 'bits-balance-string' }, text: '100' },
+          { tag: 'div', attrs: { 'data-test-selector': 'copo-balance-string' }, text: '4,790' },
+        ],
+      }],
+    },
+  ]);
+  const probe = dom.run(buildProbeScript({ platform: 'twitch', hideChat: false }));
+  assert.equal(probe.loggedIn, true);
+  assert.equal(probe.balance, 4790);
+  assert.equal(probe.hasPointsButton, true);
+  const opener = dom.run(buildLocateScript({ platform: 'twitch', mode: 'opener' }));
+  assert.equal(opener.found, true);
+  assert.deepEqual(opener.point, { x: 680, y: 463 });
+
+  // Navbar mounted before community-points-summary -> hasPointsButton is false.
+  const loadingDom = makeMiniDom([{ tag: 'button', attrs: { 'data-a-target': 'user-menu-toggle' } }]);
+  const loadingProbe = loadingDom.run(buildProbeScript({ platform: 'twitch', hideChat: false }));
+  assert.equal(loadingProbe.loggedIn, true);
+  assert.equal(loadingProbe.hasPointsButton, false);
+
+  // FTUE "Get Started!" screen is detected as rewards-onboarding.
+  const ftueDom = makeMiniDom([{
+    tag: 'div',
+    cls: 'reward-center__content reward-center__content__with-bits-rewards',
+    children: [
+      { tag: 'img', attrs: { src: 'https://d3aqoihi2n8ty8.cloudfront.net/power-ups-and-rewards_ftue/powerups-and-rewards-ftue.jpg' } },
+      { tag: 'button', text: 'Get Started!', rect: { left: 700, top: 400, width: 120, height: 36 } },
+    ],
+  }]);
+  const ftueRes = ftueDom.run(buildLocateScript({ platform: 'twitch', mode: 'reward', type: 'xp', cost: 300, keyword: '\\bxp\\b' }));
+  assert.equal(ftueRes.found, false);
+  assert.equal(ftueRes.detail, 'rewards-onboarding');
+  assert.deepEqual(ftueRes.point, { x: 760, y: 418 });
+
+  // Merged panel switches to Rewards tab when unchecked, excludes Bits cards and footer balance buttons, and matches rewardListItem.
+  const makePanel = (checked) => makeMiniDom([{
+    tag: 'div',
+    cls: 'reward-center__content reward-center__content__with-bits-rewards',
+    children: [
+      {
+        tag: 'div',
+        attrs: { role: 'radiogroup' },
+        children: [
+          { tag: 'button', attrs: { 'data-a-target': 'reward-filter-all', role: 'radio', 'aria-checked': checked ? 'false' : 'true' }, text: 'All' },
+          { tag: 'button', attrs: { 'data-a-target': 'reward-filter-rewards', role: 'radio', 'aria-checked': checked ? 'true' : 'false' }, text: 'Rewards', rect: { left: 780, top: 80, width: 70, height: 28 } },
+        ],
+      },
+      {
+        tag: 'div',
+        cls: 'rewards-list',
+        children: [
+          { tag: 'div', cls: 'bitsRewardListItem--c2xvb', children: [{ tag: 'button', text: 'XP Power-Up300' }] },
+          { tag: 'div', cls: 'bitsCustomRewardListItem--TnppR', children: [{ tag: 'button', text: 'Bits XP300' }] },
+          {
+            tag: 'div',
+            cls: 'Layout-sc rewardListItem--RDA1N',
+            children: [
+              {
+                tag: 'button',
+                rect: { left: 640, top: 160, width: 92, height: 92 },
+                children: [
+                  { tag: 'img', attrs: { alt: 'Bônus +15% XP PokeIdle' } },
+                  { tag: 'div', attrs: { 'data-test-selector': 'cost' }, children: [{ tag: 'p', text: '300' }] },
+                ],
+              },
+              { tag: 'div', children: [{ tag: 'p', attrs: { title: 'Bônus +15% XP PokeIdle' }, text: 'Bônus +15% XP PokeIdle' }] },
+            ],
+          },
+        ],
+      },
+      { tag: 'button', attrs: { 'aria-label': 'You have 300 Rodoletas' }, text: '300' },
+    ],
+  }]);
+  const tabRes = makePanel(false).run(buildLocateScript({ platform: 'twitch', mode: 'reward', type: 'xp', cost: 300, keyword: '\\bxp\\b' }));
+  assert.equal(tabRes.detail, 'rewards-filter-tab');
+  const rewardRes = makePanel(true).run(buildLocateScript({ platform: 'twitch', mode: 'reward', type: 'xp', cost: 300, keyword: '\\bxp\\b' }));
+  assert.equal(rewardRes.found, true);
+  assert.equal(rewardRes.title, 'Bônus +15% XP PokeIdle');
+  assert.deepEqual(rewardRes.point, { x: 686, y: 206 });
+  assert.equal(rewardRes.items.length, 1);
+
+  // Also works when preferRewardsTab is false (Bits cards still excluded).
+  const noTabRes = makePanel(false).run(buildLocateScript({ platform: 'twitch', mode: 'reward', type: 'xp', cost: 300, keyword: '\\bxp\\b', preferRewardsTab: false }));
+  assert.equal(noTabRes.found, true);
+  assert.equal(noTabRes.title, 'Bônus +15% XP PokeIdle');
+
+  // Confirm button matches "Redeem300" (no whitespace) and rejects Bits checkout buttons; prefers entering transition pane.
+  const confirmDom = makeMiniDom([
+    { tag: 'div', cls: 'tw-transition', attrs: { 'aria-hidden': 'true' }, children: [{ tag: 'div', cls: 'reward-center__content', children: [{ tag: 'button', text: 'Stale' }] }] },
+    {
+      tag: 'div',
+      cls: 'reward-center__content',
+      children: [
+        { tag: 'button', text: 'Redeem 300 Bits' },
+        { tag: 'button', text: 'Redeem300', rect: { left: 700, top: 420, width: 140, height: 36 } },
+      ],
+    },
+  ]);
+  const confirmRes = confirmDom.run(buildLocateScript({ platform: 'twitch', mode: 'confirm' }));
+  assert.equal(confirmRes.found, true);
+  assert.deepEqual(confirmRes.point, { x: 770, y: 438 });
+});
+
+test('page-scripts Kick probe and locate target channel-points-button and #rewards-panel instead of drops/rewards-hub', () => {
+  // Loading button does not report hasPointsButton and yields points-button-loading.
+  const loadingDom = makeMiniDom([
+    { tag: 'header', children: [{ tag: 'button', attrs: { 'aria-label': 'Rewards' }, text: 'Rewards' }] },
+    {
+      tag: 'div',
+      id: 'chatroom-footer',
+      children: [
+        { tag: 'button', attrs: { 'data-testid': 'drops-panel-button', 'aria-label': 'Rewards' }, text: '1' },
+        { tag: 'button', attrs: { 'data-testid': 'channel-points-loading-button', 'aria-label': 'Channel Points' }, disabled: true },
+      ],
+    },
+  ], { href: 'https://kick.com/axt' });
+  const lp = loadingDom.run(buildProbeScript({ platform: 'kick', hideChat: false }));
+  assert.equal(lp.loggedIn, true);
+  assert.equal(lp.hasPointsButton, false);
+  assert.equal(loadingDom.run(buildLocateScript({ platform: 'kick', mode: 'opener' })).detail, 'points-button-loading');
+
+  // Ready channel-points-button is picked over drops-panel-button and header Rewards button; closed desktop card is ignored.
+  const readyDom = makeMiniDom([
+    { tag: 'header', children: [{ tag: 'button', attrs: { 'aria-label': 'Rewards' }, text: 'Rewards' }] },
+    {
+      tag: 'div',
+      id: 'chatroom-footer',
+      children: [
+        { tag: 'button', attrs: { 'data-testid': 'drops-panel-button', 'aria-label': 'Rewards' }, rect: { left: 10, top: 480, width: 32, height: 32 } },
+        {
+          tag: 'button',
+          // Kick wraps channel-points-button in Radix Tooltip.Trigger asChild, which sets data-state="closed" when unhovered.
+          attrs: { 'data-testid': 'channel-points-button', 'data-state': 'closed' },
+          rect: { left: 60, top: 480, width: 64, height: 32 },
+          children: [{ tag: 'span', attrs: { 'data-testid': 'channel-points-value' }, text: '260' }],
+        },
+        {
+          tag: 'div',
+          id: 'rewards-panel',
+          attrs: { 'data-card': '' },
+          rect: { left: 600, top: 200, width: 300, height: 0 },
+          children: [{ tag: 'div', attrs: { inert: '' }, rect: { left: 600, top: 200, width: 300, height: 0 } }],
+        },
+      ],
+    },
+    {
+      tag: 'div',
+      id: 'drops-panel',
+      attrs: { role: 'dialog', 'data-testid': 'drops-panel' },
+      children: [{ tag: 'button', text: 'Christmas102 mins to unlock' }],
+    },
+    {
+      tag: 'div',
+      id: 'radix-_r_6u_',
+      attrs: { role: 'dialog', 'data-state': 'open' },
+      children: [{ tag: 'button', text: 'Not now' }],
+    },
+    {
+      tag: 'div',
+      attrs: { 'data-radix-popper-content-wrapper': '' },
+      children: [{ tag: 'span', attrs: { role: 'tooltip' }, text: '260 channel points' }],
+    },
+  ], { href: 'https://kick.com/axt' });
+  const rp = readyDom.run(buildProbeScript({ platform: 'kick', hideChat: false }));
+  assert.equal(rp.hasPointsButton, true);
+  assert.equal(rp.balance, 260);
+  const opener = readyDom.run(buildLocateScript({ platform: 'kick', mode: 'opener' }));
+  assert.equal(opener.found, true);
+  assert.equal(opener.panelOpen, false);
+  assert.deepEqual(opener.point, { x: 92, y: 496 });
+
+  // Unrelated promo/tooltip dialogs must also stay ignored when #rewards-panel is absent (mobile < 1024px).
+  const mobileClosedDom = makeMiniDom([
+    {
+      tag: 'div',
+      id: 'chatroom-footer',
+      children: [{
+        tag: 'button',
+        attrs: { 'data-testid': 'channel-points-button', 'data-state': 'closed' },
+        rect: { left: 60, top: 480, width: 64, height: 32 },
+        children: [{ tag: 'span', attrs: { 'data-testid': 'channel-points-value' }, text: '260' }],
+      }],
+    },
+    {
+      tag: 'div',
+      id: 'radix-_r_6u_',
+      attrs: { role: 'dialog', 'data-state': 'open' },
+      children: [{ tag: 'button', text: 'Try 1080p' }, { tag: 'button', text: 'Not now' }],
+    },
+    {
+      tag: 'div',
+      attrs: { 'data-radix-popper-content-wrapper': '' },
+      children: [{ tag: 'span', attrs: { role: 'tooltip' }, text: '260 channel points' }],
+    },
+  ], { href: 'https://kick.com/axt' });
+  const mobileOpener = mobileClosedDom.run(buildLocateScript({ platform: 'kick', mode: 'opener' }));
+  assert.equal(mobileOpener.found, true);
+  assert.equal(mobileOpener.panelOpen, false);
+  assert.equal(
+    mobileClosedDom.run(buildLocateScript({ platform: 'kick', mode: 'reward', type: 'xp', cost: 200, keyword: '\\bxp\\b' })).detail,
+    'rewards-panel-missing',
+  );
+
+  // Open mobile Vaul drawer #rewards-panel matches reward when Kick renders the cost as
+  // <span dir="auto" title="200">200</span> before <p title="...">, disambiguating shared 1000 cost.
+  const drawerDom = makeMiniDom([{
+    tag: 'div',
+    id: 'rewards-panel',
+    attrs: { role: 'dialog', 'data-state': 'open' },
+    rect: { left: 0, top: 200, width: 960, height: 320 },
+    children: [
+      {
+        tag: 'button',
+        attrs: { type: 'button' },
+        rect: { left: 40, top: 260, width: 100, height: 100 },
+        children: [
+          { tag: 'div', children: [{ tag: 'div', children: [{ tag: 'span', attrs: { dir: 'auto', title: '200' }, text: '200' }] }] },
+          { tag: 'p', attrs: { title: 'Bônus +15% XP PokeIdle' }, text: 'Bônus +15% XP PokeIdle' },
+        ],
+      },
+      {
+        tag: 'button',
+        attrs: { type: 'button' },
+        rect: { left: 160, top: 260, width: 100, height: 100 },
+        children: [
+          { tag: 'div', children: [{ tag: 'div', children: [{ tag: 'span', attrs: { dir: 'auto', title: '1000' }, text: '1,000' }] }] },
+          { tag: 'p', attrs: { title: 'Bônus +15% XP PokeIdle (5h)' }, text: 'Bônus +15% XP PokeIdle (5h)' },
+        ],
+      },
+      {
+        tag: 'button',
+        attrs: { type: 'button' },
+        rect: { left: 280, top: 260, width: 100, height: 100 },
+        children: [
+          { tag: 'div', children: [{ tag: 'div', children: [{ tag: 'span', attrs: { dir: 'auto', title: '1000' }, text: '1,000' }] }] },
+          { tag: 'p', attrs: { title: 'Bônus de +15% Shiny Boost' }, text: 'Bônus de +15% Shiny Boost' },
+        ],
+      },
+    ],
+  }], { href: 'https://kick.com/axt' });
+  const xpRes = drawerDom.run(buildLocateScript({ platform: 'kick', mode: 'reward', type: 'xp', cost: 200, keyword: '\\bxp\\b' }));
+  assert.equal(xpRes.found, true);
+  assert.equal(xpRes.title, 'Bônus +15% XP PokeIdle');
+  const shinyRes = drawerDom.run(buildLocateScript({ platform: 'kick', mode: 'reward', type: 'shiny', cost: 1000, keyword: 'shiny' }));
+  assert.equal(shinyRes.found, true);
+  assert.equal(shinyRes.title, 'Bônus de +15% Shiny Boost');
+
+  // Expanded desktop #rewards-panel[data-card] > [data-expanded] works, mobile enabled "Need 50 more" returns redeem-disabled, and Sonner error toast is captured.
+  const confirmDom = makeMiniDom([
+    {
+      tag: 'div',
+      id: 'rewards-panel',
+      attrs: { 'data-card': '' },
+      rect: { left: 600, top: 200, width: 300, height: 300 },
+      children: [{
+        tag: 'div',
+        attrs: { 'data-expanded': '' },
+        rect: { left: 600, top: 200, width: 300, height: 300 },
+        children: [{ tag: 'button', attrs: { type: 'submit' }, text: 'Need 50 more points' }],
+      }],
+    },
+    { tag: 'li', attrs: { 'data-sonner-toast': '', 'data-type': 'error' }, text: 'Cannot redeem reward' },
+  ], { href: 'https://kick.com/axt' });
+  assert.equal(confirmDom.run(buildLocateScript({ platform: 'kick', mode: 'confirm' })).detail, 'redeem-disabled');
+  assert.equal(confirmDom.run(buildLocateScript({ platform: 'kick', mode: 'result' })).errorText, 'Cannot redeem reward');
+
+  // Kick primary submit button inside #rewards-panel form also matches in non-English locales.
+  const localizedConfirmDom = makeMiniDom([{
+    tag: 'div',
+    id: 'rewards-panel',
+    attrs: { role: 'dialog', 'data-state': 'open' },
+    rect: { left: 0, top: 200, width: 960, height: 320 },
+    children: [{
+      tag: 'form',
+      children: [{ tag: 'button', attrs: { type: 'submit', 'data-variant': 'primary', 'data-state': 'closed' }, text: '引き換える' }],
+    }],
+  }], { href: 'https://kick.com/axt' });
+  assert.equal(localizedConfirmDom.run(buildLocateScript({ platform: 'kick', mode: 'confirm' })).found, true);
 });

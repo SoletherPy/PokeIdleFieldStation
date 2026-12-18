@@ -663,6 +663,83 @@ test('RedemptionBroker clicks gate/consent targets, aborts on signed-out, enforc
   broker.dispose();
 });
 
+test('RedemptionBroker waits for hasPointsButton after loggedIn becomes true and settles gate/consent clicks', async () => {
+  let probeCalls = 0;
+  let redeemCalls = 0;
+  const clicked = [];
+  const broker = createRedemptionBroker({
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 500,
+    readinessTimeoutMs: 250,
+    logger: { warn() {} },
+    openChannelWindow: async ({ slotId, platform, channel }) => ({
+      slotId,
+      platform,
+      login: channel.login,
+      wc: { isDestroyed: () => false },
+    }),
+    probeChannelWindow: async () => {
+      probeCalls += 1;
+      if (probeCalls === 1) return { loggedIn: true, balance: null, hasPointsButton: false, clicks: [] };
+      if (probeCalls === 2) return { loggedIn: true, balance: 4790, hasPointsButton: true, clicks: [{ x: 10, y: 20, reason: 'consent' }] };
+      return { loggedIn: true, balance: 4790, hasPointsButton: true, clicks: [] };
+    },
+    clickPoint: (_stream, click) => { clicked.push(click.reason); },
+    runRedeemSteps: async () => {
+      redeemCalls += 1;
+      return { ok: true, title: 'Bônus +15% XP PokeIdle' };
+    },
+    destroyChannelWindow: async () => {},
+  });
+
+  const res = await broker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'rodil',
+    plan: { type: 'xp', login: 'rodil', cost: 300 },
+  });
+  assert.deepEqual(res, { ok: true, title: 'Bônus +15% XP PokeIdle' });
+  assert.equal(probeCalls, 3);
+  assert.equal(redeemCalls, 1);
+  assert.deepEqual(clicked, ['consent']);
+  broker.dispose();
+
+  // Stubborn consent banners stop being clicked after 2 rounds instead of stalling redemption.
+  let stubbornProbes = 0;
+  const stubbornClicks = [];
+  const stubbornBroker = createRedemptionBroker({
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 500,
+    readinessTimeoutMs: 250,
+    logger: { warn() {} },
+    openChannelWindow: async ({ slotId, platform, channel }) => ({
+      slotId,
+      platform,
+      login: channel.login,
+      wc: { isDestroyed: () => false },
+    }),
+    probeChannelWindow: async () => {
+      stubbornProbes += 1;
+      return { loggedIn: true, balance: 300, hasPointsButton: true, clicks: [{ x: 1, y: 1, reason: 'consent' }] };
+    },
+    clickPoint: (_stream, click) => { stubbornClicks.push(click.reason); },
+    runRedeemSteps: async () => ({ ok: true, title: 'XP' }),
+    destroyChannelWindow: async () => {},
+  });
+  const stubbornRes = await stubbornBroker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'rodil',
+    plan: { type: 'xp', login: 'rodil', cost: 300 },
+  });
+  assert.equal(stubbornRes.ok, true);
+  assert.equal(stubbornClicks.length, 2);
+  assert.equal(stubbornProbes, 3);
+  stubbornBroker.dispose();
+});
+
 // ============================================================================
 // 4. BalanceHistory, planner.js & Per-Channel +N Counter Reset
 // ============================================================================
@@ -2646,4 +2723,80 @@ test('kick-worker attaches URL-decoded session_token Bearer header in-origin on 
   assert.equal(envelope.channels.rodil.live, true);
   assert.equal(seenHeaders.get('https://kick.com/api/v2/channels/rodil/points').Authorization, 'Bearer 987654|kick_sanctum_secret_token_xyz123');
   assert.equal(JSON.stringify(envelope).includes('kick_sanctum_secret'), false);
+});
+
+test('Lite mode broker redemption retries loading opener, dismisses Twitch FTUE, and switches to Rewards tab', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 60_000_000 });
+  let openerCalls = 0;
+  let rewardCalls = 0;
+  const preferTabFlags = [];
+
+  const fake = createHybridFakeElectron({
+    liteSync: () => ({
+      ok: true,
+      loggedIn: true,
+      login: 'viewer',
+      channels: {
+        rodil: {
+          live: true,
+          watching: true,
+          channelId: '1',
+          broadcastId: 'b1',
+          balance: 1000,
+          balanceAt: Date.now(),
+          heartbeats: 2,
+          lastHeartbeatAt: Date.now(),
+        },
+      },
+      events: [],
+    }),
+    probe: () => ({ loggedIn: true, balance: 1000, hasPointsButton: true, clicks: [] }),
+    locate: (opts) => {
+      if (opts.mode === 'opener') {
+        openerCalls += 1;
+        if (openerCalls === 1) return { found: false, detail: 'points-button-loading', panelOpen: false };
+        return { found: true, point: { x: 10, y: 10 }, panelOpen: false };
+      }
+      if (opts.mode === 'reward') {
+        rewardCalls += 1;
+        preferTabFlags.push(opts.preferRewardsTab);
+        if (rewardCalls === 1) return { found: false, detail: 'rewards-onboarding', items: [], point: { x: 20, y: 20 } };
+        if (rewardCalls === 2) return { found: false, detail: 'rewards-filter-tab', items: [], point: { x: 30, y: 30 } };
+        return { found: true, point: { x: 40, y: 40 }, title: 'Bônus +15% XP PokeIdle', items: [] };
+      }
+      if (opts.mode === 'confirm') return { found: true, point: { x: 50, y: 50 } };
+      return { found: true, errorText: null };
+    },
+  });
+
+  let config = { accounts: { main: { twitch: { enabled: true, mode: 'lite', autoRedeem: false } } } };
+  const player = sampleTwitchPlayer([{ login: 'rodil', nome: 'Rodil', aoVivo: true, ativo: true }]);
+  player.twitch.recompensas = [{ tipo: 'xp', custo: 300 }];
+
+  const farm = createStreamFarm({
+    BrowserWindow: fake.BrowserWindow,
+    WebContentsView: fake.WebContentsView,
+    accountIds: ['main'],
+    prepareSession: (s) => `persist:pokeidle-${s}`,
+    getPlayer: () => player,
+    getConfig: () => config,
+    updateConfig: (next) => { config = next; },
+    logger: { info() {}, warn() {} },
+    liteOptions: {
+      workerBuilders: TEST_LITE_WORKER_BUILDERS,
+      brokerOptions: { pollIntervalMs: 10, cooldownMs: 5, maxOpenMs: 25_000 },
+    },
+  });
+
+  await settleWithFakeTimers(t, farm.tick());
+  const res = await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 80);
+  assert.deepEqual(res, { status: 'sent' });
+  assert.equal(openerCalls, 2);
+  assert.equal(rewardCalls, 3);
+  assert.deepEqual(preferTabFlags, [true, true, false]);
+  const fullWin = fake.windows.find((w) => w.options.width === 960);
+  const clicks = fullWin.webContents.inputs.filter((ev) => ev.type === 'mouseUp').map((ev) => [ev.x, ev.y]);
+  assert.deepEqual(clicks, [[10, 10], [20, 20], [30, 30], [40, 40], [50, 50]]);
+  assert.equal(fullWin.isDestroyed(), true);
+  farm.dispose();
 });

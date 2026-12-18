@@ -21,12 +21,20 @@ function streamPageProbe(options) {
     offlineSignal: false,
     balance: null,
     balanceText: null,
+    hasPointsButton: false,
     clicks: [],
   };
   const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const textOf = (el) => clean(el && el.textContent);
   const labelOf = (el) => clean(el && (el.getAttribute('aria-label') || el.getAttribute('title')));
-  const isShown = (el) => Boolean(el && el.getClientRects().length > 0);
+  const isShown = (el) => Boolean(
+    el &&
+    el.getClientRects().length > 0 &&
+    !(typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) &&
+    !(typeof el.closest === 'function' && el.closest(
+      '[inert], .tw-transition[aria-hidden="true"], [role="dialog"][data-state="closed"], [data-radix-popper-content-wrapper][data-state="closed"], [data-vaul-drawer][data-state="closed"]',
+    )),
+  );
   const pointOf = (el, reason) => {
     el.scrollIntoView({ block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect();
@@ -125,12 +133,24 @@ function streamPageProbe(options) {
     ));
     const summary = document.querySelector('[data-test-selector="community-points-summary"], .community-points-summary');
     if (summary) {
-      const balanceEl = summary.querySelector('[data-test-selector="balance-string"]');
-      result.balanceText = textOf(balanceEl || summary);
-      result.balance = parseBalance(result.balanceText);
+      // Twitch merged Bits and Channel Points into one button using copo-balance-string for points.
+      const balanceEl = summary.querySelector('[data-test-selector="copo-balance-string"], [data-test-selector="balance-string"]');
+      const hasBitsBalance = Boolean(summary.querySelector('[data-test-selector="bits-balance-string"]'));
+      if (balanceEl || !hasBitsBalance) {
+        result.balanceText = textOf(balanceEl || summary);
+        result.balance = parseBalance(result.balanceText);
+      }
       const chestIcon = summary.querySelector('.claimable-bonus__icon');
-      const chest = (chestIcon && chestIcon.closest('button'))
+      const chestFromIcon = chestIcon && chestIcon.closest('button');
+      const openerBtn = (balanceEl && balanceEl.closest('button'))
+        || summary.querySelector('button[aria-label*="points" i], button[aria-label*="pontos" i], button[aria-label*="puntos" i], button[aria-label*="punti" i]')
+        || Array.from(summary.querySelectorAll('button')).find((button) => button !== chestFromIcon && isShown(button));
+      result.hasPointsButton = Boolean(
+        openerBtn && isShown(openerBtn) && !openerBtn.disabled && openerBtn.getAttribute('aria-disabled') !== 'true',
+      );
+      const chest = chestFromIcon
         || Array.from(summary.querySelectorAll('button')).find((button) => (
+          button !== openerBtn &&
           !(balanceEl && button.contains(balanceEl)) &&
           /claim|bonus|b[oô]nus|resgatar|reclamar|recoger|cobrar/i.test(labelOf(button))
         ));
@@ -142,8 +162,14 @@ function streamPageProbe(options) {
     const authButtons = Array.from(navScope.querySelectorAll('button, a, [href*="/login"], [data-testid*="login" i]')).filter((el) => (
       isShown(el) && (authPattern.test(textOf(el)) || /login/i.test(el.getAttribute('data-testid') || ''))
     ));
+    const kickPointsBtn = Array.from(document.querySelectorAll(
+      'button[data-testid="channel-points-button"], button[data-testid="channel-points-error-button"]',
+    )).find(isShown) || null;
+    const kickLoadingBtn = !kickPointsBtn
+      ? (Array.from(document.querySelectorAll('button[data-testid="channel-points-loading-button"]')).find(isShown) || null)
+      : null;
     if (authButtons.length) result.loggedIn = false;
-    else if (document.querySelector('[data-testid="user-menu"], [data-testid="navbar-user-menu"], #chat-input, [data-testid="chat-input"], div[contenteditable="true"]')) {
+    else if (kickPointsBtn || kickLoadingBtn || document.querySelector('[data-testid="user-menu"], [data-testid="navbar-user-menu"], #chat-input, [data-testid="chat-input"], div[contenteditable="true"]')) {
       result.loggedIn = true;
     }
     const leafText = (pattern) => Array.from(document.querySelectorAll('span, div, button, p')).some((el) => (
@@ -151,16 +177,45 @@ function streamPageProbe(options) {
     ));
     result.liveSignal = leafText(/^(live|ao vivo|en vivo|en directo)$/i);
     result.offlineSignal = leafText(/^(offline|is offline|est[aá] offline|desconectado)$/i);
-    const pointsPattern = /channel points|pontos do canal|puntos del canal|\bpoints\b|\bpontos\b|\bpuntos\b/i;
-    const candidates = Array.from(document.querySelectorAll(
-      '[data-testid*="point" i], [data-testid*="reward" i], button[aria-label], button[title]',
-    )).filter((el) => isShown(el) && (pointsPattern.test(labelOf(el)) || /point|reward/i.test(el.getAttribute('data-testid') || '')));
-    for (const candidate of candidates) {
-      const value = parseBalance(textOf(candidate)) ?? parseBalance(labelOf(candidate));
+    const chatScope = document.querySelector('#chatroom-footer, #channel-chatroom');
+    const pointsPattern = /channel (points|rewards)|pontos do canal|recompensas do canal|puntos del canal|punti canale/i;
+    const fallbackPointsBtn = !kickPointsBtn && !kickLoadingBtn && chatScope
+      ? Array.from(chatScope.querySelectorAll('button')).find((button) => {
+        if (!isShown(button)) return false;
+        const tid = button.getAttribute('data-testid') || '';
+        if (tid && /drop|gift|shop|loading|sub|emote|setting|identity|rewards-hub/i.test(tid)) return false;
+        return pointsPattern.test(labelOf(button)) || pointsPattern.test(textOf(button)) || /channel-points/i.test(tid);
+      })
+      : null;
+    const activePointsBtn = kickPointsBtn || fallbackPointsBtn;
+    result.hasPointsButton = Boolean(
+      activePointsBtn && isShown(activePointsBtn) && !activePointsBtn.disabled && activePointsBtn.getAttribute('aria-disabled') !== 'true',
+    );
+    const kickValueEl = document.querySelector('[data-testid="channel-points-value"]');
+    if (kickValueEl) {
+      const value = parseBalance(textOf(kickValueEl));
       if (value != null) {
         result.balance = value;
-        result.balanceText = textOf(candidate) || labelOf(candidate);
-        break;
+        result.balanceText = textOf(kickValueEl);
+      }
+    }
+    if (result.balance == null) {
+      const scanScope = chatScope || document;
+      const candidates = Array.from(scanScope.querySelectorAll(
+        '[data-testid="channel-points-button"], button[aria-label], button[title]',
+      )).filter((el) => {
+        if (!isShown(el) || (typeof el.closest === 'function' && el.closest('header, nav'))) return false;
+        const tid = el.getAttribute('data-testid') || '';
+        if (tid && /drop|gift|shop|loading|sub|emote|setting|identity|rewards-hub/i.test(tid)) return false;
+        return tid === 'channel-points-button' || pointsPattern.test(labelOf(el));
+      });
+      for (const candidate of candidates) {
+        const value = parseBalance(textOf(candidate)) ?? parseBalance(labelOf(candidate));
+        if (value != null) {
+          result.balance = value;
+          result.balanceText = textOf(candidate) || labelOf(candidate);
+          break;
+        }
       }
     }
   }
@@ -178,12 +233,31 @@ function streamPageLocate(options) {
   const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const textOf = (el) => clean(el && el.textContent);
   const labelOf = (el) => clean(el && (el.getAttribute('aria-label') || el.getAttribute('title')));
-  const isShown = (el) => Boolean(el && el.getClientRects().length > 0);
+  // Restrict [data-state="closed"] to dialogs/popovers/drawers: Radix Tooltip triggers
+  // (such as Kick's channel-points-button) carry data-state="closed" while unhovered.
+  const isShown = (el) => Boolean(
+    el &&
+    el.getClientRects().length > 0 &&
+    !(typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) &&
+    !(typeof el.closest === 'function' && el.closest(
+      '[inert], .tw-transition[aria-hidden="true"], [role="dialog"][data-state="closed"], [data-radix-popper-content-wrapper][data-state="closed"], [data-vaul-drawer][data-state="closed"]',
+    )),
+  );
+  const isDisabled = (el) => Boolean(
+    el && (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')),
+  );
   const pointOf = (el) => {
-    el.scrollIntoView({ block: 'center', inline: 'center' });
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+    }
     const rect = el.getBoundingClientRect();
     if (!(rect.width > 0 && rect.height > 0)) return null;
-    return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.top + rect.height / 2);
+    if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
+      if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return null;
+    }
+    return { x, y };
   };
   const parseNumber = (raw) => {
     if (raw == null) return null;
@@ -211,30 +285,99 @@ function streamPageLocate(options) {
     const number = Number(digits);
     return Number.isFinite(number) ? Math.round(number * multiplier) : null;
   };
-  const twitchPanel = () => document.querySelector(
-    '.reward-center__content, [data-test-selector="reward-center-content"], #channel-points-reward-center-body, .reward-center-body, [aria-labelledby="channel-points-reward-center-header"]',
-  );
-  const dialogs = () => Array.from(document.querySelectorAll('[role="dialog"], [data-radix-popper-content-wrapper]')).filter(isShown);
-  const panel = () => (platform === 'twitch' ? (twitchPanel() || dialogs()[0]) : dialogs()[0]) || null;
-  const redeemPattern = /^(redeem|resgatar|canjear|einl[oö]sen|[eé]changer|riscatta|confirm|confirmar)\b/i;
+  const dialogs = () => Array.from(document.querySelectorAll('[role="dialog"], [data-radix-popper-content-wrapper]')).filter((el) => (
+    isShown(el) &&
+    !(
+      typeof el.getAttribute === 'function' &&
+      el.getAttribute('role') !== 'dialog' &&
+      typeof el.querySelector === 'function' &&
+      el.querySelector('[role="tooltip"], [data-radix-tooltip-content]')
+    )
+  ));
+  const twitchPanel = () => {
+    const matches = Array.from(document.querySelectorAll(
+      '.reward-center__content, [data-test-selector="reward-center-content"], #channel-points-reward-center-body, .reward-center-body, [aria-labelledby="channel-points-reward-center-header"]',
+    )).filter(isShown);
+    // Prefer the last match so an entering transition view wins over an exiting one.
+    return matches.length ? matches[matches.length - 1] : null;
+  };
+  const kickPanel = () => {
+    const el = document.querySelector('#rewards-panel');
+    // Kick always mounts the channel points panel as #rewards-panel (Vaul drawer on < 1024px,
+    // [data-card] on >= 1024px). Never fall back to arbitrary dialogs (e.g. promo/privacy/login
+    // dialogs or Radix tooltips), which would falsely report panelOpen: true or yield empty items.
+    if (!el) return null;
+    if (!el.getClientRects().length) return null;
+    if (
+      (typeof el.getAttribute === 'function' && el.getAttribute('data-state') === 'closed') ||
+      (typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) ||
+      (typeof el.closest === 'function' && el.closest('[inert]'))
+    ) {
+      return null;
+    }
+    // On desktop (>= 1024px) Kick keeps #rewards-panel mounted as a [data-card] and toggles [data-expanded] + inert.
+    if (typeof el.hasAttribute === 'function' && el.hasAttribute('data-card')) {
+      const expanded = typeof el.querySelector === 'function'
+        ? (el.querySelector(':scope > [data-expanded]') || el.querySelector('[data-expanded]'))
+        : null;
+      if (
+        !expanded ||
+        (typeof expanded.hasAttribute === 'function' && expanded.hasAttribute('inert')) ||
+        (typeof expanded.closest === 'function' && expanded.closest('[inert]'))
+      ) {
+        return null;
+      }
+      const er = expanded.getBoundingClientRect();
+      return er.height > 10 && er.width > 10 ? expanded : null;
+    }
+    const rect = el.getBoundingClientRect();
+    return rect.height > 10 && rect.width > 10 ? el : null;
+  };
+  const panel = () => (platform === 'twitch'
+    ? (twitchPanel() || dialogs().find((d) => (
+      !(typeof d.getAttribute === 'function' && d.getAttribute('aria-labelledby') === 'modal-root-header') &&
+      !(typeof d.matches === 'function' && d.matches('[id*="onetrust" i], [data-a-target*="consent" i]'))
+    )) || null)
+    : kickPanel());
+  // Use a non-letter lookahead instead of \b so "Redeem300" (button text + inline cost) still matches.
+  const redeemPattern = /^(redeem|resgatar|canjear|einl[oö]sen|[eé]changer|riscatta|confirm|confirmar)(?![a-z\u00c0-\u024f])/i;
 
   if (mode === 'opener') {
     let opener = null;
     if (platform === 'twitch') {
       const summary = document.querySelector('[data-test-selector="community-points-summary"], .community-points-summary');
-      const balanceEl = summary && summary.querySelector('[data-test-selector="balance-string"]');
-      opener = summary && ((balanceEl && balanceEl.closest('button')) || summary.querySelector('button'));
+      const balanceEl = summary && summary.querySelector('[data-test-selector="copo-balance-string"], [data-test-selector="balance-string"]');
+      const chestIcon = summary && summary.querySelector('.claimable-bonus__icon');
+      const chestBtn = chestIcon && chestIcon.closest('button');
+      opener = summary && (
+        (balanceEl && balanceEl.closest('button')) ||
+        summary.querySelector('button[aria-label*="points" i], button[aria-label*="pontos" i], button[aria-label*="puntos" i], button[aria-label*="punti" i]') ||
+        Array.from(summary.querySelectorAll('button')).find((button) => button !== chestBtn && isShown(button))
+      );
     } else {
-      const openerPattern = /channel (points|rewards)|recompensas do canal|pontos do canal|puntos del canal|recompensas del canal|^rewards$|^recompensas$/i;
-      opener = Array.from(document.querySelectorAll('button')).find((button) => (
-        isShown(button) && (
-          openerPattern.test(labelOf(button)) ||
-          openerPattern.test(textOf(button)) ||
-          /point|reward/i.test(button.getAttribute('data-testid') || '')
-        )
-      ));
+      const exact = Array.from(document.querySelectorAll(
+        'button[data-testid="channel-points-button"], button[data-testid="channel-points-error-button"]',
+      )).find(isShown);
+      if (exact) {
+        opener = exact;
+      } else {
+        const loading = Array.from(document.querySelectorAll('button[data-testid="channel-points-loading-button"]')).find(isShown);
+        if (loading) {
+          return { found: false, detail: 'points-button-loading', panelOpen: Boolean(panel()) };
+        }
+        const chatScope = document.querySelector('#chatroom-footer, #channel-chatroom');
+        const openerPattern = /channel (points|rewards)|recompensas do canal|pontos do canal|puntos del canal|punti canale/i;
+        const excludeTestId = /drop|gift|shop|loading|sub|emote|setting|identity|rewards-hub/i;
+        opener = Array.from((chatScope || document).querySelectorAll('button')).find((button) => {
+          if (!isShown(button) || (typeof button.closest === 'function' && button.closest('header, nav'))) return false;
+          const tid = button.getAttribute('data-testid') || '';
+          if (tid && excludeTestId.test(tid)) return false;
+          return openerPattern.test(labelOf(button)) || openerPattern.test(textOf(button)) || /channel-points/i.test(tid);
+        });
+      }
     }
     if (!opener) return { found: false, detail: 'points-button-missing', panelOpen: Boolean(panel()) };
+    if (isDisabled(opener)) return { found: false, detail: 'points-button-loading', panelOpen: Boolean(panel()) };
     const point = pointOf(opener);
     return point ? { found: true, point, panelOpen: Boolean(panel()) } : { found: false, detail: 'points-button-hidden' };
   }
@@ -243,7 +386,8 @@ function streamPageLocate(options) {
   if (mode === 'result') {
     const scope = root || document;
     const alertEls = Array.from(scope.querySelectorAll('[role="alert"], [data-test-selector*="error" i]'))
-      .concat(root ? Array.from(root.querySelectorAll('.tw-callout-message')) : []);
+      .concat(root ? Array.from(root.querySelectorAll('.tw-callout-message')) : [])
+      .concat(platform === 'kick' ? Array.from(document.querySelectorAll('[data-sonner-toast][data-type="error"]')) : []);
     const errorText = alertEls
       .filter(isShown)
       .map(textOf)
@@ -253,6 +397,32 @@ function streamPageLocate(options) {
   if (!root) return { found: false, detail: 'rewards-panel-missing' };
 
   if (mode === 'reward') {
+    if (platform === 'twitch') {
+      // Dismiss Twitch's first-time "Power-ups & Rewards" FTUE screen before scanning rewards.
+      const hasFtue = Boolean(root.querySelector('img[src*="power-ups-and-rewards_ftue"]'));
+      const hasFilterGroup = Boolean(root.querySelector('[data-a-target="reward-filter-rewards"], [data-a-target="reward-filter-all"]'));
+      if (hasFtue || !hasFilterGroup) {
+        const ftuePattern = /^(get started|come[cç]ar|empezar|comenzar|inizia|commencer|los geht'?s|vamos l[aá])!?$/i;
+        const ftueBtn = Array.from(root.querySelectorAll('button')).find((button) => (
+          isShown(button) &&
+          !isDisabled(button) &&
+          !(typeof button.closest === 'function' && button.closest('.rewards-popover-header')) &&
+          (ftuePattern.test(textOf(button)) || (hasFtue && !labelOf(button) && textOf(button).length > 0))
+        ));
+        if (ftueBtn) {
+          const ftuePoint = pointOf(ftueBtn);
+          if (ftuePoint) return { found: false, items: [], detail: 'rewards-onboarding', point: ftuePoint };
+        }
+      }
+      // Switch Twitch's merged "Power-ups & Rewards" panel to the Channel Points tab.
+      if (options.preferRewardsTab !== false) {
+        const rewardsTab = root.querySelector('button[data-a-target="reward-filter-rewards"]');
+        if (rewardsTab && isShown(rewardsTab) && rewardsTab.getAttribute('aria-checked') !== 'true') {
+          const tabPoint = pointOf(rewardsTab);
+          if (tabPoint) return { found: false, items: [], detail: 'rewards-filter-tab', point: tabPoint };
+        }
+      }
+    }
     const keyword = new RegExp(options.keyword, 'i');
     const bonusKeywords = {
       xp: /\b(xp|exp|experi[eê]ncia|experiencia|experience)\b/i,
@@ -263,22 +433,76 @@ function streamPageLocate(options) {
       .filter(([type]) => type !== options.type)
       .map(([, pattern]) => pattern);
     const numPattern = /-?\d{1,3}(?:[.,'\u00a0\u202f ]\d{3})+|-?\d+(?:[.,]\d+)?/g;
-    const entries = Array.from(root.querySelectorAll('button, [role="button"]'))
-      .filter(isShown)
+    const pureNumberPattern = /^\d{1,3}(?:[.,'\u00a0\u202f ]\d{3})*$|^\d+$/;
+    const isExcludedControl = (el) => {
+      const role = typeof el.getAttribute === 'function' ? el.getAttribute('role') : '';
+      if (role === 'radio' || role === 'tab') return true;
+      if (typeof el.closest !== 'function') return false;
+      if (el.closest('[role="radiogroup"], .rewards-popover-header, [data-testid*="prediction" i], [class*="prediction" i]')) {
+        return true;
+      }
+      if (platform === 'twitch') {
+        const bitsItem = el.closest(
+          '[class*="bitsRewardListItem" i], [class*="bitsCustomRewardListItem" i], [class*="bits-reward-list-item" i], [class*="bits-custom-reward-list-item" i]',
+        );
+        if (bitsItem && bitsItem !== root) return true;
+      }
+      return false;
+    };
+    const listScope = (platform === 'twitch' && root.querySelector('.rewards-list')) || root;
+    const entries = Array.from(listScope.querySelectorAll('button, [role="button"]'))
+      .filter((el) => isShown(el) && !isExcludedControl(el))
       .map((el) => {
-        const container = el.closest('[class*="reward-list-item" i], [data-test-selector*="reward" i], li') || el;
+        // Twitch's CSS module uses camelCase rewardListItem--<hash>; the title <p> is a sibling of <button>.
+        const matchedContainer = typeof el.closest === 'function'
+          ? el.closest('[class*="reward-list-item" i], [class*="rewardListItem" i], [data-test-selector*="reward-list-item" i], [data-test-selector*="custom-reward" i], li')
+          : null;
+        const container = matchedContainer && matchedContainer !== root && matchedContainer.querySelectorAll('button').length <= 1
+          ? matchedContainer
+          : el;
         const costNode = el.querySelector('[class*="cost" i], [data-test-selector*="cost" i], [data-a-target*="cost" i]')
-          || container.querySelector('[class*="cost" i], [data-test-selector*="cost" i], [data-a-target*="cost" i]');
-        const title = clean([labelOf(el), textOf(el), container !== el ? textOf(container) : ''].filter(Boolean).join(' '));
-        const costFromNode = costNode ? parseNumber(textOf(costNode)) : null;
-        const numbers = ((textOf(el) || title).match(numPattern) || []).map(parseNumber).filter((n) => n != null && n > 0);
-        let cost = costFromNode;
+          || (container !== el && container.querySelector('[class*="cost" i], [data-test-selector*="cost" i], [data-a-target*="cost" i]'));
+        let cost = costNode ? parseNumber(textOf(costNode)) : null;
         if (cost == null) {
+          const numericLeaf = Array.from(el.querySelectorAll('div, span, p')).find((node) => (
+            node.childElementCount === 0 && pureNumberPattern.test(textOf(node))
+          ));
+          if (numericLeaf) {
+            const rawTitle = typeof numericLeaf.getAttribute === 'function' ? clean(numericLeaf.getAttribute('title')) : '';
+            cost = parseNumber(pureNumberPattern.test(rawTitle) ? rawTitle : textOf(numericLeaf));
+          }
+        }
+        // Kick renders the cost as <span dir="auto" title="200">200</span> before <p title="...">;
+        // querySelector('p[title], span[title]') would return the numeric span first in DOM order.
+        const isTextTitle = (node) => {
+          const value = clean(node && typeof node.getAttribute === 'function' && node.getAttribute('title'));
+          return value.length > 0 && value.replace(/[\d.,\u00a0\u202f'\s]/g, '').length > 0;
+        };
+        const findTitleEl = (scope) => (
+          Array.from(scope.querySelectorAll('p[title]')).find(isTextTitle)
+          || Array.from(scope.querySelectorAll('span[title]')).find(isTextTitle)
+          || null
+        );
+        const titleEl = findTitleEl(el) || (container !== el ? findTitleEl(container) : null);
+        const imgEl = el.querySelector('img[alt]');
+        const labeled = [
+          labelOf(el),
+          titleEl ? clean(titleEl.getAttribute('title')) : '',
+          imgEl ? clean(imgEl.getAttribute('alt')) : '',
+        ].filter(Boolean);
+        const titleParts = [];
+        for (const part of labeled) {
+          if (!titleParts.some((existing) => existing.includes(part))) titleParts.push(part);
+        }
+        const fallbackText = container !== el ? textOf(container) : textOf(el);
+        const title = clean(titleParts.length ? titleParts.join(' ') : fallbackText);
+        if (cost == null) {
+          const numbers = ((textOf(el) || fallbackText).match(numPattern) || []).map(parseNumber).filter((n) => n != null && n > 0);
           cost = numbers.includes(options.cost) ? options.cost : (numbers.length ? numbers[0] : null);
         }
         return { el, text: title, cost };
       })
-      .filter((entry) => entry.cost != null && entry.text.replace(/[\d.,\s]/g, '').length > 1);
+      .filter((entry) => entry.cost != null && entry.cost > 0 && entry.text.replace(/[\d.,\s]/g, '').length > 1);
     const items = entries.slice(0, 30).map((entry) => ({ title: entry.text.slice(0, 80), cost: entry.cost }));
     const sameCost = entries.filter((entry) => entry.cost === options.cost);
     const byKeyword = sameCost.filter((entry) => keyword.test(entry.text));
@@ -293,11 +517,44 @@ function streamPageLocate(options) {
   }
 
   if (mode === 'confirm') {
-    const buttons = Array.from(root.querySelectorAll('button')).filter(isShown);
-    const confirm = buttons.find((button) => button.matches('[data-test-selector="RequiredPoints"], [data-test-selector*="redeem" i]'))
-      || buttons.find((button) => redeemPattern.test(textOf(button)) || redeemPattern.test(labelOf(button)));
-    if (!confirm) return { found: false, detail: 'redeem-button-missing' };
-    if (confirm.disabled || confirm.getAttribute('aria-disabled') === 'true') return { found: false, detail: 'redeem-disabled' };
+    const buttons = Array.from(root.querySelectorAll('button')).filter((button) => {
+      if (!isShown(button)) return false;
+      if (typeof button.closest === 'function' && button.closest('[role="radiogroup"], .rewards-popover-header, [class*="rewardListItem" i], [class*="reward-list-item" i]')) {
+        return false;
+      }
+      if (platform === 'twitch' && (/\bbits?\b/i.test(textOf(button)) || /\bbits?\b/i.test(labelOf(button)))) {
+        return false;
+      }
+      return true;
+    });
+    const hasRedeemSelector = (button) => Boolean(
+      (typeof button.matches === 'function' && button.matches('[data-test-selector="RequiredPoints"], [data-test-selector*="redeem" i]')) ||
+      (typeof button.querySelector === 'function' && button.querySelector('[data-test-selector="RequiredPoints"], [data-test-selector*="redeem" i]')),
+    );
+    const confirm = buttons.find(hasRedeemSelector)
+      || buttons.find((button) => redeemPattern.test(textOf(button)) || redeemPattern.test(labelOf(button)))
+      || (platform === 'kick'
+        ? buttons.find((button) => (
+          button.type === 'submit' &&
+          typeof button.getAttribute === 'function' &&
+          button.getAttribute('data-variant') === 'primary' &&
+          typeof button.closest === 'function' &&
+          Boolean(button.closest('form'))
+        ))
+        : null);
+    if (!confirm) {
+      if (platform === 'twitch' && dialogs().some((d) => typeof d.getAttribute === 'function' && d.getAttribute('aria-labelledby') === 'modal-root-header')) {
+        return { found: false, detail: 'signed-out' };
+      }
+      // On narrow viewports (< 1024px) Kick renders insufficient-points / out-of-stock submit buttons enabled.
+      const unavailablePattern = /not enough|insufficient|out of stock|sold out|cooldown|faltam|insuficiente|esgotad|agotad|esaurit|ausverkauft|[eé]puis[eé]|plus assez|need \d/i;
+      const unavailable = buttons.find((button) => (
+        (button.type === 'submit' || isDisabled(button)) && unavailablePattern.test(textOf(button))
+      ));
+      if (unavailable) return { found: false, detail: 'redeem-disabled' };
+      return { found: false, detail: 'redeem-button-missing' };
+    }
+    if (isDisabled(confirm)) return { found: false, detail: 'redeem-disabled' };
     const point = pointOf(confirm);
     return point ? { found: true, point } : { found: false, detail: 'redeem-button-hidden' };
   }
