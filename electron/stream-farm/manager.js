@@ -23,6 +23,7 @@ const {
   filterFreshBalances,
   eligibleChannels,
   pickChannels,
+  streamSupportsReward,
   planRedemption,
   affordableRedemptions,
 } = require('./planner');
@@ -38,7 +39,14 @@ const SYNC_DEBOUNCE_MS = 2_000;
 const SAVE_DEBOUNCE_MS = 15_000;
 const ISOLATED_WORLD_ID = 1207;
 const STREAM_VIEWPORT = Object.freeze({ width: 960, height: 540 });
+// Kick switches from its stacked mobile layout (chat below the fold + Vaul drawer) to its
+// pinned right-sidebar desktop layout at >= 1024px, avoiding vertical chat-load layout shifts.
+const KICK_BROKER_VIEWPORT = Object.freeze({ width: 1080, height: 640 });
+const BROKER_FRAME_RATE = 15;
 const OFFLINE_COOLDOWN_MS = 10 * 60_000;
+const CHANNEL_REWARD_COOLDOWN_MS = 30 * 60_000;
+const CHANNEL_REWARDS_TTL_MS = 30 * 60_000;
+const CHANNEL_UNAVAILABLE_DETAILS = new Set(['reward-not-found', 'reward-ambiguous', 'redeem-disabled']);
 // The game's live list can lag behind the platform for a long time after a stream ends.
 const NOT_LIVE_COOLDOWN_MS = 15 * 60_000;
 const STALL_GRACE_MS = 75_000;
@@ -266,6 +274,8 @@ function createStreamFarm({
         failures: 0,
         lastFailure: null,
         offlineUntil: {},
+        channelRewards: {},
+        rewardUnavailableUntil: {},
         localBonusUntil: {},
         redemptions: [],
         fallbackReason: null,
@@ -422,13 +432,13 @@ function createStreamFarm({
     });
   }
 
-  function createStream(watcher, index, channel, { silent = false } = {}) {
+  function createStream(watcher, index, channel, { silent = false, viewport = STREAM_VIEWPORT, frameRate = 1 } = {}) {
     const partition = prepareSession(watcher.slotId);
     const win = new BrowserWindow({
       show: false,
       skipTaskbar: true,
-      width: STREAM_VIEWPORT.width,
-      height: STREAM_VIEWPORT.height,
+      width: viewport.width,
+      height: viewport.height,
       title: `Stream farm · ${watcher.platform}`,
       webPreferences: {
         partition,
@@ -480,8 +490,9 @@ function createStreamFarm({
     };
     const { wc } = stream;
     // Painting is the expensive part of a hidden page; one frame per second while loading,
-    // then pause offscreen painting once playback is confirmed.
-    wc.setFrameRate(1);
+    // then pause offscreen painting once playback is confirmed (transient broker windows use
+    // a faster frame rate so scroll/modal animations settle cleanly).
+    wc.setFrameRate(frameRate);
     wc.setAudioMuted(true);
     wc.setImageAnimationPolicy?.('noAnimation');
     guardNavigation(wc, watcher.platform, { interactive: false });
@@ -1014,30 +1025,88 @@ function createStreamFarm({
     return found;
   }
 
+  async function dismissBlockingOverlays(stream) {
+    if (!isAlive(stream)) return 0;
+    try {
+      const probe = await stream.wc.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{
+        code: buildProbeScript({ platform: stream.platform, hideChat: true, autoplay: false }),
+      }]);
+      const clicks = Array.isArray(probe?.clicks) ? probe.clicks : [];
+      let clicked = 0;
+      for (const click of clicks) {
+        if (click && (click.reason === 'gate' || click.reason === 'consent')) {
+          trustedClick(stream, click);
+          clicked += 1;
+        }
+      }
+      return clicked;
+    } catch {
+      return 0;
+    }
+  }
+
+  async function locateOpenerWithRecovery(stream, maxAttempts, allowMissingRetries) {
+    let found = null;
+    let lastOccluder = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      found = await locate(stream, { mode: 'opener' });
+      if (found.occluder) lastOccluder = found.occluder;
+      if (found.found) {
+        if (found.scrolled && !found.panelOpen) {
+          await delay(150);
+          const settled = await locate(stream, { mode: 'opener' });
+          if (settled.occluder) lastOccluder = settled.occluder;
+          if (settled.found) return settled;
+          found = settled;
+        } else {
+          return found;
+        }
+      }
+      if (found.detail === 'points-button-occluded') {
+        if (attempt + 1 < maxAttempts) {
+          const clicked = await dismissBlockingOverlays(stream);
+          if (clicked === 0) pressEscape(stream);
+          await delay(700);
+          continue;
+        }
+        break;
+      }
+      const canRetry = found.detail === 'points-button-loading' ||
+        (allowMissingRetries && (found.detail === 'points-button-missing' || found.detail === 'points-button-hidden'));
+      if (!canRetry || attempt + 1 >= maxAttempts) break;
+      await delay(700);
+    }
+    return lastOccluder && found && !found.occluder ? { ...found, occluder: lastOccluder } : found;
+  }
+
   async function runRedeemSteps(stream, plan, onConfirmClick = null, { openerAttempts = 1 } = {}) {
     const wasStopped = stream.paintingStopped;
+    const prevFps = typeof stream.wc?.getFrameRate === 'function' ? stream.wc.getFrameRate() : 1;
     ensureStreamPainting(stream);
+    try { stream.wc?.setFrameRate?.(BROKER_FRAME_RATE); } catch {}
     if (wasStopped) await delay(80);
     try {
       const maxOpenerAttempts = Math.max(openerAttempts > 1 ? openerAttempts : 4, 1);
-      const opener = await retryLocate(
-        stream,
-        { mode: 'opener' },
-        maxOpenerAttempts,
-        700,
-        (found) => found.detail === 'points-button-loading' ||
-          (openerAttempts > 1 && (found.detail === 'points-button-missing' || found.detail === 'points-button-hidden')),
-      );
-      if (!opener.found) {
-        return { ok: false, detail: opener.detail === 'points-button-loading' ? 'points-button-missing' : opener.detail };
+      const opener = await locateOpenerWithRecovery(stream, maxOpenerAttempts, openerAttempts > 1);
+      if (!opener || !opener.found) {
+        const rawDetail = opener?.detail || 'points-button-missing';
+        const detail = rawDetail === 'points-button-loading'
+          ? 'points-button-missing'
+          : (rawDetail === 'points-button-occluded' ? 'rewards-panel-missing' : rawDetail);
+        return { ok: false, detail, ...(opener?.occluder ? { occluder: opener.occluder } : {}) };
       }
+      let openerClicks = 0;
+      const maxOpenerClicks = 3;
+      let lastOccluder = opener.occluder || null;
       if (!opener.panelOpen) {
+        openerClicks = 1;
         trustedClick(stream, opener.point);
         await delay(1_200);
       }
       let prepClicks = 0;
+      let missingAfterLastClick = 0;
       let reward = null;
-      for (let attempt = 0; attempt < 6; attempt += 1) {
+      for (let attempt = 0; attempt < 8; attempt += 1) {
         reward = await locate(stream, {
           mode: 'reward',
           type: plan.type,
@@ -1052,6 +1121,26 @@ function createStreamFarm({
           await delay(1_000);
           continue;
         }
+        if (reward.detail === 'rewards-panel-missing') {
+          if (openerClicks < maxOpenerClicks) {
+            await delay(350);
+            const retryOpener = await locateOpenerWithRecovery(stream, 2, false);
+            if (retryOpener?.occluder) lastOccluder = retryOpener.occluder;
+            if (retryOpener?.panelOpen) {
+              missingAfterLastClick = 0;
+              continue;
+            }
+            if (retryOpener?.found && !retryOpener.panelOpen) {
+              openerClicks += 1;
+              missingAfterLastClick = 0;
+              trustedClick(stream, retryOpener.point);
+              await delay(1_200);
+              continue;
+            }
+          }
+          missingAfterLastClick += 1;
+          if (openerClicks >= maxOpenerClicks && missingAfterLastClick >= 3) break;
+        }
         if (reward.detail !== 'rewards-loading' && reward.detail !== 'rewards-panel-missing' && reward.detail !== 'reward-hidden') {
           break;
         }
@@ -1062,7 +1151,7 @@ function createStreamFarm({
         const detail = !reward || reward.detail === 'rewards-onboarding' || reward.detail === 'rewards-filter-tab'
           ? 'rewards-loading'
           : reward.detail;
-        return { ok: false, detail, items: reward?.items };
+        return { ok: false, detail, items: reward?.items, ...(lastOccluder ? { occluder: lastOccluder } : {}) };
       }
       trustedClick(stream, reward.point);
       await delay(900);
@@ -1085,6 +1174,7 @@ function createStreamFarm({
       if (result.errorText) return { ok: false, detail: 'page-error', errorText: result.errorText, title: reward.title };
       return { ok: true, title: reward.title };
     } finally {
+      try { if (isAlive(stream)) stream.wc?.setFrameRate?.(prevFps || 1); } catch {}
       if (stream.playing) pauseStreamPainting(stream);
     }
   }
@@ -1101,7 +1191,7 @@ function createStreamFarm({
     watcher.blockedUntil = 0;
     // Until the game sends fresh state, assume the bonus got its time so it is not bought twice.
     if (watcher.info?.bonusUntil) {
-      const minutes = watcher.info.minutes || 60;
+      const minutes = Number(pending.minutes) > 0 ? Number(pending.minutes) : (watcher.info.minutes || 60);
       const known = Number(watcher.info.bonusUntil[pending.type]) || 0;
       const until = Number(extra.until) || (how === 'state' ? known : Math.max(now(), known) + minutes * 60_000);
       watcher.localBonusUntil[pending.type] = { until, at: now() };
@@ -1116,7 +1206,7 @@ function createStreamFarm({
   function recordFailure(watcher, detail, extra = {}) {
     const pending = watcher.pending;
     watcher.pending = null;
-    if (!extra.manual) {
+    if (!extra.manual && !extra.retryAlternate) {
       watcher.failures += 1;
       const backoff = Math.min(MAX_BACKOFF_MS, 5 * 60_000 * 2 ** Math.max(0, watcher.failures - 1));
       watcher.blockedUntil = now() + backoff;
@@ -1128,6 +1218,7 @@ function createStreamFarm({
         retryMinutes: Math.round(backoff / 60_000),
         ...(extra.items ? { items: extra.items.slice(0, 6).map((item) => `${item.title} (${item.cost})`).join(' | ') } : {}),
         ...(extra.errorText ? { errorText: extra.errorText } : {}),
+        ...(extra.occluder ? { occluder: extra.occluder } : {}),
       });
     } else {
       watcher.lastFailure = { detail, at: now(), ...extra };
@@ -1138,7 +1229,9 @@ function createStreamFarm({
         retryMinutes: 0,
         ...(extra.items ? { items: extra.items.slice(0, 6).map((item) => `${item.title} (${item.cost})`).join(' | ') } : {}),
         ...(extra.errorText ? { errorText: extra.errorText } : {}),
+        ...(extra.occluder ? { occluder: extra.occluder } : {}),
       });
+      if (extra.retryAlternate) scheduleSync(3_000);
     }
     emitChange();
   }
@@ -1147,7 +1240,8 @@ function createStreamFarm({
   const broker = createRedemptionBroker({
     openChannelWindow: ({ slotId, platform, channel }) => {
       const watcher = watcherFor(slotId, platform);
-      const stream = createStream(watcher, 0, channel, { silent: true });
+      const viewport = platform === 'kick' ? KICK_BROKER_VIEWPORT : STREAM_VIEWPORT;
+      const stream = createStream(watcher, 0, channel, { silent: true, viewport, frameRate: BROKER_FRAME_RATE });
       markDirty();
       return stream;
     },
@@ -1233,6 +1327,71 @@ function createStreamFarm({
 
   const REDEEM_CANCEL_DETAILS = new Set(['stopped', 'hibernated', 'disposed', 'cancelled']);
 
+  function pruneUnavailableKeys(watcher, login, t) {
+    const map = watcher.rewardUnavailableUntil[login];
+    if (!map) return null;
+    const active = [];
+    for (const [key, until] of Object.entries(map)) {
+      if (until <= t) delete map[key];
+      else active.push(key);
+    }
+    if (!active.length) {
+      delete watcher.rewardUnavailableUntil[login];
+      return null;
+    }
+    return active;
+  }
+
+  function channelRewardsFor(watcher, stream, t) {
+    if (Array.isArray(stream.rewards)) return stream.rewards;
+    const cached = watcher.channelRewards[stream.login];
+    if (cached && t - cached.at < CHANNEL_REWARDS_TTL_MS && Array.isArray(cached.items)) {
+      return cached.items;
+    }
+    return null;
+  }
+
+  function buildPlannerInfo(watcher, t) {
+    if (!watcher.info) return null;
+    // Bonus timers the farm just bought count until the game state catches up or expires.
+    const bonusUntil = { ...watcher.info.bonusUntil };
+    for (const [type, local] of Object.entries(watcher.localBonusUntil)) {
+      if (local.until <= t || watcher.infoAt > local.at + 60_000) delete watcher.localBonusUntil[type];
+      else bonusUntil[type] = Math.max(Number(bonusUntil[type]) || 0, local.until);
+    }
+    return { ...watcher.info, bonusUntil };
+  }
+
+  function buildPlannerStreams(watcher, prefs, t) {
+    const mode = effectiveModeFor(watcher, prefs);
+    return activeStreamsFor(watcher, prefs).map((stream) => ({
+      login: stream.login,
+      balance: stream.balance,
+      rewards: channelRewardsFor(watcher, stream, t),
+      unavailable: pruneUnavailableKeys(watcher, stream.login, t),
+      redeemable: stream.loggedIn !== false && stream.status !== 'loading' && stream.status !== 'error' &&
+        (mode === 'lite' ? stream.live !== false : isAlive(stream)),
+    }));
+  }
+
+  function recordRedeemChannelMetadata(watcher, prefs, plan, outcome, manual) {
+    const t = now();
+    if (Array.isArray(outcome.items) && outcome.items.length > 0 && plan.login) {
+      watcher.channelRewards[plan.login] = { items: outcome.items, at: t };
+    }
+    if (!CHANNEL_UNAVAILABLE_DETAILS.has(outcome.detail) || !plan.login) {
+      return false;
+    }
+    watcher.rewardUnavailableUntil[plan.login] ??= {};
+    watcher.rewardUnavailableUntil[plan.login][`${plan.type}:${Math.round(plan.cost)}`] = t + CHANNEL_REWARD_COOLDOWN_MS;
+    if (manual || !watcher.info || !getPlayer(watcher.slotId)) return false;
+    const alt = planRedemption(buildPlannerInfo(watcher, t), prefs, buildPlannerStreams(watcher, prefs, t), {
+      now: t,
+      blockedUntil: 0,
+    });
+    return Boolean(alt);
+  }
+
   async function executeRedemption(watcher, plan, { manual = false } = {}) {
     const prefs = preferencesFor(watcher.slotId, watcher.platform);
     const mode = effectiveModeFor(watcher, prefs);
@@ -1262,6 +1421,7 @@ function createStreamFarm({
               channel: channelName,
               login: vStream.login,
               cost: plan.cost,
+              minutes: plan.minutes || null,
               title,
               manual,
               at: now(),
@@ -1279,7 +1439,8 @@ function createStreamFarm({
             return { status: 'sent' };
           }
           if (!pendingSet || watcher.pending) {
-            recordFailure(watcher, outcome.detail, { ...outcome, type: plan.type, channel: channelName, manual });
+            const retryAlternate = recordRedeemChannelMetadata(watcher, prefs, plan, outcome, manual);
+            recordFailure(watcher, outcome.detail, { ...outcome, type: plan.type, channel: channelName, manual, retryAlternate });
             return { status: 'failed', detail: outcome.detail };
           }
           return { status: 'sent' };
@@ -1290,6 +1451,7 @@ function createStreamFarm({
             channel: channelName,
             login: vStream.login,
             cost: plan.cost,
+            minutes: plan.minutes || null,
             title: outcome.title,
             manual,
             at: now(),
@@ -1324,6 +1486,7 @@ function createStreamFarm({
           channel: stream.name,
           login: stream.login,
           cost: plan.cost,
+          minutes: plan.minutes || null,
           title,
           manual,
           at: now(),
@@ -1340,7 +1503,8 @@ function createStreamFarm({
           return { status: 'sent' };
         }
         if (!pendingSet || watcher.pending) {
-          recordFailure(watcher, outcome.detail, { ...outcome, type: plan.type, channel: stream.name, manual });
+          const retryAlternate = recordRedeemChannelMetadata(watcher, prefs, plan, outcome, manual);
+          recordFailure(watcher, outcome.detail, { ...outcome, type: plan.type, channel: stream.name, manual, retryAlternate });
           return { status: 'failed', detail: outcome.detail };
         }
         // Game event already settled watcher.pending during the post-click delay.
@@ -1352,6 +1516,7 @@ function createStreamFarm({
           channel: stream.name,
           login: stream.login,
           cost: plan.cost,
+          minutes: plan.minutes || null,
           title: outcome.title,
           manual,
           at: now(),
@@ -1388,21 +1553,11 @@ function createStreamFarm({
     if (watcher.busy) return;
     checkPending(watcher);
     if (watcher.pending || !watcher.info || !getPlayer(watcher.slotId)) return;
-    // Bonus timers the farm just bought count until the game state catches up or expires.
     const t = now();
-    const bonusUntil = { ...watcher.info.bonusUntil };
-    for (const [type, local] of Object.entries(watcher.localBonusUntil)) {
-      if (local.until <= t || watcher.infoAt > local.at + 60_000) delete watcher.localBonusUntil[type];
-      else bonusUntil[type] = Math.max(Number(bonusUntil[type]) || 0, local.until);
-    }
-    const mode = effectiveModeFor(watcher, prefs);
-    const streams = activeStreamsFor(watcher, prefs);
-    const plan = planRedemption({ ...watcher.info, bonusUntil }, prefs, streams.map((stream) => ({
-      login: stream.login,
-      balance: stream.balance,
-      redeemable: stream.loggedIn !== false && stream.status !== 'loading' && stream.status !== 'error' &&
-        (mode === 'lite' ? stream.live !== false : isAlive(stream)),
-    })), { now: t, blockedUntil: watcher.blockedUntil });
+    const plan = planRedemption(buildPlannerInfo(watcher, t), prefs, buildPlannerStreams(watcher, prefs, t), {
+      now: t,
+      blockedUntil: watcher.blockedUntil,
+    });
     if (plan) await executeRedemption(watcher, plan);
   }
 
@@ -1593,6 +1748,7 @@ function createStreamFarm({
     if (opts.autoRedeem === true || opts.enabled === true || opts.mode !== undefined) {
       watcher.blockedUntil = 0;
       watcher.failures = 0;
+      watcher.rewardUnavailableUntil = {};
       if (opts.enabled === true) watcher.fallbackReason = null;
     }
     markDirty();
@@ -1623,6 +1779,7 @@ function createStreamFarm({
     if (!reward) return { status: 'no-reward' };
     const prefs = preferencesFor(slotId, platform);
     const mode = effectiveModeFor(watcher, prefs);
+    const t = now();
     const candidates = activeStreamsFor(watcher, prefs)
       .filter((stream) => (
         (mode === 'lite' ? stream.live !== false : isAlive(stream)) &&
@@ -1633,11 +1790,53 @@ function createStreamFarm({
         Number(right.loggedIn !== false) - Number(left.loggedIn !== false) ||
         (right.balance ?? -1) - (left.balance ?? -1)
       ));
-    const stream = candidates[0];
-    if (!stream) return { status: 'no-stream' };
-    if (stream.loggedIn === false) return { status: 'signed-out' };
-    if (Number.isFinite(stream.balance) && stream.balance < reward.cost) return { status: 'not-enough', balance: stream.balance, cost: reward.cost };
-    const result = await executeRedemption(watcher, { type, login: stream.login, cost: reward.cost }, { manual: true });
+    if (!candidates.length) return { status: 'no-stream' };
+    const signedIn = candidates.filter((stream) => stream.loggedIn !== false);
+    if (!signedIn.length) return { status: 'signed-out' };
+
+    const canAfford = (stream, cost) => !Number.isFinite(stream.balance) || stream.balance >= cost;
+    const withCtx = signedIn.map((stream) => ({
+      stream,
+      ctx: {
+        login: stream.login,
+        rewards: channelRewardsFor(watcher, stream, t),
+        unavailable: pruneUnavailableKeys(watcher, stream.login, t),
+      },
+    }));
+
+    let chosenPlan = null;
+    const baseMatch = withCtx.find(({ stream, ctx }) => (
+      canAfford(stream, reward.cost) && streamSupportsReward(ctx, { type, cost: reward.cost })
+    ));
+    if (baseMatch) {
+      chosenPlan = { type, login: baseMatch.stream.login, cost: reward.cost };
+    } else if (Array.isArray(info.packs) && info.packs.length) {
+      const minutesPerRedeem = info.minutes || 60;
+      const packHoursList = [...new Set(info.packs.map((hours) => Math.round(Number(hours) || 0)).filter((hours) => hours > 1))]
+        .sort((a, b) => a - b);
+      for (const packHours of packHoursList) {
+        const packCost = Math.round(reward.cost * packHours);
+        const packMatch = withCtx.find(({ stream, ctx }) => (
+          canAfford(stream, packCost) && streamSupportsReward(ctx, { type, cost: packCost }, { requireExplicit: true })
+        ));
+        if (packMatch) {
+          chosenPlan = {
+            type,
+            login: packMatch.stream.login,
+            cost: packCost,
+            hours: packHours,
+            minutes: minutesPerRedeem * packHours,
+          };
+          break;
+        }
+      }
+    }
+    if (!chosenPlan) {
+      const fallback = signedIn.find((stream) => canAfford(stream, reward.cost));
+      if (!fallback) return { status: 'not-enough', balance: signedIn[0].balance, cost: reward.cost };
+      chosenPlan = { type, login: fallback.login, cost: reward.cost };
+    }
+    const result = await executeRedemption(watcher, chosenPlan, { manual: true });
     emitChange();
     return result;
   }
@@ -1646,6 +1845,8 @@ function createStreamFarm({
     assertTarget(slotId, platform);
     const watcher = watcherFor(slotId, platform);
     watcher.offlineUntil = {};
+    watcher.channelRewards = {};
+    watcher.rewardUnavailableUntil = {};
     watcher.fallbackReason = null;
     for (const stream of watcher.streams) reloadStream(stream, 'manual');
     liteScheduler.reloadWatcher(slotId, platform);
@@ -1986,6 +2187,7 @@ function createStreamFarm({
 
 module.exports = {
   STREAM_VIEWPORT,
+  KICK_BROKER_VIEWPORT,
   isAllowedStreamUrl,
   createStreamFarm,
   cleanLogin,

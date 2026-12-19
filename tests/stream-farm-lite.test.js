@@ -42,6 +42,7 @@ const {
   KICK_PUBLIC_WS_CLIENT_TOKEN,
   parseKickChannelInfo,
   parseKickPointsBalance,
+  parseKickChannelRewards,
   buildKickViewerFrames,
   buildKickWorkerBootstrapScript,
   buildKickWorkerSyncScript,
@@ -53,7 +54,7 @@ const {
   pickChannels,
   readPlatformInfo,
 } = require('../electron/stream-farm/planner');
-const { createStreamFarm } = require('../electron/stream-farm/manager');
+const { createStreamFarm, KICK_BROKER_VIEWPORT } = require('../electron/stream-farm/manager');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const STREAM_FARM_DIR = path.join(REPO_ROOT, 'electron', 'stream-farm');
@@ -2798,5 +2799,298 @@ test('Lite mode broker redemption retries loading opener, dismisses Twitch FTUE,
   const clicks = fullWin.webContents.inputs.filter((ev) => ev.type === 'mouseUp').map((ev) => [ev.x, ev.y]);
   assert.deepEqual(clicks, [[10, 10], [20, 20], [30, 30], [40, 40], [50, 50]]);
   assert.equal(fullWin.isDestroyed(), true);
+  farm.dispose();
+});
+
+test('kick-worker polls /rewards?is_enabled=true, excludes disabled/paused/input rewards, and validates cleanly', async () => {
+  class FakeWS {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      setImmediate(() => this.onopen?.());
+    }
+    send(data) { this.sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  const rewardList = [
+    { id: '1', title: 'Bônus +15% XP PokeIdle', cost: 200, is_enabled: false, is_paused: false, is_user_input_required: false },
+    { id: '2', title: 'Bônus +15% XP PokeIdle (3h)', cost: 600, is_enabled: true, is_paused: false, is_user_input_required: false },
+    { id: '3', title: 'Bônus +15% XP PokeIdle (5h)', cost: 1000, is_enabled: true, is_paused: true, is_user_input_required: false },
+    { id: '4', title: 'Custom Shoutout', cost: 500, is_enabled: true, is_paused: false, is_user_input_required: true },
+  ];
+  assert.deepEqual(parseKickChannelRewards({ data: rewardList }), [
+    { title: 'Bônus +15% XP PokeIdle (3h)', cost: 600 },
+  ]);
+
+  let rewardsFetches = 0;
+  const makeJson = (obj) => ({
+    ok: true,
+    status: 200,
+    headers: new Map([['content-type', 'application/json']]),
+    text: async () => JSON.stringify(obj),
+  });
+  const sandbox = {
+    async fetch(url) {
+      if (url.endsWith('/api/internal/settings/global')) return makeJson({});
+      if (url.endsWith('/api/v2/channels/denissnider/info')) {
+        return makeJson({ id: 55, slug: 'denissnider', livestream: { id: 901, is_live: true, vod_id: 'vod-55', viewer_count: 100 } });
+      }
+      if (url.endsWith('/api/v2/channels/denissnider/points')) return makeJson({ data: { points: 1250 } });
+      if (url.endsWith('/api/v2/channels/denissnider/rewards?is_enabled=true')) {
+        rewardsFetches += 1;
+        return makeJson({ data: rewardList });
+      }
+      if (url === 'https://websockets.kick.com/viewer/v1/token') return makeJson({ data: { token: 'ws_tok_55' } });
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+    WebSocket: FakeWS,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(buildKickWorkerBootstrapScript(), ctx);
+  const raw1 = await vm.runInContext(buildKickWorkerSyncScript({ channels: ['denissnider'], pollNow: true }), ctx);
+  const env1 = validateWorkerEnvelope(raw1);
+  assert.equal(rewardsFetches, 1);
+  assert.deepEqual(env1.channels.denissnider.rewards, [{ title: 'Bônus +15% XP PokeIdle (3h)', cost: 600 }]);
+
+  // Subsequent sync within the 10-minute rewards TTL uses cached rewards without refetching.
+  const raw2 = await vm.runInContext(buildKickWorkerSyncScript({ channels: ['denissnider'], pollNow: true }), ctx);
+  const env2 = validateWorkerEnvelope(raw2);
+  assert.equal(rewardsFetches, 1);
+  assert.deepEqual(env2.channels.denissnider.rewards, [{ title: 'Bônus +15% XP PokeIdle (3h)', cost: 600 }]);
+});
+
+test('Kick Lite broker uses 1080x640 desktop viewport, recovers from occluded/missed opener clicks, and routes around channels missing 1h rewards', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 70_000_000 });
+  let openerCalls = 0;
+  let rewardCalls = 0;
+  let probeCallsOnChannel = 0;
+  let overlayDismissed = false;
+  let panelOpened = false;
+
+  const fake = createHybridFakeElectron({
+    liteSync: () => ({
+      ok: true,
+      loggedIn: true,
+      login: 'kick_viewer',
+      channels: {
+        denissnider: {
+          live: true,
+          watching: true,
+          channelId: '10',
+          broadcastId: 'b10',
+          balance: 1250,
+          balanceAt: Date.now(),
+          heartbeats: 2,
+          lastHeartbeatAt: Date.now(),
+          rewards: [
+            { title: 'Bônus +15% XP PokeIdle (3h)', cost: 600 },
+            { title: 'Bônus +15% XP PokeIdle (5h)', cost: 1000 },
+          ],
+        },
+        yetz: {
+          live: true,
+          watching: true,
+          channelId: '20',
+          broadcastId: 'b20',
+          balance: 500,
+          balanceAt: Date.now(),
+          heartbeats: 2,
+          lastHeartbeatAt: Date.now(),
+          rewards: [
+            { title: 'Bônus +15% XP PokeIdle', cost: 200 },
+            { title: 'Bônus +15% XP PokeIdle (3h)', cost: 600 },
+          ],
+        },
+      },
+      events: [],
+    }),
+    probe: (_opts, wc) => {
+      probeCallsOnChannel += 1;
+      const dismissed = wc.inputs.some((ev) => ev.type === 'mouseUp' && ev.x === 88 && ev.y === 99);
+      const clicks = !dismissed && openerCalls >= 1 ? [{ x: 88, y: 99, reason: 'consent' }] : [];
+      return { loggedIn: true, balance: 500, hasPointsButton: true, clicks };
+    },
+    locate: (opts, wc) => {
+      const dismissed = wc.inputs.some((ev) => ev.type === 'mouseUp' && ev.x === 88 && ev.y === 99);
+      if (dismissed) overlayDismissed = true;
+      if (opts.mode === 'opener') {
+        openerCalls += 1;
+        // Simulate opener click #1 missing because overlay appeared, then overlay dismissed -> click #2 opens panel.
+        if (openerCalls === 2 && !dismissed) {
+          return { found: false, detail: 'points-button-occluded', occluder: 'div#onetrust-banner-sdk', panelOpen: false };
+        }
+        return { found: true, point: { x: 15, y: 25 }, panelOpen: panelOpened };
+      }
+      if (opts.mode === 'reward') {
+        rewardCalls += 1;
+        const openerClicks = wc.inputs.filter((ev) => ev.type === 'mouseUp' && ev.x === 15 && ev.y === 25).length;
+        if (openerClicks < 2) {
+          return { found: false, detail: 'rewards-panel-missing' };
+        }
+        panelOpened = true;
+        return { found: true, point: { x: 45, y: 55 }, title: 'Bônus +15% XP PokeIdle', items: [] };
+      }
+      if (opts.mode === 'confirm') return { found: true, point: { x: 65, y: 75 } };
+      return { found: true, errorText: null };
+    },
+  });
+
+  let config = {
+    accounts: { main: { kick: { enabled: true, mode: 'lite', autoRedeem: true, bonuses: ['xp'] } } },
+  };
+  const player = {
+    kick: {
+      vinculado: true,
+      login: 'kick_viewer',
+      pct: 15,
+      minutos: 60,
+      recompensas: [{ tipo: 'xp', custo: 200 }],
+      pacotes: [3, 5, 10],
+      bonus: { xp: 0 },
+      oficiais: [
+        { slug: 'denissnider', nome: 'DenisSnider', aoVivo: true, ativo: true, espectadores: 500 },
+        { slug: 'yetz', nome: 'yetz', aoVivo: true, ativo: true, espectadores: 400 },
+      ],
+    },
+  };
+
+  const farm = createStreamFarm({
+    BrowserWindow: fake.BrowserWindow,
+    WebContentsView: fake.WebContentsView,
+    accountIds: ['main'],
+    prepareSession: (s) => `persist:pokeidle-${s}`,
+    getPlayer: () => player,
+    getConfig: () => config,
+    updateConfig: (next) => { config = next; },
+    logger: { info() {}, warn() {} },
+    liteOptions: {
+      workerBuilders: TEST_LITE_WORKER_BUILDERS,
+      brokerOptions: { pollIntervalMs: 10, cooldownMs: 5, maxOpenMs: 25_000 },
+    },
+  });
+
+  await settleWithFakeTimers(t, farm.tick(), 250, 120);
+  const kickState = farm.getPublicState().accounts.main.kick;
+  const startLog = farm.getPublicState().log.find((entry) => entry.code === 'redeem-start');
+  assert.ok(kickState.pending, 'redemption succeeded after skipping DenisSnider and recovering from occluded opener');
+  assert.equal(kickState.pending.channel, 'yetz');
+  assert.equal(startLog.params.cost, 200);
+  assert.equal(overlayDismissed, true, 'dismissed late-arriving consent overlay during opener retry');
+  assert.ok(openerCalls >= 3, 're-located opener after panel failed to open on first click');
+
+  const kickBrokerWin = fake.windows.find((w) => w.options.width === KICK_BROKER_VIEWPORT.width);
+  assert.ok(kickBrokerWin, 'Kick broker opened with desktop 1080x640 viewport');
+  assert.equal(kickBrokerWin.options.height, KICK_BROKER_VIEWPORT.height);
+  assert.equal(kickBrokerWin.webContents.urls[0], 'https://kick.com/yetz');
+  assert.equal(kickBrokerWin.isDestroyed(), true);
+  assert.ok(probeCallsOnChannel >= 2);
+  assert.ok(rewardCalls >= 2);
+  farm.dispose();
+});
+
+test('Reactive reward-not-found caches channel items, switches to alternate watched channel without long backoff, and falls back to enabled 3h pack', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 80_000_000 });
+  let yetzBalance = 500;
+  const redeemedUrls = [];
+
+  const fake = createHybridFakeElectron({
+    liteSync: () => ({
+      ok: true,
+      loggedIn: true,
+      login: 'kick_viewer',
+      channels: {
+        // Simulate worker without pre-fetched rewards (or Browser-mode-style unknown rewards)
+        denissnider: { live: true, watching: true, channelId: '10', balance: 1250, balanceAt: Date.now(), heartbeats: 2 },
+        yetz: { live: true, watching: true, channelId: '20', balance: yetzBalance, balanceAt: Date.now(), heartbeats: 2 },
+      },
+      events: [],
+    }),
+    probe: () => ({ loggedIn: true, balance: 1250, hasPointsButton: true, clicks: [] }),
+    locate: (opts, wc) => {
+      const url = wc.urls.at(-1) || '';
+      if (opts.mode === 'opener') return { found: true, point: { x: 10, y: 10 }, panelOpen: false };
+      if (opts.mode === 'reward') {
+        if (url.endsWith('/denissnider') && opts.cost === 200) {
+          return {
+            found: false,
+            detail: 'reward-not-found',
+            items: [
+              { title: 'Bônus +15% XP PokeIdle (3h)', cost: 600 },
+              { title: 'Bônus +15% XP PokeIdle (5h)', cost: 1000 },
+            ],
+          };
+        }
+        redeemedUrls.push(`${url}#${opts.cost}`);
+        return { found: true, point: { x: 20, y: 20 }, title: `XP (${opts.cost})`, items: [] };
+      }
+      if (opts.mode === 'confirm') return { found: true, point: { x: 30, y: 30 } };
+      return { found: true, errorText: null };
+    },
+  });
+
+  let config = {
+    accounts: { main: { kick: { enabled: true, mode: 'lite', autoRedeem: true, bonuses: ['xp'] } } },
+  };
+  const player = {
+    kick: {
+      vinculado: true,
+      login: 'kick_viewer',
+      pct: 15,
+      minutos: 60,
+      recompensas: [{ tipo: 'xp', custo: 200 }],
+      pacotes: [3, 5, 10],
+      bonus: { xp: 0 },
+      oficiais: [
+        { slug: 'denissnider', nome: 'DenisSnider', aoVivo: true, ativo: true, espectadores: 500 },
+        { slug: 'yetz', nome: 'yetz', aoVivo: true, ativo: true, espectadores: 400 },
+      ],
+    },
+  };
+
+  const farm = createStreamFarm({
+    BrowserWindow: fake.BrowserWindow,
+    WebContentsView: fake.WebContentsView,
+    accountIds: ['main'],
+    prepareSession: (s) => `persist:pokeidle-${s}`,
+    getPlayer: () => player,
+    getConfig: () => config,
+    updateConfig: (next) => { config = next; },
+    logger: { info() {}, warn() {} },
+    liteOptions: {
+      workerBuilders: TEST_LITE_WORKER_BUILDERS,
+      brokerOptions: { pollIntervalMs: 10, cooldownMs: 5, maxOpenMs: 25_000 },
+    },
+  });
+
+  // Tick 1: tries richest channel (DenisSnider @ 200) -> reward-not-found, caches DenisSnider's 3h/5h items,
+  // marks denissnider:xp:200 unavailable, and does NOT set watcher-wide blockedUntil because yetz can pay 200.
+  await settleWithFakeTimers(t, farm.tick(), 250, 120);
+  let kickState = farm.getPublicState().accounts.main.kick;
+  assert.equal(kickState.blockedUntil, null, 'no watcher-wide backoff when alternate channel can redeem');
+
+  // Tick 2: immediately redeems 200 pts on yetz!
+  await settleWithFakeTimers(t, farm.tick(), 250, 120);
+  kickState = farm.getPublicState().accounts.main.kick;
+  assert.equal(kickState.pending.channel, 'yetz');
+  assert.equal(farm.getPublicState().log.find((entry) => entry.code === 'redeem-start').params.cost, 200);
+  assert.deepEqual(redeemedUrls, ['https://kick.com/yetz#200']);
+
+  // Settle yetz redemption, drain yetz below 200, expire bonus, and trigger manual redeemNow -> picks DenisSnider 3h pack (600 pts)!
+  farm.handleGameEvents('main', [{ k: 'kickBonus', tipo: 'xp', canal: 'yetz', ate: Date.now() + 3_600_000 }]);
+  yetzBalance = 50;
+  await settleWithFakeTimers(t, farm.tick(), 250, 60);
+  const manualRes = await settleWithFakeTimers(t, farm.redeemNow('main', 'kick', 'xp'), 250, 120);
+  assert.deepEqual(manualRes, { status: 'sent' });
+  kickState = farm.getPublicState().accounts.main.kick;
+  assert.equal(kickState.pending.channel, 'DenisSnider');
+  assert.equal(farm.getPublicState().log.find((entry) => entry.code === 'redeem-start').params.cost, 600);
+  assert.deepEqual(redeemedUrls, ['https://kick.com/yetz#200', 'https://kick.com/denissnider#600']);
   farm.dispose();
 });

@@ -75,6 +75,22 @@ function parseKickPointsBalance(raw) {
   return Number.isFinite(num) ? Math.round(num) : null;
 }
 
+function parseKickChannelRewards(raw) {
+  const list = Array.isArray(raw?.data) ? raw.data : (Array.isArray(raw) ? raw : null);
+  if (!list) return null;
+  const items = [];
+  for (const entry of list) {
+    if (items.length >= 30) break;
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.is_enabled === false || entry.is_paused === true || entry.is_user_input_required === true) continue;
+    const title = String(entry.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const cost = Math.round(Number(entry.cost));
+    if (!title || !Number.isFinite(cost) || !(cost > 0)) continue;
+    items.push({ title, cost });
+  }
+  return items;
+}
+
 function buildKickViewerFrames({ channelId, livestreamId, vodId } = {}) {
   const numChannelId = Number(channelId);
   const hasChannelId = Number.isFinite(numChannelId) && numChannelId > 0;
@@ -167,6 +183,7 @@ function installKickOriginWorker(globalScope, options = {}) {
   const INFO_POLL_MS = Number(options.infoPollIntervalMs) > 0 ? Number(options.infoPollIntervalMs) : 90_000;
   const CHECK_POLL_MS = Number(options.checkInfoTtlMs) > 0 ? Number(options.checkInfoTtlMs) : 120_000;
   const POINTS_POLL_MS = Number(options.pointsPollIntervalMs) > 0 ? Number(options.pointsPollIntervalMs) : 90_000;
+  const REWARDS_POLL_MS = Number(options.rewardsPollIntervalMs) > 0 ? Number(options.rewardsPollIntervalMs) : 10 * 60_000;
   const HANDSHAKE_MS = Number(options.handshakeIntervalMs) > 0 ? Number(options.handshakeIntervalMs) : 15_000;
   const PING_MS = Number(options.pingIntervalMs) > 0 ? Number(options.pingIntervalMs) : 30_000;
   const RECONNECT_BASE_MS = Number(options.reconnectBaseMs) > 0 ? Number(options.reconnectBaseMs) : 3_000;
@@ -291,6 +308,22 @@ function installKickOriginWorker(globalScope, options = {}) {
     return Number.isFinite(num) ? Math.round(num) : null;
   }
 
+  function parseChannelRewardsLocal(raw) {
+    const list = Array.isArray(raw?.data) ? raw.data : (Array.isArray(raw) ? raw : null);
+    if (!list) return null;
+    const items = [];
+    for (const entry of list) {
+      if (items.length >= 30) break;
+      if (!entry || typeof entry !== 'object') continue;
+      if (entry.is_enabled === false || entry.is_paused === true || entry.is_user_input_required === true) continue;
+      const title = String(entry.title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const cost = Math.round(Number(entry.cost));
+      if (!title || !Number.isFinite(cost) || !(cost > 0)) continue;
+      items.push({ title, cost });
+    }
+    return items;
+  }
+
   function buildFramesLocal(params) {
     const numChannelId = Number(params?.channelId);
     const hasChannelId = Number.isFinite(numChannelId) && numChannelId > 0;
@@ -412,6 +445,8 @@ function installKickOriginWorker(globalScope, options = {}) {
         balance: null,
         balanceAt: 0,
         lastPointsAt: 0,
+        rewards: null,
+        lastRewardsAt: 0,
         lastHeartbeatAt: 0,
         heartbeats: 0,
         error: null,
@@ -847,6 +882,48 @@ function installKickOriginWorker(globalScope, options = {}) {
     }
   }
 
+  async function pollChannelRewards(state, force) {
+    if (challenged || !fetchImpl || state.live !== true) return;
+    const t = nowFn();
+    if (!force && state.lastRewardsAt > 0 && t - state.lastRewardsAt < REWARDS_POLL_MS) return;
+
+    let res;
+    try {
+      res = await fetchImpl(
+        `https://kick.com/api/v2/channels/${encodeURIComponent(state.apiSlug)}/rewards?is_enabled=true`,
+        {
+          method: 'GET',
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        },
+      );
+    } catch {
+      return;
+    }
+
+    if (isCloudflareChallengeResponse(res, true)) {
+      state.error = 'cloudflare-challenge';
+      enterChallengedState(state.login);
+      return;
+    }
+
+    state.lastRewardsAt = nowFn();
+    if (!res || !res.ok) return;
+
+    const parsed = await readJsonSafe(res);
+    if (parsed.htmlChallenge) {
+      state.error = 'cloudflare-challenge';
+      enterChallengedState(state.login);
+      return;
+    }
+    if (!parsed.ok) return;
+
+    const rewards = parseChannelRewardsLocal(parsed.data);
+    if (Array.isArray(rewards)) {
+      state.rewards = rewards;
+    }
+  }
+
   function attachWsListener(ws, eventName, handler) {
     if (typeof ws.addEventListener === 'function') {
       ws.addEventListener(eventName, handler);
@@ -1102,6 +1179,7 @@ function installKickOriginWorker(globalScope, options = {}) {
         ? Math.max(0, Math.round(state.viewerCount))
         : null,
       error: state.error ? String(state.error).slice(0, 160) : null,
+      ...(Array.isArray(state.rewards) ? { rewards: state.rewards } : {}),
     };
   }
 
@@ -1208,6 +1286,8 @@ function installKickOriginWorker(globalScope, options = {}) {
         }
       }
       if (!challenged && loggedIn === true && state.live === true && state.channelId && state.livestreamId) {
+        await pollChannelRewards(state, false);
+        if (challenged) break;
         await ensureChannelViewerSocket(state);
       } else {
         teardownChannelSocket(state, true);
@@ -1274,6 +1354,7 @@ module.exports = {
   KICK_PUBLIC_WS_CLIENT_TOKEN,
   parseKickChannelInfo,
   parseKickPointsBalance,
+  parseKickChannelRewards,
   buildKickViewerFrames,
   installKickOriginWorker,
   buildKickWorkerBootstrapScript,

@@ -289,10 +289,43 @@ function pickChannels(info, {
   return picked;
 }
 
+function isRewardMarkedUnavailable(unavailable, type, cost) {
+  if (!unavailable) return false;
+  const key = `${type}:${Math.round(cost)}`;
+  if (unavailable instanceof Set) {
+    return unavailable.has(key) || unavailable.has(type);
+  }
+  if (Array.isArray(unavailable)) {
+    return unavailable.includes(key) || unavailable.includes(type);
+  }
+  if (typeof unavailable === 'object') {
+    return Boolean(unavailable[key] || unavailable[type]);
+  }
+  return false;
+}
+
+/**
+ * Checks whether a watched stream can offer a specific PokeIdle reward `(type, cost)`.
+ * When `stream.rewards` is known (from Kick's enabled-rewards API or an observed rewards
+ * panel), the item must match `matchRewardItem`. Multi-hour packs require explicit presence
+ * (`requireExplicit: true`) so they are only redeemed on channels known to offer them.
+ */
+function streamSupportsReward(stream, { type, cost }, { requireExplicit = false } = {}) {
+  if (!stream || !type || !(cost > 0)) return false;
+  if (isRewardMarkedUnavailable(stream.unavailable, type, cost)) return false;
+  if (Array.isArray(stream.rewards)) {
+    return matchRewardItem(stream.rewards, { type, cost }) !== -1;
+  }
+  return !requireExplicit;
+}
+
 /**
  * Decides the next redemption, if any.
- * `streams` are the watched channels with their last read balance.
- * Returns { type, login, cost, reason } or null.
+ * `streams` are the watched channels with their last read balance (and optional `rewards` /
+ * `unavailable` metadata). Prefers the base 1h reward on any eligible watched channel, and
+ * falls back to the smallest explicitly-enabled pack from `info.packs` when no watched
+ * channel can pay for the base reward.
+ * Returns { type, login, cost, reason } (plus `hours` / `minutes` for pack redemptions) or null.
  */
 function planRedemption(info, prefs, streams, { now = Date.now(), pending = null, blockedUntil = 0 } = {}) {
   if (!prefs?.autoRedeem || pending || blockedUntil > now) return null;
@@ -301,9 +334,18 @@ function planRedemption(info, prefs, streams, { now = Date.now(), pending = null
   const reserve = Math.max(0, toFiniteNumber(prefs.reservePoints, 0));
   const usable = (streams || [])
     .filter((stream) => stream && stream.login && Number.isFinite(stream.balance) && stream.redeemable !== false)
-    .map((stream) => ({ login: cleanLogin(stream.login), spendable: stream.balance - reserve }))
+    .map((stream) => ({
+      login: cleanLogin(stream.login),
+      spendable: stream.balance - reserve,
+      rewards: Array.isArray(stream.rewards) ? stream.rewards : null,
+      unavailable: stream.unavailable ?? null,
+    }))
     .sort((left, right) => right.spendable - left.spendable);
   if (!usable.length) return null;
+
+  const packHoursList = Array.isArray(info.packs)
+    ? [...new Set(info.packs.map((hours) => Math.round(toFiniteNumber(hours, 0))).filter((hours) => hours > 1))].sort((a, b) => a - b)
+    : [];
 
   for (const type of prefs.bonuses || []) {
     const reward = info.rewards.find((entry) => entry.type === type);
@@ -313,18 +355,56 @@ function planRedemption(info, prefs, streams, { now = Date.now(), pending = null
       ? remainingMs + minutesPerRedeem * 60_000 <= prefs.maxStackHours * 3_600_000
       : remainingMs < prefs.topUpMinutes * 60_000;
     if (!needed) continue;
-    const payer = usable.find((stream) => stream.spendable >= reward.cost);
-    if (payer) {
+    const reason = remainingMs > 0 ? 'top-up' : 'start';
+
+    const basePayer = usable.find((stream) => (
+      stream.spendable >= reward.cost &&
+      streamSupportsReward(stream, { type, cost: reward.cost })
+    ));
+    if (basePayer) {
       return {
         type,
-        login: payer.login,
+        login: basePayer.login,
         cost: reward.cost,
-        reason: remainingMs > 0 ? 'top-up' : 'start',
+        reason,
       };
     }
-    // The highest-priority bonus that needs points but cannot be afforded yet keeps the
-    // balance for itself instead of letting a lower-priority bonus spend it.
-    if (prefs.saveForPriority) return null;
+
+    for (const packHours of packHoursList) {
+      const packMinutes = minutesPerRedeem * packHours;
+      if (prefs.redeemMode === 'stack' && remainingMs + packMinutes * 60_000 > prefs.maxStackHours * 3_600_000) {
+        continue;
+      }
+      const packCost = Math.round(reward.cost * packHours);
+      const packPayer = usable.find((stream) => (
+        stream.spendable >= packCost &&
+        streamSupportsReward(stream, { type, cost: packCost }, { requireExplicit: true })
+      ));
+      if (packPayer) {
+        return {
+          type,
+          login: packPayer.login,
+          cost: packCost,
+          hours: packHours,
+          minutes: packMinutes,
+          reason,
+        };
+      }
+    }
+
+    // The highest-priority bonus that needs points and is offered by at least one watched
+    // channel keeps the balance for itself instead of letting a lower-priority bonus spend it.
+    if (prefs.saveForPriority) {
+      const anyEligibleOffer = usable.some((stream) => (
+        streamSupportsReward(stream, { type, cost: reward.cost }) ||
+        packHoursList.some((packHours) => streamSupportsReward(
+          stream,
+          { type, cost: Math.round(reward.cost * packHours) },
+          { requireExplicit: true },
+        ))
+      ));
+      if (anyEligibleOffer) return null;
+    }
   }
   return null;
 }
@@ -419,6 +499,7 @@ module.exports = {
   filterFreshBalances,
   eligibleChannels,
   pickChannels,
+  streamSupportsReward,
   planRedemption,
   affordableRedemptions,
   parseCompactNumber,

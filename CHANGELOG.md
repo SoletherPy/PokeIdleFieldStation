@@ -2,6 +2,13 @@
 
 All notable changes to PokeIdle Field Station are documented in this file.
 
+## [0.4.2] - 2026-12-19
+
+### Fixed
+
+- **Kick Lite rewards panel & overlay recovery (`electron/stream-farm/`)**: transient Kick broker windows now open at Kick's desktop sidebar viewport (`1080x640`, `15 FPS`) so `#chatroom-footer` stays pinned in-viewport without mobile scroll shifts. Added `document.elementFromPoint` hit-testing and computed-style visibility checks in `page-scripts.js` so occluded consent/gate buttons (such as OneTrust behind its privacy modal backdrop) are skipped in favor of foreground clickable controls, unrelated promo/rules dialogs are dismissed safely without touching login modals, and `runRedeemSteps` recovers from occluded or missed opener clicks by dismissing overlays and retrying the opener instead of failing on the first `rewards-panel-missing`.
+- **Kick enabled-rewards discovery & per-channel / pack fallback (`electron/stream-farm/`)**: `kick-worker.js` now polls `/api/v2/channels/<slug>/rewards?is_enabled=true` (cached 10 min per watched live channel, excluding disabled, paused, and text-input rewards) so `planRedemption` and `redeemNow` skip channels whose base 1h rewards are disabled or paused in favor of another watched channel, fall back to the smallest explicitly enabled pack from `info.packs` (respecting `maxStackHours`) when no watched channel can pay for the base reward, and cool down per-channel `reward-not-found` / `reward-ambiguous` / `redeem-disabled` errors without imposing a watcher-wide backoff when an alternate channel or pack is available.
+
 ## [0.4.1] - 2026-12-18
 
 ### Fixed

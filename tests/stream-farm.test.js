@@ -326,7 +326,14 @@ test('the quality guard intercepts live master playlists (Twitch usher v1/v2, Ki
   assert.equal(intercepted('https://euc12.playlist.ttvnw.net/v1/playlist/abc.m3u8'), false);
 });
 
-function makeMiniDom(tree, { href = 'https://www.twitch.tv/rodil', width = 960, height = 540 } = {}) {
+function makeMiniDom(tree, {
+  href = 'https://www.twitch.tv/rodil',
+  width = 960,
+  height = 540,
+  elementFromPoint = null,
+  getComputedStyle = null,
+  scrollOnScrollIntoView = 0,
+} = {}) {
   const matchesSimple = (node, simple) => {
     if (!node || !simple) return false;
     let rest = simple.trim();
@@ -403,7 +410,9 @@ function makeMiniDom(tree, { href = 'https://www.twitch.tv/rodil', width = 960, 
       hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
       getClientRects() { return this._shown ? [this._rect] : []; },
       getBoundingClientRect() { return this._shown ? this._rect : { left: 0, top: 0, width: 0, height: 0 }; },
-      scrollIntoView() {},
+      scrollIntoView() {
+        if (scrollOnScrollIntoView && winObj) winObj.scrollY += scrollOnScrollIntoView;
+      },
       matches(sel) { return matchesSelectorList(this, sel, null); },
       closest(sel) {
         let cur = this;
@@ -437,6 +446,12 @@ function makeMiniDom(tree, { href = 'https://www.twitch.tv/rodil', width = 960, 
     for (const childSpec of spec.children || []) node.children.push(build(childSpec, node));
     return node;
   };
+  const winObj = {
+    innerWidth: width,
+    innerHeight: height,
+    scrollY: 0,
+    ...(getComputedStyle ? { getComputedStyle } : {}),
+  };
   const root = build({ tag: 'body', children: tree });
   const styleNode = { id: 'field-station-stream-farm-style', textContent: '', remove() {} };
   const doc = {
@@ -447,15 +462,17 @@ function makeMiniDom(tree, { href = 'https://www.twitch.tv/rodil', width = 960, 
     createElement: () => styleNode,
     querySelector: (sel) => root.querySelector(sel),
     querySelectorAll: (sel) => root.querySelectorAll(sel),
+    ...(elementFromPoint ? { elementFromPoint: (x, y) => elementFromPoint(x, y, root) } : {}),
   };
   return {
+    root,
     run(script) {
       const prevDoc = global.document;
       const prevLoc = global.location;
       const prevWin = global.window;
       global.document = doc;
       global.location = { href };
-      global.window = { innerWidth: width, innerHeight: height };
+      global.window = winObj;
       try {
         return eval(script); // eslint-disable-line no-eval
       } finally {
@@ -756,4 +773,172 @@ test('page-scripts Kick probe and locate target channel-points-button and #rewar
     }],
   }], { href: 'https://kick.com/axt' });
   assert.equal(localizedConfirmDom.run(buildLocateScript({ platform: 'kick', mode: 'confirm' })).found, true);
+});
+
+test('planRedemption skips channels missing the base reward and falls back to enabled packs when needed', () => {
+  const now = 50_000_000;
+  const info = readPlatformInfo({
+    kick: {
+      vinculado: true,
+      login: 'viewer',
+      pct: 15,
+      minutos: 60,
+      recompensas: [
+        { tipo: 'xp', custo: 200 },
+        { tipo: 'captura', custo: 500 },
+        { tipo: 'shiny', custo: 1000 },
+      ],
+      pacotes: [3, 5, 10],
+      bonus: { xp: 0, captura: 0, shiny: 0 },
+      oficiais: [],
+    },
+  }, 'kick');
+  const prefs = normalizePlatformPreferences({ bonuses: ['xp'], redeemMode: 'keep-active' }, 'kick');
+  const denisRewards = [
+    { title: 'Bônus +15% XP PokeIdle (3h)', cost: 600 },
+    { title: 'Bônus +15% XP PokeIdle (5h)', cost: 1000 },
+    { title: '100 Pika Coins (Pokapika)', cost: 1000 },
+    { title: 'Bônus +15% XP PokeIdle (10h)', cost: 2000 },
+  ];
+  const yetzRewards = [
+    { title: 'Bônus +15% XP PokeIdle', cost: 200 },
+    { title: 'Bônus +15% XP PokeIdle (3h)', cost: 600 },
+  ];
+
+  // DenisSnider has more points (1250) but disabled the 1h (200) reward; yetz (500) has 1h enabled -> pick yetz.
+  assert.deepEqual(
+    planRedemption(info, prefs, [
+      { login: 'denissnider', balance: 1250, rewards: denisRewards },
+      { login: 'yetz', balance: 500, rewards: yetzRewards },
+    ], { now }),
+    { type: 'xp', login: 'yetz', cost: 200, reason: 'start' },
+  );
+
+  // When yetz cannot afford 1h (100 pts) and DenisSnider only has 3h/5h/10h enabled -> fall back to smallest enabled pack (3h = 600).
+  assert.deepEqual(
+    planRedemption(info, prefs, [
+      { login: 'denissnider', balance: 1250, rewards: denisRewards },
+      { login: 'yetz', balance: 100, rewards: yetzRewards },
+    ], { now }),
+    { type: 'xp', login: 'denissnider', cost: 600, hours: 3, minutes: 180, reason: 'start' },
+  );
+
+  // Stack mode respects maxStackHours for pack fallback (maxStackHours: 2 rejects 3h pack; maxStackHours: 6 accepts it).
+  assert.equal(
+    planRedemption(info, { ...prefs, redeemMode: 'stack', maxStackHours: 2 }, [
+      { login: 'denissnider', balance: 1250, rewards: denisRewards },
+    ], { now }),
+    null,
+  );
+  assert.deepEqual(
+    planRedemption(info, { ...prefs, redeemMode: 'stack', maxStackHours: 6 }, [
+      { login: 'denissnider', balance: 1250, rewards: denisRewards },
+    ], { now }),
+    { type: 'xp', login: 'denissnider', cost: 600, hours: 3, minutes: 180, reason: 'start' },
+  );
+
+  // Channel with all rewards paused (rewards: []) or marked unavailable is skipped in favor of another channel.
+  assert.deepEqual(
+    planRedemption(info, prefs, [
+      { login: 'yoda', balance: 2000, rewards: [] },
+      { login: 'denissnider', balance: 1250, unavailable: ['xp:200'] },
+      { login: 'yetz', balance: 300 },
+    ], { now }),
+    { type: 'xp', login: 'yetz', cost: 200, reason: 'start' },
+  );
+
+  // Never blindly guesses a pack when stream.rewards is unknown (null).
+  assert.equal(
+    planRedemption(info, prefs, [
+      { login: 'denissnider', balance: 1250, unavailable: ['xp:200'] },
+    ], { now }),
+    null,
+  );
+});
+
+test('page-scripts detects occluded opener/consent buttons, prefers foreground Reject All, and ignores login modals', () => {
+  // Background OneTrust banner Reject All (x=860) is occluded by dark backdrop; foreground modal Reject All (x=400) is hit-testable.
+  const otDom = makeMiniDom([
+    {
+      tag: 'div',
+      id: 'onetrust-banner-sdk',
+      children: [{ tag: 'button', id: 'onetrust-reject-all-handler', text: 'Reject All', rect: { left: 800, top: 360, width: 120, height: 40 } }],
+    },
+    {
+      tag: 'div',
+      id: 'onetrust-backdrop',
+      cls: 'onetrust-pc-dark-filter',
+      rect: { left: 0, top: 0, width: 960, height: 540 },
+    },
+    {
+      tag: 'div',
+      id: 'onetrust-pc-sdk',
+      attrs: { role: 'dialog' },
+      children: [{ tag: 'button', cls: 'ot-pc-refuse-all-handler', text: 'Reject All', rect: { left: 340, top: 440, width: 120, height: 40 } }],
+    },
+    {
+      tag: 'div',
+      id: 'chatroom-footer',
+      children: [{
+        tag: 'button',
+        attrs: { 'data-testid': 'channel-points-button', 'data-state': 'closed' },
+        rect: { left: 60, top: 480, width: 64, height: 32 },
+        children: [{ tag: 'span', attrs: { 'data-testid': 'channel-points-value' }, text: '500' }],
+      }],
+    },
+  ], {
+    href: 'https://kick.com/dersin2k',
+    elementFromPoint: (x, _y, root) => (x < 700 && x > 300
+      ? root.querySelector('.ot-pc-refuse-all-handler')
+      : root.querySelector('#onetrust-backdrop')),
+  });
+
+  const probe = otDom.run(buildProbeScript({ platform: 'kick', hideChat: false }));
+  assert.deepEqual(probe.clicks, [{ x: 400, y: 460, reason: 'consent' }]);
+
+  // Opener covered by the backdrop reports points-button-occluded instead of blindly returning a blocked click point.
+  const occludedOpener = otDom.run(buildLocateScript({ platform: 'kick', mode: 'opener' }));
+  assert.equal(occludedOpener.found, false);
+  assert.equal(occludedOpener.detail, 'points-button-occluded');
+  assert.equal(occludedOpener.occluder, 'div#onetrust-backdrop');
+
+  // Unrelated promo dialog ("Not now") emits a gate click, while a login dialog with a password input is never dismissed.
+  const promoDom = makeMiniDom([
+    {
+      tag: 'div',
+      id: 'radix-promo',
+      attrs: { role: 'dialog', 'data-state': 'open' },
+      children: [{ tag: 'button', text: 'Not now', rect: { left: 400, top: 300, width: 100, height: 36 } }],
+    },
+  ], { href: 'https://kick.com/dersin2k' });
+  assert.deepEqual(promoDom.run(buildProbeScript({ platform: 'kick', hideChat: false })).clicks, [{ x: 450, y: 318, reason: 'gate' }]);
+
+  const loginDom = makeMiniDom([
+    {
+      tag: 'div',
+      id: 'login-dialog',
+      attrs: { role: 'dialog', 'data-state': 'open' },
+      children: [
+        { tag: 'input', attrs: { type: 'password' } },
+        { tag: 'button', text: 'Not now', rect: { left: 400, top: 300, width: 100, height: 36 } },
+      ],
+    },
+  ], { href: 'https://kick.com/dersin2k' });
+  assert.deepEqual(loginDom.run(buildProbeScript({ platform: 'kick', hideChat: false })).clicks, []);
+
+  // Scrolling during opener pointOf reports scrolled: true so manager.js can settle post-scroll coordinates.
+  const scrollDom = makeMiniDom([
+    {
+      tag: 'div',
+      id: 'chatroom-footer',
+      children: [{
+        tag: 'button',
+        attrs: { 'data-testid': 'channel-points-button', 'data-state': 'closed' },
+        rect: { left: 60, top: 480, width: 64, height: 32 },
+      }],
+    },
+  ], { href: 'https://kick.com/dersin2k', scrollOnScrollIntoView: 194 });
+  const scrolledOpener = scrollDom.run(buildLocateScript({ platform: 'kick', mode: 'opener' }));
+  assert.equal(scrolledOpener.found, true);
+  assert.equal(scrolledOpener.scrolled, true);
 });

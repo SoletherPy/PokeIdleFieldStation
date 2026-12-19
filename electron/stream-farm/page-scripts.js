@@ -27,24 +27,45 @@ function streamPageProbe(options) {
   const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const textOf = (el) => clean(el && el.textContent);
   const labelOf = (el) => clean(el && (el.getAttribute('aria-label') || el.getAttribute('title')));
-  const isShown = (el) => Boolean(
-    el &&
-    el.getClientRects().length > 0 &&
-    !(typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) &&
-    !(typeof el.closest === 'function' && el.closest(
-      '[inert], .tw-transition[aria-hidden="true"], [role="dialog"][data-state="closed"], [data-radix-popper-content-wrapper][data-state="closed"], [data-vaul-drawer][data-state="closed"]',
-    )),
-  );
+  const isShown = (el) => {
+    if (
+      !el ||
+      !el.getClientRects().length ||
+      (typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) ||
+      (typeof el.closest === 'function' && el.closest(
+        '[inert], .tw-transition[aria-hidden="true"], [role="dialog"][data-state="closed"], [data-radix-popper-content-wrapper][data-state="closed"], [data-vaul-drawer][data-state="closed"]',
+      ))
+    ) {
+      return false;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(el);
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const isHitAt = (el, x, y) => {
+    if (typeof document.elementFromPoint !== 'function') return true;
+    const hit = document.elementFromPoint(x, y);
+    return Boolean(hit && (hit === el || (typeof el.contains === 'function' && el.contains(hit))));
+  };
   const pointOf = (el, reason) => {
     el.scrollIntoView({ block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect();
     if (!(rect.width > 0 && rect.height > 0)) return null;
-    return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2), reason };
+    const x = Math.round(rect.left + rect.width / 2);
+    const y = Math.round(rect.top + rect.height / 2);
+    if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
+      if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return null;
+    }
+    return { x, y, reason };
   };
   const addClick = (el, reason) => {
     if (!isShown(el) || result.clicks.some((click) => click.reason === reason)) return;
     const point = pointOf(el, reason);
-    if (point) result.clicks.push(point);
+    if (point && isHitAt(el, point.x, point.y)) result.clicks.push(point);
   };
   const parseBalance = (raw) => {
     if (raw == null) return null;
@@ -105,9 +126,10 @@ function streamPageProbe(options) {
     }
   }
 
-  // Mature-content gates and cookie banners block the player until a viewer answers them.
+  // Mature-content gates, cookie banners, and non-rewards promo/rules dialogs block clicks until answered.
   const gatePattern = /^(start watching|i am 18\+|i'm 18\+|tenho 18\+?|sou maior de 18|soy mayor de 18|tengo 18\+?|comenzar a ver|empezar a ver|começar a assistir|continue watching|continuar assistindo|seguir viendo)$/i;
-  const consentPattern = /^(reject all|reject|rejeitar tudo|recusar tudo|rechazar todo|rechazar)$/i;
+  const consentPattern = /^(reject all|reject|decline all|rejeitar tudo|recusar tudo|rechazar todo|rechazar|rifiuta tutto|tout refuser|alle ablehnen)$/i;
+  const dialogDismissPattern = /^(not now|maybe later|no thanks|dismiss|agora n[aã]o|talvez depois|ahora no|m[aá]s tarde|non ora|pas maintenant|sp[aä]ter|got it|entendi|entendido|i agree|concordo|accept rules|aceitar regras)$/i;
   for (const selector of [
     '[data-a-target="content-classification-gate-overlay-start-watching-button"]',
     '[data-a-target="player-overlay-mature-accept"]',
@@ -119,6 +141,27 @@ function streamPageProbe(options) {
     const text = textOf(button);
     if (gatePattern.test(text)) addClick(button, 'gate');
     else if (consentPattern.test(text)) addClick(button, 'consent');
+  }
+  if (!result.clicks.some((click) => click.reason === 'gate')) {
+    const openDialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).filter((dialog) => {
+      if (!isShown(dialog)) return false;
+      if (dialog.id === 'rewards-panel') return false;
+      if (typeof dialog.closest === 'function' && dialog.closest('#rewards-panel, .reward-center__content, [data-test-selector="reward-center-content"], [aria-labelledby="channel-points-reward-center-header"]')) {
+        return false;
+      }
+      if (typeof dialog.getAttribute === 'function' && dialog.getAttribute('aria-labelledby') === 'modal-root-header') {
+        return false;
+      }
+      if (typeof dialog.querySelector === 'function' && dialog.querySelector('input[type="password"]')) {
+        return false;
+      }
+      return true;
+    });
+    for (const dialog of openDialogs) {
+      for (const button of dialog.querySelectorAll('button')) {
+        if (dialogDismissPattern.test(textOf(button))) addClick(button, 'gate');
+      }
+    }
   }
 
   if (platform === 'twitch') {
@@ -235,14 +278,40 @@ function streamPageLocate(options) {
   const labelOf = (el) => clean(el && (el.getAttribute('aria-label') || el.getAttribute('title')));
   // Restrict [data-state="closed"] to dialogs/popovers/drawers: Radix Tooltip triggers
   // (such as Kick's channel-points-button) carry data-state="closed" while unhovered.
-  const isShown = (el) => Boolean(
-    el &&
-    el.getClientRects().length > 0 &&
-    !(typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) &&
-    !(typeof el.closest === 'function' && el.closest(
-      '[inert], .tw-transition[aria-hidden="true"], [role="dialog"][data-state="closed"], [data-radix-popper-content-wrapper][data-state="closed"], [data-vaul-drawer][data-state="closed"]',
-    )),
-  );
+  const isShown = (el) => {
+    if (
+      !el ||
+      !el.getClientRects().length ||
+      (typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) ||
+      (typeof el.closest === 'function' && el.closest(
+        '[inert], .tw-transition[aria-hidden="true"], [role="dialog"][data-state="closed"], [data-radix-popper-content-wrapper][data-state="closed"], [data-vaul-drawer][data-state="closed"]',
+      ))
+    ) {
+      return false;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const style = window.getComputedStyle(el);
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const isHitAt = (el, x, y) => {
+    if (typeof document.elementFromPoint !== 'function') return true;
+    const hit = document.elementFromPoint(x, y);
+    return Boolean(hit && (hit === el || (typeof el.contains === 'function' && el.contains(hit))));
+  };
+  const describeHit = (x, y) => {
+    if (typeof document.elementFromPoint !== 'function') return null;
+    const hit = document.elementFromPoint(x, y);
+    if (!hit) return 'none';
+    const tag = String(hit.tagName || '').toLowerCase();
+    const id = hit.id ? `#${hit.id}` : '';
+    const role = typeof hit.getAttribute === 'function' && hit.getAttribute('role') ? `[role=${hit.getAttribute('role')}]` : '';
+    const tid = typeof hit.getAttribute === 'function' && hit.getAttribute('data-testid') ? `[tid=${hit.getAttribute('data-testid')}]` : '';
+    return `${tag}${id}${role}${tid}`.slice(0, 80) || 'unknown';
+  };
   const isDisabled = (el) => Boolean(
     el && (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')),
   );
@@ -378,8 +447,15 @@ function streamPageLocate(options) {
     }
     if (!opener) return { found: false, detail: 'points-button-missing', panelOpen: Boolean(panel()) };
     if (isDisabled(opener)) return { found: false, detail: 'points-button-loading', panelOpen: Boolean(panel()) };
+    const prevScrollY = typeof window !== 'undefined' ? (Number(window.scrollY) || 0) : 0;
     const point = pointOf(opener);
-    return point ? { found: true, point, panelOpen: Boolean(panel()) } : { found: false, detail: 'points-button-hidden' };
+    if (!point) return { found: false, detail: 'points-button-hidden' };
+    const panelOpen = Boolean(panel());
+    if (!panelOpen && !isHitAt(opener, point.x, point.y)) {
+      return { found: false, detail: 'points-button-occluded', point, panelOpen: false, occluder: describeHit(point.x, point.y) };
+    }
+    const scrolled = typeof window !== 'undefined' && Math.abs((Number(window.scrollY) || 0) - prevScrollY) > 1;
+    return { found: true, point, panelOpen, ...(scrolled ? { scrolled: true } : {}) };
   }
 
   const root = panel();

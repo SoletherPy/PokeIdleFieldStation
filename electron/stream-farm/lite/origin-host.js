@@ -109,6 +109,18 @@ function sanitizeString(value, maxLen, { allowNumber = false } = {}) {
 }
 
 function normalizeChannelTelemetry(ch) {
+  let rewards = null;
+  if (Array.isArray(ch.rewards)) {
+    rewards = [];
+    for (const item of ch.rewards) {
+      if (rewards.length >= 30) break;
+      if (!item || typeof item !== 'object') continue;
+      const title = sanitizeString(item.title, 80);
+      const cost = Math.round(Number(item.cost));
+      if (!title || !Number.isFinite(cost) || !(cost > 0)) continue;
+      rewards.push({ title, cost });
+    }
+  }
   return {
     live: typeof ch.live === 'boolean' ? ch.live : null,
     watching: Boolean(ch.watching),
@@ -121,6 +133,7 @@ function normalizeChannelTelemetry(ch) {
     heartbeats: Math.max(0, Math.round(Number(ch.heartbeats) || 0)),
     viewerCount: Number.isFinite(ch.viewerCount) ? Math.max(0, Math.round(ch.viewerCount)) : null,
     error: ch.error ? String(ch.error).slice(0, 160) : null,
+    ...(rewards ? { rewards } : {}),
   };
 }
 

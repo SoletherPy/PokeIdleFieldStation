@@ -116,6 +116,7 @@ function createLiteScheduler({
       loggedIn: null,
       balance: null,
       balanceAt: 0,
+      rewards: null,
       earned: 0,
       chests: 0,
       heartbeats: 0,
@@ -432,6 +433,9 @@ function createLiteScheduler({
           : (balanceEventsByChannel.has(vStream.login) ? balanceEventsByChannel.get(vStream.login) : null);
         if (Number.isFinite(latestBalance)) {
           applyBalanceUpdate(vStream, latestBalance, ch?.balanceAt || syncAt);
+        }
+        if (Array.isArray(ch?.rewards)) {
+          vStream.rewards = ch.rewards;
         }
 
         if (ch?.live === false) {
