@@ -129,6 +129,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y clamav clamav-freshclam
+          sudo systemctl stop clamav-freshclam.service
           sudo freshclam --stdout
           set -o pipefail
           {
