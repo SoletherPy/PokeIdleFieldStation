@@ -1,35 +1,80 @@
 # Installation
 
+## Requirements
+
+| Use case | Requirement |
+| --- | --- |
+| Prebuilt release | No Node.js or Git |
+| Source checkout | Node.js 22 or newer and npm |
+| Windows/Linux updates | Internet access to GitHub Releases |
+| macOS updates | Manual download from GitHub Releases |
+
 ## Windows
 
-1. Download the latest setup executable from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases).
-2. Run the installer and launch PokeIdle Field Station from the Start Menu or desktop shortcut.
-3. Sign in to each account separately. Each account has its own persistent Chromium session.
+1. Open [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases).
+2. Download the latest `PokeIdle-Field-Station-*-Setup.exe`.
+3. Run the installer. It can create Start Menu and desktop shortcuts.
+4. Open PokeIdle Field Station.
 
-The installed app checks GitHub Releases for updates and installs them when it exits. No Node.js, Git, or launcher script is required.
-The installer is currently unsigned, so Windows may show a SmartScreen warning.
+The installer is currently unsigned. Windows SmartScreen or antivirus software may warn that the publisher is unknown. On a matching release, verify the SHA-256 checksum and GitHub attestation as described in [Desktop releases](https://github.com/SoletherPy/PokeIdleFieldStation/blob/main/docs/Release.md).
 
 ## macOS
 
-1. Download the `.dmg` matching your Mac from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases): `x64` for Intel or `arm64` for Apple Silicon.
-2. Open the disk image and move PokeIdle Field Station to Applications.
-3. Launch the app and sign in to each account separately.
+1. Download the DMG that matches your processor:
+   - `x64` for Intel Macs
+   - `arm64` for Apple Silicon
+2. Open the DMG and drag PokeIdle Field Station into Applications.
+3. If macOS blocks the unsigned app, open **System Settings → Privacy & Security** and choose **Open Anyway** only after confirming the downloaded file.
+4. Sign in to Main and each farm separately.
 
-These builds are unsigned; macOS may require you to allow the app in Privacy & Security. Updates must be downloaded and installed manually.
+The macOS app does **not** install updates automatically. Download and replace it manually. Apple signing and notarization are not currently configured.
 
 ## Linux
 
-1. Download the x64 `.AppImage` from [GitHub Releases](https://github.com/SoletherPy/PokeIdleFieldStation/releases).
-2. Mark the file as executable in its file properties, or run `chmod +x` on the downloaded file.
-3. Launch the AppImage and sign in to each account separately.
+1. Download the latest x64 AppImage.
+2. Make it executable:
 
-The AppImage checks GitHub Releases for updates and installs them when it exits.
+```bash
+chmod +x PokeIdle-Field-Station-*.AppImage
+```
+
+3. Run the AppImage:
+
+```bash
+./PokeIdle-Field-Station-*.AppImage
+```
+
+You can also mark the file executable through your desktop file manager. AppImages receive GitHub update metadata; keep the executable in place.
 
 ## Run from source
 
-1. Install Node.js 22 or newer.
-2. Clone or download the source.
-3. Run `npm install` followed by `npm start`. The `Launch_Client.bat` and `launch_client.sh` scripts are optional development launchers.
-4. Open the desired account from the navigation and sign in.
+```bash
+git clone https://github.com/SoletherPy/PokeIdleFieldStation.git
+cd PokeIdleFieldStation
+npm ci
+npm start
+```
 
-The client stores settings and account sessions in the operating system's application-data directory, not in the project folder.
+Windows can use `Launch_Client.bat`; Linux and macOS can use:
+
+```bash
+sh ./launch_client.sh
+```
+
+The launchers may fast-forward a clean `main` checkout from the configured official origin. To start the current checkout without fetching changes:
+
+```text
+POKEIDLE_MANAGER_SKIP_UPDATE=1
+```
+
+The environment variable syntax is shell-specific. Source launchers also verify Electron and Electron Updater dependencies.
+
+## Local data locations
+
+| Platform | Data folder |
+| --- | --- |
+| Windows | `%APPDATA%\PokeIdleFarmManager\` |
+| macOS | `~/Library/Application Support/PokeIdleFarmManager/` |
+| Linux | `~/.config/PokeIdleFarmManager/` or `$XDG_CONFIG_HOME/PokeIdleFarmManager/` |
+
+Settings, cache data, partition logins, stream state, logs, and other runtime files can exist in this folder. Do not delete it if you want to preserve saved sessions.
