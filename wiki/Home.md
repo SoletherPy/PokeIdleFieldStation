@@ -12,14 +12,14 @@
 
 ## Wiki languages
 
-| Lingua | Pagina iniziale |
+| Language | Starting page |
 | --- | --- |
 | English | This page |
 | Italiano | [Italiano](Home-Italiano) |
 | Español | [Español](Home-Espanol) |
 | Português (Brasil) | [Português (Brasil)](Home-Portugues-Brasil) |
 
-## Panoramica completa
+## Full overview
 
 ![PokeIdle Field Station dashboard](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-dashboard.png)
 

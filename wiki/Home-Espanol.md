@@ -32,14 +32,14 @@ PokeIdle Field Station es un cliente de escritorio local basado en Electron con 
 
 | Área | Funciones |
 | --- | --- |
-| Cuentas | Cuatro sesiones con Chromium, cookies y logins separados |
-| Diseño | Dashboard, pestañas instantáneas y cuadrículas `2×2`, `Focus`, `1×2` |
-| Dashboard | Sesiones activas, memoria, estado y telemetría |
-| Automatización | Auto Captura, XP, objetos, Revive y Battle Pass |
+| Cuentas | Cuatro sesiones con Chromium, cookies y accesos separados |
+| Diseño | Panel, pestañas instantáneas y cuadrículas `2×2`, `Focus`, `1×2` |
+| Panel | Sesiones activas, memoria, estado y telemetría |
+| Automatización | Captura, XP, objetos, Revive y pase de batalla |
 | Route Scout | Estimaciones de combate, rutas y Bounty Board |
 | Stream Farm | Twitch/Kick, Lite, Browser, puntos y bonificaciones |
 | Rendimiento | Performance, Balanced, Ultra Eco y hibernación |
-| Sistema | Cuatro temas, motion, bandeja y notificaciones |
+| Sistema | Cuatro temas, animación reducida, bandeja y notificaciones |
 
 ## Seguridad
 
