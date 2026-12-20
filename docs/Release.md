@@ -1,6 +1,6 @@
 # Desktop releases
 
-Push a tag matching the `version` in `package.json` (for example, `v0.2.0`) to build and publish one GitHub Release containing:
+Push a tag matching the `version` in `package.json` (for example, `v0.2.0`) to build and publish one GitHub Release. A `-fix` tag suffix is also accepted for corrective rebuilds that do not change the app version (for example, `v0.4.3-fix`). Releases contain:
 
 - Windows x64 NSIS setup executable
 - Linux x64 AppImage

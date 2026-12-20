@@ -46,7 +46,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
           WORKFLOW_REF: ${{ github.ref_name }}
           EVENT_NAME: ${{ github.event_name }}
-        run: node -e "const expected = 'v' + require('./package.json').version; if (process.env.RELEASE_TAG !== expected) { console.error('Expected tag ' + expected); process.exit(1); } if (process.env.EVENT_NAME === 'workflow_dispatch' && process.env.WORKFLOW_REF !== process.env.RELEASE_TAG) { console.error('For trustworthy provenance, dispatch this workflow using the release tag as its ref.'); process.exit(1); }"
+        run: node -e "const expected = 'v' + require('./package.json').version; if (process.env.RELEASE_TAG !== expected && process.env.RELEASE_TAG !== expected + '-fix') { console.error('Expected tag ' + expected + ' or ' + expected + '-fix'); process.exit(1); } if (process.env.EVENT_NAME === 'workflow_dispatch' && process.env.WORKFLOW_REF !== process.env.RELEASE_TAG) { console.error('For trustworthy provenance, dispatch this workflow using the release tag as its ref.'); process.exit(1); }"
       - name: Run unit tests on non-Linux
         if: matrix.platform != 'linux'
         run: npm test
