@@ -23,6 +23,7 @@ function streamPageProbe(options) {
     balanceText: null,
     hasPointsButton: false,
     clicks: [],
+    blockingPopups: [],
   };
   const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
   const textOf = (el) => clean(el && el.textContent);
@@ -67,6 +68,200 @@ function streamPageProbe(options) {
     const point = pointOf(el, reason);
     if (point && isHitAt(el, point.x, point.y)) result.clicks.push(point);
   };
+
+  // ---- Popup / overlay detection ---------------------------------------------------
+  // Classify any blocking overlay so the RedemptionBroker can decide whether to
+  // auto-dismiss it or ask the user to intervene.  Never touches credentials.
+  const classifyPopups = () => {
+    const popups = [];
+    const seenRoots = new Set();
+
+    const addPopup = (el, type, safeToDismiss, description) => {
+      if (!el || seenRoots.has(el)) return;
+      seenRoots.add(el);
+      if (!isShown(el)) return;
+      // Skip if it IS the rewards panel or a known rewards-panel child.
+      if (typeof el.closest === 'function') {
+        const rewardsRoot = el.closest(
+          '#rewards-panel, .reward-center__content, [data-test-selector="reward-center-content"], [aria-labelledby="channel-points-reward-center-header"]',
+        );
+        if (rewardsRoot && rewardsRoot !== el) return;
+      }
+      if (el.id === 'rewards-panel') return;
+      if (el.getAttribute?.('aria-labelledby') === 'modal-root-header') return;
+
+      // Security / verification overlays are NEVER auto-dismissed.
+      const hasPasswordInput = typeof el.querySelector === 'function'
+        && el.querySelector('input[type="password"], input[type="tel"][inputmode="numeric"]');
+      const hasSecurityText = /security|verification|verify your|two.factor|2fa|authenticat/i.test(
+        textOf(el).slice(0, 200),
+      );
+      const unsafe = hasPasswordInput || hasSecurityText;
+      if (unsafe) safeToDismiss = false;
+
+      const dismissCandidates = [];
+      if (typeof el.querySelectorAll === 'function') {
+        const dismissPatterns = [
+          /^reject\s*all$/i, /^decline\s*all$/i, /^reject$/i, /^decline$/i,
+          /^not\s*now$/i, /^maybe\s*later$/i, /^no\s*thanks$/i, /^dismiss$/i,
+          /^got\s*it$/i, /^close$/i, /^skip$/i, /^continue\s*without$/i,
+          /^rejeitar\s*tudo$/i, /^recusar\s*tudo$/i, /^recusar$/i, /^rechazar$/i,
+          /^rifiuta\s*tutto$/i, /^tout\s*refuser$/i, /^alle\s*ablehnen$/i,
+          /^agora\s*n[aã]o$/i, /^talvez\s*depois$/i, /^ahora\s*no$/i,
+          /^pas\s*maintenant$/i, /^sp[aä]ter$/i, /^non\s*ora$/i,
+          /^entendi$/i, /^entendido$/i,
+        ];
+        for (const btn of el.querySelectorAll('button, [role="button"], a')) {
+          if (!isShown(btn)) continue;
+          const txt = textOf(btn) || labelOf(btn);
+          if (dismissPatterns.some((p) => p.test(txt))) {
+            const pt = pointOf(btn);
+            if (pt) dismissCandidates.push(pt);
+          }
+        }
+      }
+
+      popups.push({
+        type,
+        safeToDismiss: Boolean(safeToDismiss),
+        description: description.slice(0, 120),
+        dismissCandidates,
+      });
+    };
+
+    // 1. Cookie / privacy consent banners.
+    const consentSelectors = [
+      '[id*="onetrust" i]',
+      '[id*="cookie-consent" i]',
+      '[id*="cookie-banner" i]',
+      '[id*="cookie-notice" i]',
+      '[id*="privacy-consent" i]',
+      '[id*="gdpr-consent" i]',
+      '[id*="cmp-dialog" i]',
+      '[class*="cookie-consent" i]',
+      '[class*="cookie-banner" i]',
+      '[class*="privacy-banner" i]',
+      '[class*="consent-banner" i]',
+      '[class*="onetrust" i]',
+      '[data-testid*="cookie" i]',
+      '[data-testid*="consent" i]',
+      '[data-a-target*="consent" i]',
+      '[role="dialog"][class*="consent" i]',
+      // Twitch-specific consent containers
+      '[data-a-target="consent-modal"]',
+      '[data-a-target="cookie-preferences"]',
+      // Generic cookie accept/reject banners
+      '[class*="Cookie" i]',
+      '[class*="cookie" i][class*="banner" i]',
+      '[class*="Cookie" i][class* "Banner" i]',
+    ];
+    for (const sel of consentSelectors) {
+      try {
+        const el = document.querySelector(sel);
+        if (el) {
+          addPopup(el, 'cookie-consent', true, 'Cookie / privacy consent banner');
+          break;
+        }
+      } catch {}
+    }
+
+    // 2. Security / verification challenges (safeToDismiss = false).
+    const challengeSelectors = [
+      '[id*="challenge" i]',
+      '[id*="verify" i]',
+      '[id*="security-check" i]',
+      '[id*="captcha" i]',
+      '[id*="authy" i]',
+      '[id*="2fa" i]',
+      '[id*="two-factor" i]',
+      '[class*="challenge-page" i]',
+      '[class*="security-check" i]',
+      '[class*="verify-identity" i]',
+      '[class*="account-security" i]',
+      '[class*="login-verification" i]',
+      // Twitch-specific: account security verification
+      '[data-a-target*="security-check" i]',
+      '[data-a-target*="verification" i]',
+      // Twitch: parent PIN / mature content gate
+      '[data-a-target="mature-content-gate"]',
+      '[data-a-target="player-content-gate"]',
+      // Twitch: login / auth challenges
+      'iframe[src*="challenges.cloudflare.com"]',
+      'iframe[src*="captcha"]',
+      'iframe[src*="verify"]',
+      'iframe[src*="auth"]',
+      // Kick: security / age gate
+      '[data-testid*="age-gate" i]',
+      '[data-testid*="age-gate-modal" i]',
+    ];
+    for (const sel of challengeSelectors) {
+      try {
+        const el = document.querySelector(sel);
+        if (el) {
+          const desc = textOf(el).slice(0, 80) || 'Security verification challenge';
+          addPopup(el, 'security-challenge', false, desc);
+          break;
+        }
+      } catch {}
+    }
+
+    // 3. Welcome / onboarding / first-time popups.
+    const welcomeSelectors = [
+      '[id*="welcome" i]',
+      '[id*="onboarding" i]',
+      '[id*="first-time" i]',
+      '[id*="ftue" i]',
+      '[class*="welcome-modal" i]',
+      '[class*="onboarding-modal" i]',
+      '[class*="first-time" i]',
+      '[class*="welcome" i][class*="modal" i]',
+      // Twitch first-time reward center popup
+      '[data-a-target="reward-center-onboarding"]',
+      '[class*="ftue" i]',
+      // Kick welcome / chest / onboarding popups
+      '[data-testid*="welcome" i]',
+      '[data-testid*="onboarding" i]',
+      '[data-testid*="chest" i]',
+      '[data-testid*="daily-bonus" i]',
+      '[data-testid*="daily-reward" i]',
+      '[class*="welcome-back" i]',
+      '[class*="daily-bonus" i]',
+      '[class*="chest-modal" i]',
+      '[class*="reward-overlay" i]',
+      // Generic full-screen overlay patterns
+      '[class*="fullscreen-overlay" i]',
+      '[class*="page-overlay" i]',
+    ];
+    for (const sel of welcomeSelectors) {
+      try {
+        const el = document.querySelector(sel);
+        if (el) {
+          addPopup(el, 'welcome', true, 'Welcome / onboarding popup');
+          break;
+        }
+      } catch {}
+    }
+
+    // Unknown dialogs are not blockers: chat, navigation and platform overlays are common.
+    // Only classify a generic dialog when it clearly represents a security challenge.
+    try {
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]'))
+        .filter((el) => isShown(el));
+      for (const dialog of dialogs) {
+        const hasPasswordInput = typeof dialog.querySelector === 'function'
+          && dialog.querySelector('input[type="password"], input[type="tel"][inputmode="numeric"]');
+        const description = textOf(dialog).slice(0, 120);
+        const hasSecurityText = /security|verification|verify your|two.factor|2fa|authenticat/i.test(description);
+        if (hasPasswordInput || hasSecurityText) {
+          addPopup(dialog, 'security-challenge', false, description || 'Security verification challenge');
+        }
+      }
+    } catch {}
+
+    return popups;
+  };
+
+  result.blockingPopups = classifyPopups();
   const parseBalance = (raw) => {
     if (raw == null) return null;
     const value = clean(raw).toLowerCase();

@@ -174,6 +174,7 @@ function buildGameSocketObserverScript(secret) {
           const data = event.data;
           if (data && data.__pifmSecret === SECRET && data.kind === 'bridge-ack') {
             bridgePort = channel.port1;
+            bridgePort.postMessage({ __pifmSecret: SECRET, kind: 'bridge-acknowledged' });
             return;
           }
           handleSendRequest(data);

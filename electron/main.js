@@ -3743,6 +3743,16 @@ if (!gotSingleInstanceLock) {
       updateConfig: (streamFarmConfig) => updateConfigWithRevision({ streamFarm: streamFarmConfig }),
       isAllowed: () => isOfficialPokeIdleUrl((configStore.peek ? configStore.peek() : configStore.get()).gameUrl),
       isSlotHibernated: (slotId) => slots.get(slotId)?.status === 'hibernated',
+      onPopupActionRequired: ({ slotId, platform, channel, popupType, description }) => {
+        notificationManager.notify({
+          category: 'popupBlocker',
+          slotId,
+          title: `Stream Farm popup (${slotDisplayLabel(slotId)})`,
+          body: `${platform} · ${channel}: ${description || popupType}`,
+          viewMode: 'streams',
+          icon: STATION_ICON,
+        });
+      },
       onChange: () => {
         checkStreamAlertNotifications();
         scheduleStateBroadcast(400);

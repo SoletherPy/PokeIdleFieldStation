@@ -589,8 +589,8 @@ test('RedemptionBroker clicks gate/consent targets, aborts on signed-out, enforc
   const broker = createRedemptionBroker({
     pollIntervalMs: 5,
     cooldownMs: 2,
-    maxOpenMs: 45,
-    readinessTimeoutMs: 30,
+    maxOpenMs: 1_500,
+    readinessTimeoutMs: 1_000,
     logger: { warn() {} },
     openChannelWindow: async ({ slotId, platform, channel }) => ({
       slotId,
@@ -615,7 +615,7 @@ test('RedemptionBroker clicks gate/consent targets, aborts on signed-out, enforc
         return { loggedIn: false, balance: null, clicks: [] };
       }
       if (mode === 'hang') {
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 2_000));
         return { loggedIn: true, balance: 1000, clicks: [] };
       }
       return { loggedIn: true, balance: 1000, clicks: [] };
@@ -3092,5 +3092,261 @@ test('Reactive reward-not-found caches channel items, switches to alternate watc
   assert.equal(kickState.pending.channel, 'DenisSnider');
   assert.equal(farm.getPublicState().log.find((entry) => entry.code === 'redeem-start').params.cost, 600);
   assert.deepEqual(redeemedUrls, ['https://kick.com/yetz#200', 'https://kick.com/denissnider#600']);
+  farm.dispose();
+});
+
+test('classifyPopups detects known consent, FTUE and security blockers without generic overlays', () => {
+  const { buildProbeScript } = require('../electron/stream-farm/page-scripts');
+  // The probe script serializes classifyPopups into a string; verify it contains the key selectors.
+  const script = buildProbeScript({ platform: 'twitch', hideChat: true, autoplay: true });
+  assert.ok(script.includes('blockingPopups'), 'probe script includes blockingPopups field');
+  assert.ok(script.includes('classifyPopups'), 'probe script includes classifyPopups function');
+  // Verify cookie-consent selectors
+  assert.ok(script.includes('onetrust') || script.includes('cookie-consent'), 'includes cookie consent selectors');
+  // Verify security selectors
+  assert.ok(script.includes('security-check') || script.includes('challenge'), 'includes security selectors');
+  // Verify FTUE/welcome selectors
+  assert.ok(script.includes('ftue') || script.includes('welcome'), 'includes FTUE/welcome selectors');
+  // Verify safeToDismiss is set to false for security
+  assert.ok(script.includes('safeToDismiss = false'), 'security popups are marked unsafe');
+  assert.ok(!script.includes('bonus-claim-overlay'), 'Twitch bonus claims are not treated as dismissible popups');
+  assert.ok(!script.includes('channel-points-receipt-display'), 'Twitch chest receipts are not treated as dismissible popups');
+  assert.ok(!script.includes('unknown-overlay'), 'generic page overlays are ignored');
+});
+
+test('redeem only reports a popup when it prevents opening the rewards panel', async () => {
+  const { createRedemptionBroker } = require('../electron/stream-farm/lite/redemption-broker');
+
+  // --- safe popup path: probe returns a cookie-consent with dismiss candidates,
+  //     then a clean probe on the next round. redeem() should succeed.
+  let probeRound = 0;
+  const safeClicks = [];
+  const safeBroker = createRedemptionBroker({
+    openChannelWindow: () => ({
+      win: { isDestroyed: () => false },
+      wc: { isDestroyed: () => false },
+    }),
+    destroyChannelWindow: () => {},
+    probeChannelWindow: () => {
+      probeRound += 1;
+      if (probeRound === 1) {
+        return {
+          loggedIn: true,
+          balance: 500,
+          hasPointsButton: true,
+          clicks: [],
+          blockingPopups: [
+            {
+              type: 'cookie-consent',
+              safeToDismiss: true,
+              description: 'Cookie consent',
+              dismissCandidates: [{ x: 10, y: 20 }],
+            },
+          ],
+        };
+      }
+      return { loggedIn: true, balance: 500, hasPointsButton: true, clicks: [], blockingPopups: [] };
+    },
+    runRedeemSteps: () => ({ ok: true, title: 'Test Reward' }),
+    clickPoint: (stream, pt) => { safeClicks.push(pt); },
+    logger: { warn() {} },
+    pollIntervalMs: 10,
+    cooldownMs: 5,
+    maxOpenMs: 25_000,
+  });
+
+  const safeOutcome = await safeBroker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'user',
+    name: 'User',
+    plan: { type: 'xp', login: 'user', cost: 100 },
+  });
+  assert.equal(safeOutcome.ok, true, 'redeem succeeds after safe popup dismissed');
+  assert.ok(safeClicks.some((pt) => pt.x === 10 && pt.y === 20), 'clicked the cookie-consent close button');
+
+  // --- unsafe popup path: every probe returns a security challenge with no dismiss candidates.
+  const unsafeClicks = [];
+  const unsafeBroker = createRedemptionBroker({
+    openChannelWindow: () => ({
+      win: { isDestroyed: () => false },
+      wc: { isDestroyed: () => false },
+    }),
+    destroyChannelWindow: () => {},
+    probeChannelWindow: () => ({
+      loggedIn: true,
+      balance: 500,
+      hasPointsButton: true,
+      clicks: [{ x: 2, y: 3, reason: 'gate' }],
+      blockingPopups: [
+        {
+          type: 'security',
+          safeToDismiss: false,
+          description: 'Verify your identity',
+          dismissCandidates: [],
+        },
+      ],
+    }),
+    runRedeemSteps: () => ({ ok: true, title: 'Test Reward' }),
+    clickPoint: (_stream, point) => { unsafeClicks.push(point); },
+    logger: { warn() {} },
+    pollIntervalMs: 10,
+    cooldownMs: 5,
+    maxOpenMs: 25_000,
+  });
+
+  const unsafeOutcome = await unsafeBroker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'user',
+    name: 'User',
+    plan: { type: 'xp', login: 'user', cost: 100 },
+  });
+  assert.equal(unsafeOutcome.ok, true, 'popup is ignored when the rewards panel is available');
+  assert.deepEqual(unsafeClicks, [], 'unsafe popups are handled before gate clicks');
+
+  const blockedBroker = createRedemptionBroker({
+    openChannelWindow: () => ({
+      win: { isDestroyed: () => false },
+      wc: { isDestroyed: () => false },
+    }),
+    destroyChannelWindow: () => {},
+    probeChannelWindow: () => ({
+      loggedIn: true,
+      balance: 500,
+      hasPointsButton: true,
+      blockingPopups: [{
+        type: 'security-challenge',
+        safeToDismiss: false,
+        description: 'Verify your identity',
+        dismissCandidates: [],
+      }],
+    }),
+    runRedeemSteps: () => ({ ok: false, detail: 'rewards-panel-missing' }),
+    logger: { warn() {} },
+    pollIntervalMs: 10,
+    cooldownMs: 0,
+    maxOpenMs: 25_000,
+  });
+  const blockedOutcome = await blockedBroker.redeem({
+    slotId: 'main',
+    platform: 'kick',
+    login: 'user',
+    name: 'User',
+    plan: { type: 'xp', login: 'user', cost: 100 },
+  });
+  assert.equal(blockedOutcome.detail, 'popup-action-required');
+  assert.equal(blockedOutcome.popupType, 'security-challenge');
+});
+
+test('blockingPopup state flows through manager public state when broker returns popup-action-required', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 80_000_000 });
+  let notifyFired = null;
+
+  // Build a broker that returns popup-action-required so we can verify the manager surfaces it.
+  const { createRedemptionBroker } = require('../electron/stream-farm/lite/redemption-broker');
+  const popupBroker = createRedemptionBroker({
+    openChannelWindow: () => ({ win: { isDestroyed: () => false }, wc: { isDestroyed: () => false } }),
+    destroyChannelWindow: () => {},
+    probeChannelWindow: () => ({
+      loggedIn: true,
+      balance: 500,
+      hasPointsButton: true,
+      clicks: [],
+      blockingPopups: [{ type: 'security-challenge', safeToDismiss: false, description: 'Account verification', dismissCandidates: [] }],
+    }),
+    runRedeemSteps: () => ({ ok: false, detail: 'rewards-panel-missing' }),
+    clickPoint: () => {},
+    logger: { warn() {} },
+    pollIntervalMs: 10,
+    cooldownMs: 5,
+    maxOpenMs: 25_000,
+  });
+
+  // Verify the broker itself returns the popup-action-required detail.
+  const brokerOutcome = await popupBroker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'testuser',
+    name: 'TestUser',
+    plan: { type: 'xp', login: 'testuser', cost: 100 },
+  });
+  assert.equal(brokerOutcome.ok, false);
+  assert.equal(brokerOutcome.detail, 'popup-action-required');
+  assert.equal(brokerOutcome.popupType, 'security-challenge');
+
+  // Now verify the manager's executeRedemption path stores blockingPopup on the watcher
+  // by checking the manager's internal watcherFor state after calling redeemNow.
+  const player = {
+    twitch: {
+      vinculado: true,
+      login: 'testuser',
+      pct: 15,
+      minutos: 60,
+      recompensas: [{ tipo: 'xp', custo: 100 }],
+      pacotes: [],
+      bonus: {},
+      oficiais: [
+        { slug: 'rodil', nome: 'Rodil', aoVivo: true, ativo: true, espectadores: 100 },
+      ],
+    },
+  };
+
+  const fake = createHybridFakeElectron({
+    liteSync: () => ({
+      ok: true,
+      loggedIn: true,
+      login: 'testuser',
+      channels: {
+        rodil: { live: true, watching: true, channelId: '1', balance: 500, balanceAt: Date.now(), heartbeats: 2 },
+      },
+      events: [],
+    }),
+    probe: () => ({
+      loggedIn: true,
+      balance: 500,
+      hasPointsButton: true,
+      clicks: [],
+      blockingPopups: [{ type: 'security-challenge', safeToDismiss: false, description: 'Account verification', dismissCandidates: [] }],
+    }),
+    locate: (opts) => {
+      if (opts.mode === 'opener') return { found: false, detail: 'points-button-occluded' };
+      if (opts.mode === 'reward') {
+        if (opts.cost === 100) return { found: false, detail: 'rewards-panel-missing', items: [] };
+        return { found: false, detail: 'insufficient-points', items: [] };
+      }
+      if (opts.mode === 'confirm') return { found: true, point: { x: 30, y: 30 } };
+      return { found: true, errorText: null };
+    },
+  });
+
+  let config = { accounts: { main: { twitch: { enabled: true, mode: 'lite', autoRedeem: true, bonuses: [] } } } };
+  const farm = createStreamFarm({
+    BrowserWindow: fake.BrowserWindow,
+    WebContentsView: fake.WebContentsView,
+    accountIds: ['main'],
+    prepareSession: (s) => `persist:pokeidle-${s}`,
+    getPlayer: () => player,
+    getConfig: () => config,
+    updateConfig: (next) => { config = next; },
+    logger: { info() {}, warn() {} },
+    onPopupActionRequired: ({ slotId, platform, popupType, description }) => {
+      notifyFired = { slotId, platform, popupType, description };
+    },
+    liteOptions: {
+      workerBuilders: TEST_LITE_WORKER_BUILDERS,
+      brokerOptions: { pollIntervalMs: 10, cooldownMs: 5, maxOpenMs: 25_000 },
+    },
+  });
+
+  await settleWithFakeTimers(t, farm.tick());
+  const res = await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'));
+  assert.equal(res.status, 'failed', 'redeem fails with unsafe popup');
+  const twitchState = farm.getPublicState().accounts.main.twitch;
+  assert.equal(twitchState.pending, null, 'no pending redemption with unsafe popup');
+  assert.equal(twitchState.blockingPopup, 'security-challenge', 'blockingPopup surfaced in public state');
+  assert.equal(notifyFired?.popupType, 'security-challenge', 'onPopupActionRequired callback fires');
+  assert.ok(notifyFired?.description?.length > 0, 'description is non-empty');
+
   farm.dispose();
 });

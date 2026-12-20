@@ -100,6 +100,7 @@ function defaultClientConfig() {
     notifications: {
       enabled: false,
       slotCrash: true,
+      popupBlocker: true,
       streamAlert: true,
       restockWarning: true,
       updateReady: true,
@@ -250,6 +251,7 @@ function normalizeClientConfig(raw = {}, legacyRaw = null) {
   const notifications = {
     enabled: typeof rawNotifications.enabled === 'boolean' ? rawNotifications.enabled : defaults.notifications.enabled,
     slotCrash: typeof rawNotifications.slotCrash === 'boolean' ? rawNotifications.slotCrash : defaults.notifications.slotCrash,
+    popupBlocker: typeof rawNotifications.popupBlocker === 'boolean' ? rawNotifications.popupBlocker : defaults.notifications.popupBlocker,
     streamAlert: typeof rawNotifications.streamAlert === 'boolean' ? rawNotifications.streamAlert : defaults.notifications.streamAlert,
     restockWarning: typeof rawNotifications.restockWarning === 'boolean' ? rawNotifications.restockWarning : defaults.notifications.restockWarning,
     updateReady: typeof rawNotifications.updateReady === 'boolean' ? rawNotifications.updateReady : defaults.notifications.updateReady,

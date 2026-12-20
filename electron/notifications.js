@@ -2,6 +2,7 @@
 
 const NOTIFICATION_CATEGORIES = Object.freeze([
   'slotCrash',
+  'popupBlocker',
   'streamAlert',
   'restockWarning',
   'updateReady',

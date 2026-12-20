@@ -7,9 +7,29 @@ Push a tag matching the `version` in `package.json` (for example, `v0.2.0`) to b
 - Unsigned macOS x64 and arm64 DMG and ZIP packages
 - Windows and Linux update metadata used by `electron-updater`
 
-The workflow builds each platform on its native GitHub Actions runner and publishes the release only after all platform builds pass.
+The workflow builds each platform on its native GitHub Actions runner and publishes the release only after all platform builds pass. It also runs the dependency audit and ClamAV scan, and publishes the scan reports, an SPDX SBOM, build information, and SHA-256 checksums. GitHub artifact attestations record the provenance of the installer packages and attest the SBOM.
 
-The macOS build uses the `macos-15-intel` runner and packages both x64 and arm64 targets. Build jobs have a 120-minute execution timeout, which applies after a runner starts; hosted-runner queue delays are controlled by GitHub. If a tag-triggered run is cancelled before a runner starts, manually run **Desktop Releases** from the default branch and enter the existing version tag in the `release_tag` field.
+The macOS build uses the `macos-15-intel` runner and packages both x64 and arm64 targets. Build jobs have a 120-minute execution timeout, which applies after a runner starts; hosted-runner queue delays are controlled by GitHub. If a tag-triggered run is cancelled before a runner starts, rerun **Desktop Releases** using the release tag as the workflow ref and enter the same value in `release_tag`. For example:
+
+```text
+gh workflow run release.yml --ref v0.4.2 -f release_tag=v0.4.2
+```
+
+The workflow requires the dispatch ref and release tag to match so the recorded provenance identifies the source tag being built.
+
+## Release integrity and security evidence
+
+Each release includes `SBOM.spdx.json`, `DEPENDENCY_AUDIT.json`, `PRODUCTION_DEPENDENCY_AUDIT.txt`, `MALWARE_SCAN.txt`, `BUILD_INFO.txt`, and `SHA256SUMS.txt`. CI test results and the build log are available from the workflow run linked in `BUILD_INFO.txt`.
+
+Verify a downloaded package's checksum against `SHA256SUMS.txt` (for example, run `sha256sum -c SHA256SUMS.txt` in a shell with the release files in the same directory, or use `Get-FileHash .\PokeIdle-Field-Station-0.4.2-Setup.exe -Algorithm SHA256` in PowerShell and compare the hash). Verify its GitHub build attestation with GitHub CLI:
+
+```text
+gh attestation verify PokeIdle-Field-Station-0.4.2-Setup.exe --repo SoletherPy/PokeIdleFieldStation
+```
+
+Replace the example filename with the package you downloaded. The complete dependency report includes build tools as well as application dependencies. Releases are blocked on high- or critical-severity advisories in production dependencies; all findings, including development/build-tool findings, remain visible in the complete report. ClamAV's scan report records the scanner result for release packages.
+
+These checks provide evidence about the source, dependencies, build process, and scanned files; they cannot prove software is completely free of malicious behavior. Installers remain unsigned until a code-signing certificate is configured, so attestations verify the GitHub build origin but do not replace operating-system publisher signatures.
 
 macOS packages are unsigned and not notarized, so macOS may require users to allow the app in Privacy & Security. The packaged app does not check for or install macOS updates. Do not configure unused Apple signing secrets; a Developer ID Application certificate and notarization credentials are required before enabling signed releases and automatic updates on macOS.
 

@@ -1008,10 +1008,29 @@ test('game socket bridge moves packets to a private MessageChannel once the prel
   assert.equal(windowMessages[0].transport, 'port');
   const preloadPort = transferred[0];
   const portMessages = [];
-  preloadPort.onmessage = (event) => portMessages.push(event.data);
+  let acknowledgeBridge;
+  let acknowledgementTimeout;
+  const bridgeAcknowledged = new Promise((resolve) => {
+    acknowledgeBridge = () => {
+      clearTimeout(acknowledgementTimeout);
+      resolve();
+    };
+  });
+  preloadPort.onmessage = (event) => {
+    portMessages.push(event.data);
+    if (event.data?.kind === 'bridge-acknowledged') acknowledgeBridge();
+  };
   try {
     preloadPort.postMessage({ __pifmSecret: 'port-secret', kind: 'bridge-ack' });
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await Promise.race([
+      bridgeAcknowledged,
+      new Promise((_, reject) => {
+        acknowledgementTimeout = setTimeout(
+          () => reject(new Error('MessageChannel bridge acknowledgement timed out')),
+          2_000,
+        );
+      }),
+    ]);
 
     const socket = new window.WebSocket('wss://pokeidle.io/game');
     for (const listener of socket.listeners.get('message') || []) {

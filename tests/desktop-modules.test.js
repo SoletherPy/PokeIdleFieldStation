@@ -227,6 +227,7 @@ test('notification manager enforces support guard, category toggles, 60s per-(ca
     notifications: {
       enabled: true,
       slotCrash: true,
+      popupBlocker: true,
       streamAlert: false,
       restockWarning: true,
       updateReady: true,
@@ -253,14 +254,15 @@ test('notification manager enforces support guard, category toggles, 60s per-(ca
   // Different slot or category is NOT blocked by main's slotCrash cooldown
   assert.equal(mgr.notify({ category: 'slotCrash', slotId: 'farm-1', title: 'Farm 1 crashed' }), true);
   assert.equal(mgr.notify({ category: 'shinyCatch', slotId: 'main', title: 'Shiny!', viewMode: 'main' }), true);
-  assert.equal(shown.length, 3);
+  assert.equal(mgr.notify({ category: 'popupBlocker', slotId: 'main', title: 'Popup action required', viewMode: 'streams' }), true);
+  assert.equal(shown.length, 4);
 
   // After 60 seconds, same (category, slotId) is allowed again
   now += 59_999;
   assert.equal(mgr.notify({ category: 'slotCrash', slotId: 'main', title: 'Still cooling down' }), false);
   now += 1;
   assert.equal(mgr.notify({ category: 'slotCrash', slotId: 'main', title: 'After 60s' }), true);
-  assert.equal(shown.length, 4);
+  assert.equal(shown.length, 5);
 
   // Click routes through onActivate({ viewMode, slotId })
   shown[2].emit('click');

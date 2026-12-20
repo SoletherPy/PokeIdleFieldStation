@@ -1241,6 +1241,7 @@
     const closeToTray = document.getElementById('setting-close-to-tray');
     const notifEnabled = document.getElementById('setting-notifications-enabled');
     const notifCrash = document.getElementById('setting-notif-slot-crash');
+    const notifPopup = document.getElementById('setting-notif-popup-blocker');
     const notifStream = document.getElementById('setting-notif-stream-alert');
     const notifRestock = document.getElementById('setting-notif-restock-warning');
     const notifUpdate = document.getElementById('setting-notif-update-ready');
@@ -1289,6 +1290,7 @@
     if (notifStream) notifStream.checked = cfg.notifications?.streamAlert !== false;
     if (notifRestock) notifRestock.checked = cfg.notifications?.restockWarning !== false;
     if (notifUpdate) notifUpdate.checked = cfg.notifications?.updateReady !== false;
+    if (notifPopup) notifPopup.checked = Boolean(cfg.notifications?.popupBlocker);
     if (notifShiny) notifShiny.checked = Boolean(cfg.notifications?.shinyCatch);
 
     if (namesHost) {
@@ -3107,6 +3109,7 @@
       notifications: {
         enabled: Boolean(document.getElementById('setting-notifications-enabled')?.checked),
         slotCrash: document.getElementById('setting-notif-slot-crash')?.checked !== false,
+        popupBlocker: document.getElementById('setting-notif-popup-blocker')?.checked === true,
         streamAlert: document.getElementById('setting-notif-stream-alert')?.checked !== false,
         restockWarning: document.getElementById('setting-notif-restock-warning')?.checked !== false,
         updateReady: document.getElementById('setting-notif-update-ready')?.checked !== false,

@@ -122,6 +122,31 @@ function clickGates(stream, probe, clickPoint) {
   return clicked;
 }
 
+const MAX_POPUP_DISMISS_ROUNDS = 2;
+const POPUP_DISMISS_WAIT_MS = 600;
+const ACTIONABLE_POPUP_TYPES = new Set(['cookie-consent', 'security-challenge', 'welcome']);
+
+function dismissBlockingPopups(stream, probe, clickPoint) {
+  const popups = Array.isArray(probe?.blockingPopups) ? probe.blockingPopups : [];
+  let dismissed = 0;
+  let actionRequired = null;
+  for (const popup of popups) {
+    if (!popup.safeToDismiss) {
+      actionRequired = popup;
+      break;
+    }
+    const candidates = Array.isArray(popup.dismissCandidates) ? popup.dismissCandidates : [];
+    for (const point of candidates) {
+      if (point && typeof point.x === 'number' && typeof point.y === 'number') {
+        clickPoint(stream, point);
+        dismissed += 1;
+        break;
+      }
+    }
+  }
+  return { dismissed, actionRequired };
+}
+
 function createRedemptionBroker({
   openChannelWindow,
   probeChannelWindow,
@@ -154,6 +179,19 @@ function createRedemptionBroker({
   const activeBySlot = new Map();
   const lastClosedBySlot = new Map();
   const inFlightClaims = new Map();
+  const popupStatsBySlot = new Map();
+
+  function recordPopupEvent(slotId, eventType, description) {
+    const stats = popupStatsBySlot.get(slotId) || {
+      autoDismissed: 0,
+      actionRequired: 0,
+      lastPopupDescription: null,
+    };
+    if (eventType === 'auto-dismissed') stats.autoDismissed += 1;
+    else if (eventType === 'action-required') stats.actionRequired += 1;
+    if (description) stats.lastPopupDescription = description.slice(0, 160);
+    popupStatsBySlot.set(slotId, stats);
+  }
 
   function trackSlotTask(slotId, task) {
     let set = tasksBySlot.get(slotId);
@@ -291,6 +329,7 @@ function createRedemptionBroker({
       }) => {
         const readinessBudget = Math.min(readinessTimeoutMs, maxOpenMs);
         let gateRounds = 0;
+        let popupDismissRounds = 0;
 
         while (!task.cancelled && !disposed) {
           const budgetLeft = remaining();
@@ -301,11 +340,37 @@ function createRedemptionBroker({
           if (probe && probe.__aborted) return { ok: false, detail: probe.__aborted };
           if (probe && probe.__timedOut) return { ok: false, detail: 'timeout' };
 
-          const clickedGates = gateRounds < 2 ? clickGates(stream, probe, clickPoint) : 0;
-          if (clickedGates > 0) gateRounds += 1;
           if (probe?.loggedIn === false) {
             return { ok: false, detail: 'signed-out' };
           }
+
+          // Detect and handle blocking popups before attempting redemption.
+          const popups = Array.isArray(probe?.blockingPopups) ? probe.blockingPopups : [];
+          const hasBlockingPopups = popups.length > 0;
+          if (hasBlockingPopups) {
+            const { dismissed, actionRequired } = dismissBlockingPopups(stream, probe, clickPoint);
+            if (dismissed > 0) {
+              recordPopupEvent(slotId, 'auto-dismissed',
+                actionRequired?.description || `Dismissed ${dismissed} popup(s)`);
+              logger.info?.(
+                `[RedemptionBroker] ${slotId}/${platform} auto-dismissed ${dismissed} popup(s)`,
+              );
+            }
+            if (actionRequired) {
+              break;
+            }
+            popupDismissRounds += 1;
+            if (popupDismissRounds >= MAX_POPUP_DISMISS_ROUNDS) {
+              break;
+            }
+            // Wait for the popup to close and page to settle before re-probing.
+            await waitMs(POPUP_DISMISS_WAIT_MS, task);
+            continue;
+          }
+
+          const clickedGates = gateRounds < 2 ? clickGates(stream, probe, clickPoint) : 0;
+          if (clickedGates > 0) gateRounds += 1;
+
           // Wait for the clickable channel points button to mount, not only the navbar user
           // menu: Twitch mounts user-menu-toggle seconds before community-points-summary, and
           // Kick mounts chat-input before channel-points-button finishes loading.
@@ -343,7 +408,33 @@ function createRedemptionBroker({
         if (!outcome || typeof outcome !== 'object') {
           return { ok: false, detail: 'no-redeem-result' };
         }
-        return { ...outcome, ok: Boolean(outcome.ok) };
+        const normalizedOutcome = { ...outcome, ok: Boolean(outcome.ok) };
+        if (
+          !normalizedOutcome.ok &&
+          normalizedOutcome.detail === 'rewards-panel-missing'
+        ) {
+          const finalProbe = await raceWithDeadline(probeChannelWindow(stream), remaining(), task);
+          const finalPopups = Array.isArray(finalProbe?.blockingPopups) ? finalProbe.blockingPopups : [];
+          const blocker = finalPopups.find((popup) => (
+            popup &&
+            ACTIONABLE_POPUP_TYPES.has(popup.type) &&
+            typeof popup.description === 'string'
+          ));
+          if (blocker) {
+            recordPopupEvent(slotId, 'action-required', blocker.description);
+            logger.warn?.(
+              `[RedemptionBroker] ${slotId}/${platform} action required: ${blocker.description}`,
+            );
+            return {
+              ...normalizedOutcome,
+              detail: 'popup-action-required',
+              popupType: blocker.type || 'unknown',
+              popupDescription: blocker.description,
+              popupAutoDismissed: popupDismissRounds,
+            };
+          }
+        }
+        return normalizedOutcome;
       })
     ));
   }
@@ -370,6 +461,7 @@ function createRedemptionBroker({
         remaining,
       }) => {
         const chestBudget = Math.min(CHEST_FIND_TIMEOUT_MS, maxOpenMs);
+        let popupDismissRounds = 0;
 
         while (!task.cancelled && !disposed) {
           const budgetLeft = Math.min(chestBudget - elapsed(), remaining());
@@ -378,6 +470,27 @@ function createRedemptionBroker({
           const probe = await raceWithDeadline(probeChannelWindow(stream), budgetLeft, task);
           if (probe && probe.__aborted) return { ok: false, detail: probe.__aborted };
           if (probe && probe.__timedOut) break;
+
+          // Detect and handle blocking popups before looking for the chest.
+          const popups = Array.isArray(probe?.blockingPopups) ? probe.blockingPopups : [];
+          if (popups.length > 0) {
+            const { dismissed, actionRequired } = dismissBlockingPopups(stream, probe, clickPoint);
+            if (dismissed > 0) {
+              recordPopupEvent(slotId, 'auto-dismissed',
+                actionRequired?.description || `Dismissed ${dismissed} popup(s)`);
+              logger.info?.(
+                `[RedemptionBroker] ${slotId}/${platform} auto-dismissed ${dismissed} popup(s)`,
+              );
+            }
+            if (actionRequired) {
+              popupDismissRounds = MAX_POPUP_DISMISS_ROUNDS;
+            }
+            if (dismissed > 0 && popupDismissRounds < MAX_POPUP_DISMISS_ROUNDS) {
+              popupDismissRounds += 1;
+              await waitMs(POPUP_DISMISS_WAIT_MS, task);
+              continue;
+            }
+          }
 
           clickGates(stream, probe, clickPoint);
 
@@ -481,6 +594,21 @@ function createRedemptionBroker({
     inFlightClaims.clear();
   }
 
+  function getPopupStats(slotId) {
+    if (slotId) {
+      return popupStatsBySlot.get(slotId) || { autoDismissed: 0, actionRequired: 0, lastPopupDescription: null };
+    }
+    const total = { autoDismissed: 0, actionRequired: 0, lastPopupDescription: null };
+    for (const stats of popupStatsBySlot.values()) {
+      total.autoDismissed += stats.autoDismissed;
+      total.actionRequired += stats.actionRequired;
+      if (stats.lastPopupDescription && !total.lastPopupDescription) {
+        total.lastPopupDescription = stats.lastPopupDescription;
+      }
+    }
+    return total;
+  }
+
   return {
     redeem,
     claimChest,
@@ -488,9 +616,11 @@ function createRedemptionBroker({
     isBusy,
     cancelSlot,
     dispose,
+    getPopupStats,
   };
 }
 
 module.exports = {
   createRedemptionBroker,
+  dismissBlockingPopups,
 };

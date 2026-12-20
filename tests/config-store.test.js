@@ -57,6 +57,7 @@ test('defaultClientConfig provides all 0.4.0 section 3.1 default fields', () => 
   assert.deepEqual(cfg.notifications, {
     enabled: false,
     slotCrash: true,
+    popupBlocker: true,
     streamAlert: true,
     restockWarning: true,
     updateReady: true,
@@ -237,6 +238,7 @@ test('normalizeClientConfig clamps and validates ramGuard, watchdog, and notific
   assert.deepEqual(clampedLow.notifications, {
     enabled: true,
     slotCrash: false,
+    popupBlocker: true,
     streamAlert: true,
     restockWarning: false,
     updateReady: true,

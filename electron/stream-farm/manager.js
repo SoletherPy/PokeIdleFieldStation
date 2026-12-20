@@ -119,6 +119,7 @@ function createStreamFarm({
   isAllowed = () => true,
   isSlotHibernated = () => false,
   onChange = () => {},
+  onPopupActionRequired = null,
   openExternal = () => {},
   dataDir,
   logger = console,
@@ -273,6 +274,8 @@ function createStreamFarm({
         blockedUntil: 0,
         failures: 0,
         lastFailure: null,
+        blockingPopup: null,
+        popupsDismissedCount: 0,
         offlineUntil: {},
         channelRewards: {},
         rewardUnavailableUntil: {},
@@ -1438,6 +1441,30 @@ function createStreamFarm({
             }
             return { status: 'sent' };
           }
+          // Popup blocking automation — surface to user and stop retrying this plan.
+          if (outcome.detail === 'popup-action-required' || outcome.detail === 'popup-persistent') {
+            watcher.lastError = outcome.popupDescription || outcome.detail;
+            const popupType = outcome.popupType || 'unknown';
+            watcher.blockingPopup = popupType;
+            watcher.popupsDismissedCount = Math.max(watcher.popupsDismissedCount, outcome.popupAutoDismissed || 0);
+            const desc = outcome.popupDescription || 'Popup blocking automation';
+            addLog(watcher.slotId, watcher.platform, 'warn', 'popup-action-required', {
+              channel: channelName,
+              popupType,
+              description: desc,
+            });
+            emitChange();
+            if (onPopupActionRequired) {
+              onPopupActionRequired({
+                slotId: watcher.slotId,
+                platform: watcher.platform,
+                channel: channelName,
+                popupType,
+                description: desc,
+              });
+            }
+            return { status: 'failed', detail: outcome.detail };
+          }
           if (!pendingSet || watcher.pending) {
             const retryAlternate = recordRedeemChannelMetadata(watcher, prefs, plan, outcome, manual);
             recordFailure(watcher, outcome.detail, { ...outcome, type: plan.type, channel: channelName, manual, retryAlternate });
@@ -2018,6 +2045,7 @@ function createStreamFarm({
           busy: watcher.busy,
           blockedUntil,
           lastFailure: watcher.lastFailure,
+          blockingPopup: watcher.blockingPopup ?? null,
           redemptions: watcher.redemptions.slice(0, 5),
           totals: { ...totalsFor(slotId, platform) },
           knownBalances: Object.entries(balancesFor(slotId, platform))

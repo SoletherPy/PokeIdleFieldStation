@@ -268,7 +268,7 @@ test('Probe 1: config-store handles malformed nested objects, unfocusedFpsCap bo
   assert.deepEqual(normalizedNulls.ramGuard, { enabled: false, thresholdMB: 2500, action: 'notify', cooldownSec: 300 });
   assert.deepEqual(normalizedNulls.watchdog, { enabled: false, maxSlotMB: 1000, sustainedSec: 300, cooldownMin: 60 });
   assert.deepEqual(normalizedNulls.notifications, {
-    enabled: false, slotCrash: true, streamAlert: true, restockWarning: true, updateReady: true, shinyCatch: false,
+    enabled: false, slotCrash: true, popupBlocker: true, streamAlert: true, restockWarning: true, updateReady: true, shinyCatch: false,
   });
   assert.deepEqual(normalizedNulls.gridPairSlots, ['main', 'farm-1']);
   assert.equal(normalizedNulls.unfocusedFpsCap, 1);
@@ -690,12 +690,12 @@ test('Probe 4: detectShinyCaptureEvent handles malformed events, startAutoUpdate
 // 5. Security & Guardrail Audit
 // ---------------------------------------------------------------------------
 
-test('Probe 5: repository enforces LF launch_client.sh, 0.4.2 version, zero new runtime deps, zero reference/ imports, safe UI, and locale parity', () => {
+test('Probe 5: repository enforces LF launch_client.sh, 0.4.3 version, zero new runtime deps, zero reference/ imports, safe UI, and locale parity', () => {
   const sh = fs.readFileSync(path.join(REPO_ROOT, 'launch_client.sh'), 'utf8');
   assert.equal(sh.includes('\r\n'), false, 'launch_client.sh must be LF-only');
 
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.4.2');
+  assert.equal(pkg.version, '0.4.3');
   assert.deepEqual(Object.keys(pkg.dependencies || {}), ['electron-updater']);
 
   const walk = (dir, exts) => {

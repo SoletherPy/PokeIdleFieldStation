@@ -2,6 +2,18 @@
 
 All notable changes to PokeIdle Field Station are documented in this file.
 
+## [0.4.3] - 2026-12-20
+
+### Added
+
+- **Stream Farm popup recovery** (`electron/stream-farm/`): detects consent, onboarding, and security blockers; safely dismisses known non-security popups; and surfaces security challenges that need user action through Stream Farm state and desktop notifications. Added a notification preference with English, Spanish, Italian, and Brazilian Portuguese translations.
+- **GitHub release integrity evidence**: release packages receive GitHub build provenance attestations, an SPDX dependency SBOM, SHA-256 checksums, dependency audit reports, and ClamAV scan results, with verification instructions in `docs/Release.md`.
+
+### Fixed
+
+- Twitch bonus-claim and receipt overlays are no longer treated as dismissible blockers, preserving chest-claim handling.
+- The game socket bridge now confirms its MessageChannel handshake explicitly instead of relying on a fixed test delay.
+
 ## [0.4.2] - 2026-12-19
 
 ### Fixed

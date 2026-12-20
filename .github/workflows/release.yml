@@ -28,6 +28,10 @@ jobs:
             os: macos-15-intel
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v5
         with:
@@ -40,7 +44,9 @@ jobs:
       - name: Verify release tag matches package version
         env:
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: node -e "const expected = 'v' + require('./package.json').version; if (process.env.RELEASE_TAG !== expected) { console.error('Expected tag ' + expected); process.exit(1); }"
+          WORKFLOW_REF: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: node -e "const expected = 'v' + require('./package.json').version; if (process.env.RELEASE_TAG !== expected) { console.error('Expected tag ' + expected); process.exit(1); } if (process.env.EVENT_NAME === 'workflow_dispatch' && process.env.WORKFLOW_REF !== process.env.RELEASE_TAG) { console.error('For trustworthy provenance, dispatch this workflow using the release tag as its ref.'); process.exit(1); }"
       - name: Run unit tests on non-Linux
         if: matrix.platform != 'linux'
         run: npm test
@@ -59,6 +65,10 @@ jobs:
       - name: Build unsigned macOS packages
         if: matrix.platform == 'mac'
         run: npm run dist:mac
+      - name: Attest built package provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: dist/PokeIdle-Field-Station-*
       - name: Upload macOS packages
         if: matrix.platform == 'mac'
         uses: actions/upload-artifact@v7
@@ -87,14 +97,60 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
       - uses: actions/download-artifact@v7
         with:
           pattern: release-*
           path: release-assets
           merge-multiple: true
+      - name: Record complete dependency audit
+        run: |
+          audit_status=0
+          npm audit --json > release-assets/DEPENDENCY_AUDIT.json || audit_status=$?
+          node -e "const report = JSON.parse(require('node:fs').readFileSync('release-assets/DEPENDENCY_AUDIT.json', 'utf8')); if (report.error || !report.metadata) process.exit(1); console.log(JSON.stringify(report.metadata.vulnerabilities));"
+          if [ "$audit_status" -gt 1 ]; then exit "$audit_status"; fi
+      - name: Gate production dependency audit
+        run: npm audit --omit=dev --audit-level=high 2>&1 | tee release-assets/PRODUCTION_DEPENDENCY_AUDIT.txt
+      - name: Generate dependency SBOM
+        run: npm sbom --package-lock-only --sbom-format=spdx > release-assets/SBOM.spdx.json
+      - name: Scan release packages with ClamAV
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clamav clamav-freshclam
+          sudo freshclam --stdout
+          set -o pipefail
+          {
+            clamscan --version
+            clamscan --recursive --no-summary --max-filesize=1G --max-scansize=2G release-assets/PokeIdle-Field-Station-*
+          } 2>&1 | tee release-assets/MALWARE_SCAN.txt
+      - name: Write build information and SHA-256 checksums
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          {
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Release tag: $RELEASE_TAG"
+            echo "Source commit: $GITHUB_SHA"
+            echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > release-assets/BUILD_INFO.txt
+          (cd release-assets && LC_ALL=C sha256sum * > SHA256SUMS.txt)
+      - name: Attest release package SBOM
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/PokeIdle-Field-Station-*
+          sbom-path: release-assets/SBOM.spdx.json
       - name: Publish all platform assets in one GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
