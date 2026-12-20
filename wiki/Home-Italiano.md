@@ -8,22 +8,25 @@ PokeIdle Field Station è un client desktop Electron locale con quattro sessioni
 
 ## Lingue
 
-- [[Home|English]]
+- [English](Home)
 - **Italiano**
-- [[Home-Espanol|Español]]
-- [[Home-Portugues-Brasil|Português (Brasil)]]
+- [Español](Home-Espanol)
+- [Português (Brasil)](Home-Portugues-Brasil)
 
 ## Inizia
 
-1. [[Installation-Italiano|Installazione]]
-2. [[Browser-Setup]] — sessioni isolate e accesso account
-3. [[Dashboard-and-Layouts]] — Dashboard, tab, griglie e Command Palette
-4. [[Automation]] — automazione per account
-5. [[Route-Scout]] — classifiche XP, oro, shiny, frammenti e ricompense
-6. [[Stream-Farm]] — Twitch/Kick in modalità Lite o Browser
-7. [[Performance-and-Memory]] — profili, hibernazione e RAM Guard
-8. [[Settings-and-Updates]] — temi, notifiche, tray e aggiornamenti
-9. [[Troubleshooting-Italiano|Risoluzione dei problemi]]
+1. [Installazione](Installation-Italiano)
+2. [Configurazione account](Browser-Setup-Italiano)
+3. [Dashboard e layout](Dashboard-Layout-Italiano)
+4. [Automazione](Automazione-Italiano)
+5. [Esploratore percorsi](Route-Scout-Italiano)
+6. [Farm dirette](Stream-Farm-Italiano)
+7. [Prestazioni e memoria](Prestazioni-Memoria-Italiano)
+8. [Impostazioni e aggiornamenti](Impostazioni-Aggiornamenti-Italiano)
+9. [Risoluzione dei problemi](Troubleshooting-Italiano)
+10. [Dati e privacy](Dati-Privacy-Italiano)
+11. [Domande frequenti](FAQ-Italiano)
+12. [Localizzazione](Localizzazione-Italiano)
 
 ## Funzioni principali
 
@@ -37,18 +40,6 @@ PokeIdle Field Station è un client desktop Electron locale con quattro sessioni
 | Stream Farm | Twitch/Kick, Lite worker, Browser, punti e bonus |
 | Prestazioni | Performance, Balanced, Ultra Eco, trim RAM, RAM Guard |
 | Interfaccia | Quattro temi, motion ridotto, tray, shortcut e notifiche |
-
-## Immagini complete
-
-![Vista 2×2](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-grid.png)
-
-![Automazione completa](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-automation.png)
-
-![Stream Farm completa](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-stream-farm.png)
-
-![Route Scout completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-route-scout.png)
-
-![Impostazioni complete](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-settings.png)
 
 ## Sicurezza
 

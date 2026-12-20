@@ -9,7 +9,7 @@ The interface supports four languages:
 | `es` | Spanish |
 | `it` | Italian |
 
-English is the canonical source. The locale bundles contain 575 keys with 100% parity across the maintained languages.
+English is the canonical source. The locale bundles contain 577 keys with exact key parity across the maintained languages.
 
 The language selector is in the top bar and remembers its choice locally. Missing translations fall back to English.
 

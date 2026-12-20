@@ -10,33 +10,33 @@
 
 </div>
 
-## Lingue della wiki
+## Wiki languages
 
 | Lingua | Pagina iniziale |
 | --- | --- |
-| English | Questa pagina |
-| Italiano | [[Home-Italiano]] |
-| Español | [[Home-Espanol]] |
-| Português (Brasil) | [[Home-Portugues-Brasil]] |
+| English | This page |
+| Italiano | [Italiano](Home-Italiano) |
+| Español | [Español](Home-Espanol) |
+| Português (Brasil) | [Português (Brasil)](Home-Portugues-Brasil) |
 
 ## Panoramica completa
 
-![Dashboard completo di PokeIdle Field Station](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-dashboard.png)
+![PokeIdle Field Station dashboard](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-dashboard.png)
 
 ## Start here
 
-1. [[Installation]] — install a release or run the project from source.
-2. [[Browser-Setup]] — create and sign in to each account partition.
-3. [[Dashboard-and-Layouts]] — learn the dashboard, account tabs, grid modes, and shortcuts.
-4. [[Automation]] — configure per-account gameplay and restocking.
-5. [[Route-Scout]] — evaluate XP, Gold, Shiny, Shard, and bounty routes.
-6. [[Stream-Farm]] — understand Twitch and Kick Browser/Lite modes.
-7. [[Performance-and-Memory]] — tune profiles, hibernation, RAM Guard, and the watchdog.
-8. [[Settings-and-Updates]] — customize appearance, tray behavior, notifications, storage, and updates.
-9. [[Troubleshooting]] — solve login, rendering, memory, update, and crash problems.
-10. [[Data-and-Privacy]] — review storage locations, isolation, reset behavior, and log safety.
-11. [[FAQ]] — find quick answers to common setup and feature questions.
-12. [[Localization]] — understand or contribute to supported interface languages.
+1. [Installation](Installation) — install a release or run the project from source.
+2. [Browser Setup](Browser-Setup) — create and sign in to each account partition.
+3. [Dashboard and Layouts](Dashboard-and-Layouts) — learn the dashboard, account tabs, grid modes, and shortcuts.
+4. [Automation](Automation) — configure per-account gameplay and restocking.
+5. [Route Scout](Route-Scout) — evaluate XP, Gold, Shiny, Shard, and bounty routes.
+6. [Stream Farm](Stream-Farm) — understand Twitch and Kick Browser/Lite modes.
+7. [Performance and Memory](Performance-and-Memory) — tune profiles, hibernation, RAM Guard, and the watchdog.
+8. [Settings and Updates](Settings-and-Updates) — customize appearance, tray behavior, notifications, storage, and updates.
+9. [Troubleshooting](Troubleshooting) — solve login, rendering, memory, update, and crash problems.
+10. [Data and Privacy](Data-and-Privacy) — review storage locations, isolation, reset behavior, and log safety.
+11. [FAQ](FAQ) — find quick answers to common setup and feature questions.
+12. [Localization](Localization) — understand or contribute to supported interface languages.
 
 ## What Field Station provides
 
