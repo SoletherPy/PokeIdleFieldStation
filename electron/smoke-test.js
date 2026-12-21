@@ -127,14 +127,16 @@ async function runSmokeVerification({
 
     const report = await mainWindow.webContents.executeJavaScript(`(async () => {
       const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-      for (let i = 0; i < 40; i += 1) {
-        if (document.querySelectorAll('#dashboard-accounts .account-card').length === 4) break;
-        await wait(50);
-      }
-      for (let i = 0; i < 20; i += 1) {
-        if (document.querySelectorAll('[data-card-slot="main"] .session-metric').length === 5) break;
-        await wait(50);
-      }
+      const waitFor = async (predicate, timeoutMs = 4000, intervalMs = 25) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate()) {
+          if (Date.now() > deadline) return false;
+          await wait(intervalMs);
+        }
+        return true;
+      };
+      await waitFor(() => document.querySelectorAll('#dashboard-accounts .account-card').length === 4, 2000, 50);
+      await waitFor(() => document.querySelectorAll('[data-card-slot="main"] .session-metric').length === 5, 1000, 50);
       const state = await window.pokeidleClient.getState();
       const cardCount = document.querySelectorAll('#dashboard-accounts .account-card').length;
       const sessionMetricCount = document.querySelectorAll('[data-card-slot="main"] .session-metric').length;
@@ -145,10 +147,7 @@ async function runSmokeVerification({
 
       // Open Route Scout drawer and verify live route cards + Bounty Board tab render
       document.getElementById('toggle-scout-drawer')?.click();
-      for (let i = 0; i < 30; i += 1) {
-        if (document.querySelector('.scout-featured-card')) break;
-        await wait(50);
-      }
+      await waitFor(() => Boolean(document.querySelector('.scout-featured-card')), 1500, 50);
       const scoutDrawerOpen = !document.getElementById('scout-drawer')?.hidden;
       const featuredRouteTitle = document.querySelector('.scout-featured-card .scout-featured-route-title')?.textContent?.trim() || '';
       const routeCards = document.querySelectorAll('.scout-route-list .scout-route-card').length;
@@ -157,30 +156,31 @@ async function runSmokeVerification({
 
       // Switch to Bounties tab
       document.querySelector('[data-scout-mode="bounties"]')?.click();
-      for (let i = 0; i < 20; i += 1) {
-        if (document.querySelector('.bounty-candidate strong')) break;
-        await wait(50);
-      }
+      await waitFor(() => Boolean(document.querySelector('.bounty-candidate strong')), 1000, 50);
       const bountySlotsRendered = document.querySelectorAll('.bounty-slot-card').length;
       const bountyCandidate = document.querySelector('.bounty-candidate strong')?.textContent;
 
       // Switch locale to pt-BR, then it, and back to en
       langSelect.value = 'pt-BR';
       langSelect.dispatchEvent(new Event('change'));
-      await wait(100);
+      await waitFor(() => (document.querySelector('[data-view="settings"] .nav-label')?.textContent?.trim() || '') === 'Configurações', 2000);
       const ptSettingsLabel = document.querySelector('[data-view="settings"] .nav-label')?.textContent?.trim() || '';
       langSelect.value = 'it';
       langSelect.dispatchEvent(new Event('change'));
-      await wait(100);
+      await waitFor(() => document.documentElement.lang === 'it' &&
+        (document.querySelector('[data-view="settings"] .nav-label')?.textContent?.trim() || '').length > 0, 2000);
       const itLangActive = document.documentElement.lang === 'it' &&
         (document.querySelector('[data-view="settings"] .nav-label')?.textContent?.trim() || '').length > 0;
       langSelect.value = 'en';
       langSelect.dispatchEvent(new Event('change'));
-      await wait(80);
+      await waitFor(() => document.documentElement.lang === 'en', 2000);
 
       // Verify Automation and Settings navigation
       document.querySelector('[data-view="automation"]')?.click();
-      await wait(60);
+      await waitFor(() => (
+        !document.getElementById('automation-panel')?.hidden &&
+        document.querySelectorAll('#automation-account option').length === 4
+      ));
       const automationVisible = !document.getElementById('automation-panel')?.hidden;
       const automationActive = document.querySelector('[data-view="automation"]')?.getAttribute('aria-current') === 'page';
       const automationOptionCount = document.querySelectorAll('#automation-panel [data-automation-option]').length;
@@ -188,26 +188,38 @@ async function runSmokeVerification({
       const autoSwitchOption = document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]');
       const automationAccountSelect = document.getElementById('automation-account');
       autoSwitchOption?.click();
-      await wait(80);
+      await waitFor(() => document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]')?.checked === true);
       if (automationAccountSelect) {
         automationAccountSelect.value = 'farm-1';
         automationAccountSelect.dispatchEvent(new Event('change', { bubbles: true }));
       }
+      await waitFor(() => (
+        automationAccountSelect?.value === 'farm-1' &&
+        document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]')?.checked === false
+      ), 2000);
       const farmSwitchOption = document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]');
       const farmSwitchIsolated = farmSwitchOption?.checked === false;
       if (automationAccountSelect) {
         automationAccountSelect.value = 'main';
         automationAccountSelect.dispatchEvent(new Event('change', { bubbles: true }));
       }
+      await waitFor(() => (
+        automationAccountSelect?.value === 'main' &&
+        document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]')?.checked === true
+      ), 2000);
       const accountPreferencesIsolated = farmSwitchIsolated &&
         document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]')?.checked === true;
 
       document.querySelector('[data-view="settings"]')?.click();
-      await wait(60);
+      await waitFor(() => !document.getElementById('settings-panel')?.hidden);
       const settingsVisible = !document.getElementById('settings-panel')?.hidden;
 
       document.querySelector('[data-view="streams"]')?.click();
-      await wait(80);
+      await waitFor(() => (
+        !document.getElementById('streams-panel')?.hidden &&
+        document.querySelectorAll('#stream-accounts .stream-account').length === 4 &&
+        document.querySelectorAll('#stream-accounts [data-stream-platform]').length === 8
+      ));
       const streamsVisible = !document.getElementById('streams-panel')?.hidden;
       const streamCards = document.querySelectorAll('#stream-accounts .stream-account').length;
       const streamPlatforms = document.querySelectorAll('#stream-accounts [data-stream-platform]').length;
@@ -247,32 +259,30 @@ async function runSmokeVerification({
 
       // Exercise Command Palette open/close
       document.getElementById('open-command-palette')?.click();
-      await wait(80);
+      await waitFor(() => (
+        Boolean(document.getElementById('command-palette')?.open) &&
+        document.querySelectorAll('#command-palette-list .cp-item').length > 0
+      ), 2000);
       const commandPaletteOpened = Boolean(document.getElementById('command-palette')?.open) &&
         document.querySelectorAll('#command-palette-list .cp-item').length > 0;
       document.getElementById('command-palette-close')?.click();
-      await wait(260);
+      await waitFor(() => !document.getElementById('command-palette')?.open, 2000);
       const commandPaletteClosed = !document.getElementById('command-palette')?.open;
 
       // Return to Dashboard and exercise Resource Monitor open/close
       document.querySelector('[data-view="dashboard"]')?.click();
-      await wait(80);
+      await waitFor(() => !document.getElementById('dashboard-panel')?.hidden, 4000);
       document.getElementById('open-resource-monitor')?.click();
-      for (let i = 0; i < 25; i += 1) {
-        if (
-          document.getElementById('resource-monitor-dialog')?.open &&
-          document.querySelectorAll('#rm-processes-body tr').length > 0 &&
-          document.querySelectorAll('#rm-storage-body tr').length === 4
-        ) {
-          break;
-        }
-        await wait(50);
-      }
+      await waitFor(() => (
+        Boolean(document.getElementById('resource-monitor-dialog')?.open) &&
+        document.querySelectorAll('#rm-processes-body tr').length > 0 &&
+        document.querySelectorAll('#rm-storage-body tr').length === 4
+      ), 4000);
       const resourceMonitorOpened = Boolean(document.getElementById('resource-monitor-dialog')?.open) &&
         document.querySelectorAll('#rm-processes-body tr').length > 0 &&
         document.querySelectorAll('#rm-storage-body tr').length === 4;
       document.getElementById('rm-close-btn')?.click();
-      await wait(260);
+      await waitFor(() => !document.getElementById('resource-monitor-dialog')?.open, 2000);
       const resourceMonitorClosed = !document.getElementById('resource-monitor-dialog')?.open;
 
       return {

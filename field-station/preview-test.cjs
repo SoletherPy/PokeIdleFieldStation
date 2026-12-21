@@ -154,7 +154,9 @@ async function checkNarrowLayout(targetWidth) {
   while (Math.abs(innerWidth - targetWidth) > 2 && Date.now() < expires) {
     await new Promise(resolve => setTimeout(resolve, 30));
   }
-  if (Math.abs(innerWidth - targetWidth) > 2) throw new Error('Window did not resize');
+  if (Math.abs(innerWidth - targetWidth) > 2) {
+    throw new Error(`Window did not resize (expected ${targetWidth}, got ${innerWidth})`);
+  }
   const panel = document.querySelector('#dashboard-panel');
   const bounds = panel.getBoundingClientRect();
   if (document.documentElement.scrollWidth > innerWidth || panel.scrollWidth > panel.clientWidth + 1) {
@@ -204,7 +206,12 @@ app.whenReady().then(async () => {
       done({ cancel: !allowed });
     });
     const win = new BrowserWindow({
-      show: false, width: 1360, height: 860, useContentSize: true,
+      show: process.platform === 'linux',
+      frame: false,
+      width: 1360,
+      height: 860,
+      useContentSize: true,
+      paintWhenInitiallyHidden: true,
       webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
     });
     win.webContents.on('console-message', event => {
@@ -213,7 +220,21 @@ app.whenReady().then(async () => {
     await win.loadURL(preview.url);
     await win.webContents.executeJavaScript('(' + checkControls.toString() + ')()');
     for (const width of [960, 390]) {
-      win.setContentSize(width, 740);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        win.setContentSize(width, 740);
+        win.setBounds({ width, height: 740 });
+        const deadline = Date.now() + 1500;
+        let resized = false;
+        while (Date.now() < deadline) {
+          const innerW = await win.webContents.executeJavaScript('window.innerWidth');
+          if (Math.abs(innerW - width) <= 2) {
+            resized = true;
+            break;
+          }
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+        if (resized) break;
+      }
       await win.webContents.executeJavaScript('(' + checkNarrowLayout.toString() + ')(' + width + ')');
     }
     // Seed the keys written by the pre-rebrand dashboard and reopen the same page.
