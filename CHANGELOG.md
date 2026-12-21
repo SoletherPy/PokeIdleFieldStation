@@ -2,6 +2,12 @@
 
 All notable changes to PokeIdle Field Station are documented in this file.
 
+## [0.4.4] - 2026-12-21
+
+### Fixed
+
+- Versioned the Stream Farm popup recovery correction as 0.4.4 so existing 0.4.3 installations can receive it through automatic updates.
+
 ## [0.4.3] - 2026-12-20
 
 ### Added
