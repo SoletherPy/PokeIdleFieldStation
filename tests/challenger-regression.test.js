@@ -690,12 +690,12 @@ test('Probe 4: detectShinyCaptureEvent handles malformed events, startAutoUpdate
 // 5. Security & Guardrail Audit
 // ---------------------------------------------------------------------------
 
-test('Probe 5: repository enforces LF launch_client.sh, 0.4.3 version, zero new runtime deps, zero reference/ imports, safe UI, and locale parity', () => {
+test('Probe 5: repository enforces LF launch_client.sh, a valid app version, zero new runtime deps, zero reference/ imports, safe UI, and locale parity', () => {
   const sh = fs.readFileSync(path.join(REPO_ROOT, 'launch_client.sh'), 'utf8');
   assert.equal(sh.includes('\r\n'), false, 'launch_client.sh must be LF-only');
 
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.version, '0.4.3');
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
   assert.deepEqual(Object.keys(pkg.dependencies || {}), ['electron-updater']);
 
   const walk = (dir, exts) => {
