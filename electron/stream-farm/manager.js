@@ -29,7 +29,7 @@ const {
 } = require('./planner');
 const { buildProbeScript, buildLocateScript } = require('./page-scripts');
 const { createBalanceHistory } = require('./lite/balance-history');
-const { createRedemptionBroker } = require('./lite/redemption-broker');
+const { createRedemptionBroker, dismissBlockingPopups } = require('./lite/redemption-broker');
 const { createLiteScheduler } = require('./lite/scheduler');
 
 const TICK_MS = 20_000;
@@ -71,6 +71,21 @@ const STREAM_BLOCKED_URLS = Object.freeze([
   '*://static-cdn.jtvnw.net/emoticons/*',
   '*://static-cdn.jtvnw.net/badges/*',
   '*://static-cdn.jtvnw.net/previews-ttv/*',
+]);
+
+// Empirically verified on Windows Electron 45.6.1 (agents/spikes/STREAM_FARM_LITE_SPIKES.md §5):
+// Block raw HLS media segments ONLY on brokerOnly transient windows (never on Browser-mode
+// streams or OriginHost, since *.rufio.hls.live-video.net carries Twitch watch-time heartbeats).
+// Keeps all anti-bot scripts, Twitch GQL, Kick REST/WS, scripts, styles, and .m3u8 manifests untouched.
+const BROKER_BLOCKED_MEDIA_URLS = Object.freeze([
+  '*://*.ttvnw.net/*.ts*',
+  '*://*.ttvnw.net/*.m4s*',
+  '*://*.ttvnw.net/*.cmfv*',
+  '*://*.ttvnw.net/*.cmfa*',
+  '*://*.live-video.net/*.ts*',
+  '*://*.live-video.net/*.m4s*',
+  '*://*.live-video.net/*.cmfv*',
+  '*://*.live-video.net/*.cmfa*',
 ]);
 
 const PLATFORM_HOSTS = Object.freeze({
@@ -275,7 +290,6 @@ function createStreamFarm({
         failures: 0,
         lastFailure: null,
         blockingPopup: null,
-        popupsDismissedCount: 0,
         offlineUntil: {},
         channelRewards: {},
         rewardUnavailableUntil: {},
@@ -294,7 +308,7 @@ function createStreamFarm({
   }
 
   function ensureStreamPainting(stream) {
-    if (!isAlive(stream) || !stream.paintingStopped) return;
+    if (!stream?.offscreen || !isAlive(stream) || !stream.paintingStopped) return;
     stream.paintingStopped = false;
     try {
       stream.wc.startPainting?.();
@@ -303,7 +317,7 @@ function createStreamFarm({
   }
 
   function pauseStreamPainting(stream) {
-    if (!isAlive(stream) || stream.keepPainting || stream.paintingStopped) return;
+    if (!stream?.offscreen || !isAlive(stream) || stream.keepPainting || stream.paintingStopped) return;
     stream.paintingStopped = true;
     try {
       stream.wc.stopPainting?.();
@@ -359,8 +373,10 @@ function createStreamFarm({
     webContents.on('will-redirect', checkNav);
   }
 
-  // Forces the lowest rendition: the player's master playlist is rewritten before the page
-  // sees it, so neither the player's ABR logic nor a saved quality can pick anything larger.
+  // Forces the lowest rendition on Browser-mode players (rewriting the master playlist before
+  // the page sees it) and applies strictly per-webContents CDP URL blocking. On brokerOnly
+  // transient windows, also auto-attaches dedicated Web Worker targets so raw HLS media
+  // segments are blocked at 100% without touching shared session webRequest listeners or manifests.
   function attachQualityGuard(stream) {
     const dbg = stream.wc.debugger;
     try {
@@ -370,6 +386,9 @@ function createStreamFarm({
       addLog(stream.slotId, stream.platform, 'warn', 'quality-guard-unavailable', { error: error.message });
       return;
     }
+    const blockedUrls = stream.brokerOnly
+      ? [...STREAM_BLOCKED_URLS, ...BROKER_BLOCKED_MEDIA_URLS]
+      : [...STREAM_BLOCKED_URLS];
     const send = async (method, params, sid) => {
       try {
         if (!stream.wc.isDestroyed() && dbg.isAttached()) {
@@ -382,6 +401,17 @@ function createStreamFarm({
       stream.qualityGuard = false;
     });
     dbg.on('message', async (_event, method, params, sessionId) => {
+      if (stream.brokerOnly && method === 'Target.attachedToTarget' && params?.sessionId) {
+        // Twitch and Kick HLS players fetch raw media segments from dedicated Web Workers.
+        // Forwarding Network.setBlockedURLs to each child target session isolates blocking
+        // strictly to this broker webContents with zero shared-session side effects.
+        await send('Network.enable', {}, params.sessionId);
+        await send('Network.setBlockedURLs', { urls: blockedUrls }, params.sessionId);
+        if (params.waitingForDebugger) {
+          await send('Runtime.runIfWaitingForDebugger', {}, params.sessionId);
+        }
+        return;
+      }
       if (method !== 'Fetch.requestPaused') return;
       const { requestId, responseStatusCode, responseHeaders } = params;
       if (sessionId) {
@@ -422,9 +452,20 @@ function createStreamFarm({
       }
       await send('Fetch.continueRequest', { requestId });
     });
+    if (stream.brokerOnly) {
+      Promise.resolve(send('Target.setAutoAttach', {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+      })).catch(() => {});
+    }
     Promise.resolve(send('Network.enable')).then(() => (
-      send('Network.setBlockedURLs', { urls: STREAM_BLOCKED_URLS })
+      send('Network.setBlockedURLs', { urls: blockedUrls })
     )).catch(() => {});
+    if (stream.brokerOnly) {
+      stream.qualityGuard = false;
+      return;
+    }
     Promise.resolve(dbg.sendCommand('Fetch.enable', {
       patterns: MASTER_PLAYLIST_URL_PATTERNS.map((urlPattern) => ({ urlPattern, requestStage: 'Response' })),
     })).then(() => {
@@ -435,19 +476,43 @@ function createStreamFarm({
     });
   }
 
-  function createStream(watcher, index, channel, { silent = false, viewport = STREAM_VIEWPORT, frameRate = 1 } = {}) {
+  function createStream(
+    watcher,
+    index,
+    channel,
+    {
+      silent = false,
+      viewport = STREAM_VIEWPORT,
+      frameRate = 1,
+      brokerOnly = false,
+      autoplay = !brokerOnly,
+      offscreen = !brokerOnly,
+      paintWhenInitiallyHidden,
+      focusable,
+    } = {},
+  ) {
     const partition = prepareSession(watcher.slotId);
+    const isBrokerOnly = Boolean(brokerOnly);
+    const allowAutoplay = isBrokerOnly ? false : (autoplay !== false);
+    const useOffscreen = Boolean(offscreen);
+    const usePaintWhenHidden = typeof paintWhenInitiallyHidden === 'boolean'
+      ? paintWhenInitiallyHidden
+      : isBrokerOnly;
     const win = new BrowserWindow({
       show: false,
       skipTaskbar: true,
+      ...(isBrokerOnly || typeof paintWhenInitiallyHidden === 'boolean'
+        ? { paintWhenInitiallyHidden: usePaintWhenHidden }
+        : {}),
+      ...(typeof focusable === 'boolean' ? { focusable } : {}),
       width: viewport.width,
       height: viewport.height,
       title: `Stream farm · ${watcher.platform}`,
       webPreferences: {
         partition,
-        offscreen: true,
+        offscreen: useOffscreen,
         backgroundThrottling: false,
-        autoplayPolicy: 'no-user-gesture-required',
+        autoplayPolicy: allowAutoplay ? 'no-user-gesture-required' : 'document-user-activation-required',
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
@@ -463,6 +528,10 @@ function createStreamFarm({
       name: channel.name || channel.login,
       win,
       wc: win.webContents,
+      brokerOnly: isBrokerOnly,
+      autoplay: allowAutoplay,
+      offscreen: useOffscreen,
+      frameRate,
       status: 'loading',
       loadedAt: now(),
       watchStartedAt: now(),
@@ -492,16 +561,16 @@ function createStreamFarm({
       lastError: null,
     };
     const { wc } = stream;
-    // Painting is the expensive part of a hidden page; one frame per second while loading,
-    // then pause offscreen painting once playback is confirmed (transient broker windows use
-    // a faster frame rate so scroll/modal animations settle cleanly).
-    wc.setFrameRate(frameRate);
+    // Offscreen Browser-mode windows throttle painting to 1 FPS while loading and pause
+    // offscreen painting once playback is confirmed. Non-offscreen brokerOnly windows skip
+    // OSR-only frame-rate/painting APIs and rely on paintWhenInitiallyHidden.
+    if (stream.offscreen) wc.setFrameRate?.(frameRate);
     wc.setAudioMuted(true);
     wc.setImageAnimationPolicy?.('noAnimation');
     guardNavigation(wc, watcher.platform, { interactive: false });
     attachQualityGuard(stream);
     wc.on('dom-ready', () => {
-      if (watcher.platform !== 'twitch' || wc.isDestroyed()) return;
+      if (stream.brokerOnly || watcher.platform !== 'twitch' || wc.isDestroyed()) return;
       // Backup for the playlist rewrite (e.g. while DevTools hold the debugger): Twitch's
       // own saved quality preference.
       wc.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{
@@ -862,7 +931,7 @@ function createStreamFarm({
     stream.probing = true;
     try {
       const result = await stream.wc.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{
-        code: buildProbeScript({ platform: stream.platform, hideChat, autoplay: true }),
+        code: buildProbeScript({ platform: stream.platform, hideChat, autoplay: stream.autoplay !== false }),
       }]);
       if (!isAlive(stream) || !result || typeof result !== 'object') return;
       applyProbe(stream, result);
@@ -936,6 +1005,18 @@ function createStreamFarm({
       stream.lastTime = video.currentTime;
     }
     if (typeof result.loggedIn === 'boolean') stream.loggedIn = result.loggedIn;
+
+    if (result.loggedIn !== false) {
+      const hasUnsafePopup = Array.isArray(result.blockingPopups)
+        && result.blockingPopups.some((popup) => popup && popup.safeToDismiss === false);
+      if (!hasUnsafePopup) {
+        const watcher = watcherFor(stream.slotId, stream.platform);
+        if (watcher.blockingPopup) {
+          watcher.blockingPopup = null;
+          markDirty();
+        }
+      }
+    }
 
     if (Number.isFinite(result.balance) && stream.loggedIn !== false) {
       const prevBalance = stream.balance;
@@ -1035,14 +1116,15 @@ function createStreamFarm({
         code: buildProbeScript({ platform: stream.platform, hideChat: true, autoplay: false }),
       }]);
       const clicks = Array.isArray(probe?.clicks) ? probe.clicks : [];
-      let clicked = 0;
+      const clickedPoints = [];
       for (const click of clicks) {
         if (click && (click.reason === 'gate' || click.reason === 'consent')) {
           trustedClick(stream, click);
-          clicked += 1;
+          clickedPoints.push(click);
         }
       }
-      return clicked;
+      const { dismissed } = dismissBlockingPopups(stream, probe, trustedClick, clickedPoints);
+      return clickedPoints.length + dismissed;
     } catch {
       return 0;
     }
@@ -1084,9 +1166,13 @@ function createStreamFarm({
 
   async function runRedeemSteps(stream, plan, onConfirmClick = null, { openerAttempts = 1 } = {}) {
     const wasStopped = stream.paintingStopped;
-    const prevFps = typeof stream.wc?.getFrameRate === 'function' ? stream.wc.getFrameRate() : 1;
+    const prevFps = stream.offscreen && typeof stream.wc?.getFrameRate === 'function'
+      ? stream.wc.getFrameRate()
+      : (stream.frameRate || 1);
     ensureStreamPainting(stream);
-    try { stream.wc?.setFrameRate?.(BROKER_FRAME_RATE); } catch {}
+    if (stream.offscreen) {
+      try { stream.wc?.setFrameRate?.(BROKER_FRAME_RATE); } catch {}
+    }
     if (wasStopped) await delay(80);
     try {
       const maxOpenerAttempts = Math.max(openerAttempts > 1 ? openerAttempts : 4, 1);
@@ -1177,7 +1263,9 @@ function createStreamFarm({
       if (result.errorText) return { ok: false, detail: 'page-error', errorText: result.errorText, title: reward.title };
       return { ok: true, title: reward.title };
     } finally {
-      try { if (isAlive(stream)) stream.wc?.setFrameRate?.(prevFps || 1); } catch {}
+      if (stream.offscreen) {
+        try { if (isAlive(stream)) stream.wc?.setFrameRate?.(prevFps || 1); } catch {}
+      }
       if (stream.playing) pauseStreamPainting(stream);
     }
   }
@@ -1192,6 +1280,7 @@ function createStreamFarm({
     watcher.failures = 0;
     watcher.lastFailure = null;
     watcher.blockedUntil = 0;
+    watcher.blockingPopup = null;
     // Until the game sends fresh state, assume the bonus got its time so it is not bought twice.
     if (watcher.info?.bonusUntil) {
       const minutes = Number(pending.minutes) > 0 ? Number(pending.minutes) : (watcher.info.minutes || 60);
@@ -1240,11 +1329,28 @@ function createStreamFarm({
   }
 
   // ---- Lite mode RedemptionBroker & LiteScheduler ---------------------------------------------
+  const brokerWindowOptions = liteOptions.brokerWindowOptions && typeof liteOptions.brokerWindowOptions === 'object'
+    ? liteOptions.brokerWindowOptions
+    : {};
   const broker = createRedemptionBroker({
-    openChannelWindow: ({ slotId, platform, channel }) => {
+    openChannelWindow: ({ slotId, platform, channel, brokerOnly = true }) => {
       const watcher = watcherFor(slotId, platform);
       const viewport = platform === 'kick' ? KICK_BROKER_VIEWPORT : STREAM_VIEWPORT;
-      const stream = createStream(watcher, 0, channel, { silent: true, viewport, frameRate: BROKER_FRAME_RATE });
+      const isBrokerOnly = brokerOnly !== false;
+      const stream = createStream(watcher, 0, channel, {
+        silent: true,
+        viewport,
+        frameRate: BROKER_FRAME_RATE,
+        brokerOnly: isBrokerOnly,
+        ...(isBrokerOnly ? {
+          autoplay: false,
+          offscreen: typeof brokerWindowOptions.offscreen === 'boolean' ? brokerWindowOptions.offscreen : false,
+          paintWhenInitiallyHidden: typeof brokerWindowOptions.paintWhenInitiallyHidden === 'boolean'
+            ? brokerWindowOptions.paintWhenInitiallyHidden
+            : true,
+          ...(typeof brokerWindowOptions.focusable === 'boolean' ? { focusable: brokerWindowOptions.focusable } : {}),
+        } : {}),
+      });
       markDirty();
       return stream;
     },
@@ -1252,14 +1358,27 @@ function createStreamFarm({
       if (!isAlive(stream)) return { loggedIn: null, balance: null, clicks: [] };
       try {
         const res = await stream.wc.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{
-          code: buildProbeScript({ platform: stream.platform, hideChat: true, autoplay: true }),
+          code: buildProbeScript({ platform: stream.platform, hideChat: true, autoplay: stream.autoplay !== false }),
         }]);
-        if (res && typeof res === 'object' && Number.isFinite(res.balance) && res.loggedIn !== false) {
-          const t = now();
-          stream.balance = res.balance;
-          recordStoredBalance(stream.slotId, stream.platform, stream.login, res.balance, t);
-          history.recordBalance(stream.slotId, stream.platform, stream.login, res.balance, t);
-          scheduleSave();
+        if (res && typeof res === 'object') {
+          if (Number.isFinite(res.balance) && res.loggedIn !== false) {
+            const t = now();
+            stream.balance = res.balance;
+            recordStoredBalance(stream.slotId, stream.platform, stream.login, res.balance, t);
+            history.recordBalance(stream.slotId, stream.platform, stream.login, res.balance, t);
+            scheduleSave();
+          }
+          if (res.loggedIn !== false) {
+            const hasUnsafePopup = Array.isArray(res.blockingPopups)
+              && res.blockingPopups.some((popup) => popup && popup.safeToDismiss === false);
+            if (!hasUnsafePopup) {
+              const watcher = watcherFor(stream.slotId, stream.platform);
+              if (watcher.blockingPopup) {
+                watcher.blockingPopup = null;
+                markDirty();
+              }
+            }
+          }
         }
         return res || { loggedIn: null, balance: null, clicks: [] };
       } catch {
@@ -1267,6 +1386,20 @@ function createStreamFarm({
       }
     },
     runRedeemSteps: (stream, plan, onConfirmClick) => runRedeemSteps(stream, plan, onConfirmClick, { openerAttempts: 4 }),
+    resetChannelState: async (stream, { prevKind, nextKind, prevOutcome } = {}) => {
+      if (!isAlive(stream)) return;
+      if (prevKind !== 'redeem') return;
+      // Ensure any reward confirmation sub-view or open rewards popover/drawer settles cleanly
+      // before running a second coalesced action on the same channel window.
+      pressEscape(stream);
+      await delay(300);
+      if (!isAlive(stream)) return;
+      const opener = await locate(stream, { mode: 'opener' });
+      if (opener?.panelOpen && (nextKind === 'chest' || !prevOutcome?.ok)) {
+        pressEscape(stream);
+        await delay(250);
+      }
+    },
     destroyChannelWindow: (stream) => {
       destroyStream(stream);
       markDirty();
@@ -1441,19 +1574,26 @@ function createStreamFarm({
             }
             return { status: 'sent' };
           }
-          // Popup blocking automation — surface to user and stop retrying this plan.
-          if (outcome.detail === 'popup-action-required' || outcome.detail === 'popup-persistent') {
-            watcher.lastError = outcome.popupDescription || outcome.detail;
-            const popupType = outcome.popupType || 'unknown';
-            watcher.blockingPopup = popupType;
-            watcher.popupsDismissedCount = Math.max(watcher.popupsDismissedCount, outcome.popupAutoDismissed || 0);
-            const desc = outcome.popupDescription || 'Popup blocking automation';
+          // Unrecoverable popup blocking automation — surface to user and back off retries.
+          if (outcome.detail === 'popup-action-required') {
+            const popupType = outcome.popupType || 'security-challenge';
+            const desc = outcome.popupDescription || '';
+            watcher.blockingPopup = {
+              type: popupType,
+              description: desc,
+              channel: channelName,
+            };
             addLog(watcher.slotId, watcher.platform, 'warn', 'popup-action-required', {
               channel: channelName,
               popupType,
               description: desc,
             });
-            emitChange();
+            recordFailure(watcher, 'popup-action-required', {
+              ...outcome,
+              type: plan.type,
+              channel: channelName,
+              manual,
+            });
             if (onPopupActionRequired) {
               onPopupActionRequired({
                 slotId: watcher.slotId,
@@ -1776,7 +1916,11 @@ function createStreamFarm({
       watcher.blockedUntil = 0;
       watcher.failures = 0;
       watcher.rewardUnavailableUntil = {};
+      watcher.blockingPopup = null;
       if (opts.enabled === true) watcher.fallbackReason = null;
+    }
+    if (opts.enabled === false) {
+      watcher.blockingPopup = null;
     }
     markDirty();
     scheduleSync(150);
@@ -1875,6 +2019,7 @@ function createStreamFarm({
     watcher.channelRewards = {};
     watcher.rewardUnavailableUntil = {};
     watcher.fallbackReason = null;
+    watcher.blockingPopup = null;
     for (const stream of watcher.streams) reloadStream(stream, 'manual');
     liteScheduler.reloadWatcher(slotId, platform);
     markDirty();
@@ -1918,9 +2063,15 @@ function createStreamFarm({
     try {
       if (!view.webContents.isDestroyed()) view.webContents.close();
     } catch {}
-    // A sign-in made in the viewer reaches the hidden players after a reload.
+    const watcher = watcherFor(slotId, platform);
+    watcher.blockingPopup = null;
+    // A sign-in or popup resolution made in the viewer reaches the hidden players after a reload.
     if (reload) {
-      const watcher = watcherFor(slotId, platform);
+      if (watcher.lastFailure?.detail === 'popup-action-required') {
+        watcher.blockedUntil = 0;
+        watcher.failures = 0;
+        watcher.lastFailure = null;
+      }
       for (const stream of watcher.streams) {
         if (stream.loggedIn !== true) reloadStream(stream, 'viewer-closed');
       }
@@ -2045,7 +2196,7 @@ function createStreamFarm({
           busy: watcher.busy,
           blockedUntil,
           lastFailure: watcher.lastFailure,
-          blockingPopup: watcher.blockingPopup ?? null,
+          blockingPopup: watcher.blockingPopup ? { ...watcher.blockingPopup } : null,
           redemptions: watcher.redemptions.slice(0, 5),
           totals: { ...totalsFor(slotId, platform) },
           knownBalances: Object.entries(balancesFor(slotId, platform))
@@ -2097,6 +2248,7 @@ function createStreamFarm({
             watcher.status === 'signed-out' ||
             watcher.status === 'challenged' ||
             Boolean(watcher.lastFailure) ||
+            Boolean(watcher.blockingPopup) ||
             activeStreams.some((stream) => (
               stream.status === 'error' ||
               stream.status === 'crashed' ||
@@ -2145,7 +2297,10 @@ function createStreamFarm({
   }
 
   function stopAll() {
-    for (const watcher of watchers.values()) destroyStreams(watcher);
+    for (const watcher of watchers.values()) {
+      destroyStreams(watcher);
+      watcher.blockingPopup = null;
+    }
     liteScheduler.stopAll();
     for (const slotId of accountIds) broker.cancelSlot(slotId, 'stopped');
     closeViewer({ reload: false });
@@ -2159,6 +2314,7 @@ function createStreamFarm({
     for (const watcher of watchers.values()) {
       const prefs = config.accounts[watcher.slotId]?.[watcher.platform];
       watcher.status = prefs?.enabled ? 'paused' : 'disabled';
+      watcher.blockingPopup = null;
     }
     stopAll();
     clearTimeout(saveTimer);
@@ -2216,6 +2372,8 @@ function createStreamFarm({
 module.exports = {
   STREAM_VIEWPORT,
   KICK_BROKER_VIEWPORT,
+  STREAM_BLOCKED_URLS,
+  BROKER_BLOCKED_MEDIA_URLS,
   isAllowedStreamUrl,
   createStreamFarm,
   cleanLogin,

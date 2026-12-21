@@ -3,7 +3,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 
 const {
@@ -12,6 +14,7 @@ const {
 } = require('../electron/tray');
 
 const {
+  NOTIFICATION_CATEGORIES,
   createNotificationManager,
   detectShinyCaptureEvent,
 } = require('../electron/notifications');
@@ -30,7 +33,7 @@ const {
   startAutoUpdate,
 } = require('../electron/auto-update');
 
-const { ACCOUNT_IDS } = require('../electron/config-store');
+const { ACCOUNT_IDS, defaultClientConfig } = require('../electron/config-store');
 const { computeViewLayout } = require('../electron/layout');
 
 // ---------------------------------------------------------------------------
@@ -283,6 +286,66 @@ test('notification manager enforces support guard, category toggles, 60s per-(ca
     configGetter: () => config,
   });
   assert.equal(unsupportedMgr.notify({ category: 'updateReady', title: 'Update ready' }), false);
+});
+
+test('popupBlocker notification category defaults enabled under defaultClientConfig and respects explicit false', () => {
+  assert.ok(NOTIFICATION_CATEGORIES.includes('popupBlocker'));
+
+  let now = 50_000;
+  const shown = [];
+  const activated = [];
+
+  class FakeNotification extends EventEmitter {
+    static isSupported() { return true; }
+    constructor(opts) {
+      super();
+      this.opts = opts;
+    }
+    show() {
+      shown.push(this);
+    }
+  }
+
+  const cfg = defaultClientConfig();
+  cfg.notifications.enabled = true;
+
+  const mgr = createNotificationManager({
+    Notification: FakeNotification,
+    configGetter: () => cfg,
+    onActivate: (payload) => activated.push(payload),
+    nowFn: () => now,
+  });
+
+  // Default config has popupBlocker: true
+  assert.equal(mgr.isCategoryEnabled('popupBlocker'), true);
+  assert.equal(
+    mgr.notify({
+      category: 'popupBlocker',
+      slotId: 'main',
+      title: 'Stream Farm action required (Main)',
+      body: 'Twitch · PartnerTV: Cloudflare Turnstile',
+      viewMode: 'streams',
+    }),
+    true,
+  );
+  assert.equal(shown.length, 1);
+  shown[0].emit('click');
+  assert.deepEqual(activated, [{ viewMode: 'streams', slotId: 'main' }]);
+
+  // Explicit false disables popupBlocker notifications even when master switch is on
+  now += 120_000;
+  cfg.notifications.popupBlocker = false;
+  assert.equal(mgr.isCategoryEnabled('popupBlocker'), false);
+  assert.equal(
+    mgr.notify({
+      category: 'popupBlocker',
+      slotId: 'main',
+      title: 'Should be suppressed',
+      viewMode: 'streams',
+    }),
+    false,
+  );
+  assert.equal(shown.length, 1);
 });
 
 test('detectShinyCaptureEvent passively observes batalha arrays without throwing on absent or non-shiny events', () => {
@@ -692,5 +755,277 @@ test('computeViewLayout supports 2x2, focus (1+3), 1x2 side-by-side, and overlay
   });
   for (const id of ACCOUNT_IDS) {
     assert.deepEqual(hiddenFocus[id], { visible: false, bounds: null });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. UI settings defaults & Stream Farm popup localization (electron/ui/app.js)
+// ---------------------------------------------------------------------------
+
+test('UI settings render and save treat notifications.popupBlocker as default-true and respect explicit false', async () => {
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'electron', 'ui', 'app.js'), 'utf8');
+  const renderStart = appJs.indexOf('  function renderSettings() {');
+  const renderEnd = appJs.indexOf('\n  function buildStagePlaceholderHtml(', renderStart);
+  const saveStart = appJs.indexOf('  async function saveSettingsForm(event) {');
+  const saveEnd = appJs.indexOf('\n  async function confirmResetSettings()', saveStart);
+  assert.notEqual(renderStart, -1);
+  assert.notEqual(renderEnd, -1);
+  assert.notEqual(saveStart, -1);
+  assert.notEqual(saveEnd, -1);
+
+  const elements = new Map();
+  const makeEl = (id, props = {}) => {
+    const el = {
+      id,
+      value: '',
+      checked: false,
+      disabled: false,
+      title: '',
+      innerHTML: '',
+      options: [],
+      appendChild(opt) { this.options.push(opt); },
+      focus() {},
+      ...props,
+    };
+    elements.set(id, el);
+    return el;
+  };
+
+  makeEl('game-url', { value: 'https://pokeidle.io/app' });
+  makeEl('setting-theme', { value: 'lookout' });
+  makeEl('setting-motion-mode', { value: 'full' });
+  makeEl('setting-hero-cycle', { value: 'auto' });
+  makeEl('setting-performance-profile', { value: 'balanced' });
+  makeEl('auto-start-all');
+  makeEl('low-ram-mode', { checked: true });
+  makeEl('mute-farms-default', { checked: true });
+  makeEl('setting-hardware-accel', { checked: true });
+  makeEl('farm-fps-cap', { value: '15' });
+  makeEl('setting-unfocused-fps', { value: '5' });
+  makeEl('setting-ram-guard-enabled');
+  makeEl('setting-ram-guard-threshold', { value: '2500' });
+  makeEl('setting-ram-guard-action', { value: 'notify' });
+  makeEl('setting-watchdog-enabled');
+  makeEl('setting-minimize-to-tray');
+  makeEl('setting-close-to-tray');
+  makeEl('setting-notifications-enabled');
+  makeEl('setting-notif-slot-crash');
+  const popupEl = makeEl('setting-notif-popup-blocker');
+  makeEl('setting-notif-stream-alert');
+  makeEl('setting-notif-restock-warning');
+  makeEl('setting-notif-update-ready');
+  makeEl('setting-notif-shiny-catch');
+
+  const savedPayloads = [];
+  const sandbox = {
+    ACCOUNT_IDS,
+    URL,
+    appState: { config: { gameUrl: 'https://pokeidle.io/app', notifications: {} } },
+    currentLocale: 'en',
+    settingsDirty: false,
+    lastSettingsSignature: '',
+    lastSettingsLocale: '',
+    isBrowserPreview: false,
+    document: {
+      getElementById: (id) => elements.get(id) || null,
+      createElement: () => ({ value: '', textContent: '' }),
+      querySelector: () => null,
+    },
+    client: {
+      setThemeOverlay: () => Promise.resolve(),
+      saveConfig: async (payload) => {
+        savedPayloads.push(payload);
+        return { config: payload };
+      },
+    },
+    t: (key) => key,
+    escapeHtml: (s) => String(s ?? ''),
+    slotDisplayName: (id) => id,
+    slotIconHtml: () => '',
+    setElText: () => {},
+    renderUpdateUi: () => {},
+    setSettingsDirty: () => {},
+    applyIncomingState: () => {},
+    showToast: () => {},
+  };
+
+  vm.runInNewContext(
+    `${appJs.slice(renderStart, renderEnd)}\n${appJs.slice(saveStart, saveEnd)}\nglobalThis.renderSettings = renderSettings;\nglobalThis.saveSettingsForm = saveSettingsForm;`,
+    sandbox,
+  );
+
+  // 1. Omitted popupBlocker renders checked (default true)
+  sandbox.appState = { config: { gameUrl: 'https://pokeidle.io/app', notifications: { enabled: true } } };
+  sandbox.lastSettingsSignature = '';
+  sandbox.renderSettings();
+  assert.equal(popupEl.checked, true);
+
+  // 2. Explicit false renders unchecked
+  sandbox.appState = { config: { gameUrl: 'https://pokeidle.io/app', notifications: { enabled: true, popupBlocker: false } } };
+  sandbox.lastSettingsSignature = '';
+  sandbox.renderSettings();
+  assert.equal(popupEl.checked, false);
+
+  // 3. Explicit true renders checked
+  sandbox.appState = { config: { gameUrl: 'https://pokeidle.io/app', notifications: { enabled: true, popupBlocker: true } } };
+  sandbox.lastSettingsSignature = '';
+  sandbox.renderSettings();
+  assert.equal(popupEl.checked, true);
+
+  // 4. Saving checked writes true; unchecked writes false; absent element defaults to true
+  popupEl.checked = true;
+  await sandbox.saveSettingsForm();
+  assert.equal(savedPayloads.at(-1).notifications.popupBlocker, true);
+
+  popupEl.checked = false;
+  await sandbox.saveSettingsForm();
+  assert.equal(savedPayloads.at(-1).notifications.popupBlocker, false);
+
+  elements.delete('setting-notif-popup-blocker');
+  await sandbox.saveSettingsForm();
+  assert.equal(savedPayloads.at(-1).notifications.popupBlocker, true);
+});
+
+test('Stream Farm popup alert, Activity Log, failure reason, and desktop notification keys resolve cleanly across all 4 locales', () => {
+  const localesDir = path.join(__dirname, '..', 'electron', 'ui', 'locales');
+  const localeCodes = ['en', 'es', 'it', 'pt-BR'];
+  const bundles = Object.fromEntries(
+    localeCodes.map((code) => [code, JSON.parse(fs.readFileSync(path.join(localesDir, `${code}.json`), 'utf8'))]),
+  );
+
+  const enKeys = Object.keys(bundles.en);
+  assert.deepEqual(enKeys, [...enKeys].sort(), 'en.json keys must stay alphabetically sorted');
+
+  const requiredKeys = [
+    'settings.notifPopupBlocker',
+    'streams.popupBlocked',
+    'streams.fail.popup-action-required',
+    'streams.log.popup-action-required',
+    'streams.notif.popupTitle',
+    'streams.notif.popupBody',
+  ];
+  const extractPlaceholders = (str) => [...String(str).matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+
+  for (const code of localeCodes) {
+    const keys = Object.keys(bundles[code]);
+    assert.deepEqual(keys, enKeys, `${code}.json keys must match en.json in exact sorted order`);
+    for (const key of requiredKeys) {
+      assert.equal(typeof bundles[code][key], 'string', `Missing ${key} in ${code}.json`);
+      assert.ok(bundles[code][key].trim().length > 0, `Empty ${key} in ${code}.json`);
+      assert.deepEqual(extractPlaceholders(bundles[code][key]), extractPlaceholders(bundles.en[key]), `Placeholder mismatch for ${key} in ${code}`);
+    }
+    if (code !== 'en') {
+      assert.doesNotMatch(bundles[code]['settings.notifPopupBlocker'], /Stream Farm/i, `${code} leaked English "Stream Farm"`);
+      assert.doesNotMatch(bundles[code]['streams.notif.popupTitle'], /Stream Farm/i, `${code} leaked English "Stream Farm"`);
+    }
+  }
+
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'electron', 'ui', 'app.js'), 'utf8');
+  const helperStart = appJs.indexOf('  function streamFailureText(detail) {');
+  const helperEnd = appJs.indexOf('\n  function renderStreamOptionsBody(', helperStart);
+  const telemetryStart = appJs.indexOf('  function buildStreamTelemetryHtml(platform, data) {');
+  const telemetryEnd = appJs.indexOf('\n  function updateStreamPlatform(', telemetryStart);
+  assert.notEqual(helperStart, -1);
+  assert.notEqual(helperEnd, -1);
+  assert.notEqual(telemetryStart, -1);
+  assert.notEqual(telemetryEnd, -1);
+
+  for (const code of localeCodes) {
+    const bundle = bundles[code];
+    const sandbox = {
+      Date,
+      STREAM_BONUS_TYPES: ['xp', 'captura', 'shiny'],
+      t: (key, values = {}) => {
+        const template = bundle[key] ?? key;
+        return String(template).replace(/\{(\w+)\}/g, (_, token) => (
+          values[token] !== undefined && values[token] !== null ? String(values[token]) : `{${token}}`
+        ));
+      },
+      escapeHtml: (value) => String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+      }[ch])),
+      bonusLabel: (type) => bundle[`streams.bonus.${type}`] || type,
+      formatInt: (n) => String(Math.round(Number(n) || 0)),
+      formatDurationShort: () => '5m',
+      formatClock: () => '14:30',
+    };
+    vm.runInNewContext(
+      `${appJs.slice(helperStart, helperEnd)}\n${appJs.slice(telemetryStart, telemetryEnd)}\nglobalThis.api = { streamFailureText, streamPopupDescription, streamLogText, buildStreamTelemetryHtml };`,
+      sandbox,
+    );
+
+    const { streamFailureText, streamLogText, buildStreamTelemetryHtml } = sandbox.api;
+
+    // Failure reason resolves without raw code
+    const failText = streamFailureText('popup-action-required');
+    assert.equal(failText, bundle['streams.fail.popup-action-required']);
+    assert.notEqual(failText, 'popup-action-required');
+
+    // Activity Log entry with description
+    const logWithDesc = streamLogText({
+      code: 'popup-action-required',
+      params: { channel: 'PartnerTV', popupType: 'security-challenge', description: 'Cloudflare Turnstile' },
+    });
+    assert.ok(logWithDesc.includes('PartnerTV'), `${code}: ${logWithDesc}`);
+    assert.ok(logWithDesc.includes('Cloudflare Turnstile'), `${code}: ${logWithDesc}`);
+    assert.doesNotMatch(logWithDesc, /popup-action-required|\{\w+\}/);
+
+    // Activity Log entry without description falls back cleanly to localized challenge text
+    const logFallback = streamLogText({
+      code: 'popup-action-required',
+      params: { channel: 'PartnerTV', popupType: 'security-challenge' },
+    });
+    assert.ok(logFallback.includes(bundle['streams.fallbackReason.challenge']), `${code}: ${logFallback}`);
+    assert.doesNotMatch(logFallback, /security-challenge|popup-action-required|\{\w+\}/);
+
+    // Telemetry renders streams.popupBlocked warning for object blockingPopup + localized backoff failure
+    const blockedHtml = buildStreamTelemetryHtml('twitch', {
+      prefs: { enabled: true, mode: 'lite', bonuses: ['xp'] },
+      status: 'watching',
+      linked: true,
+      gameConnected: true,
+      login: 'tester',
+      streams: [],
+      liveChannels: [],
+      blockingPopup: { type: 'security-challenge', description: 'Verify you are human', channel: 'PartnerTV' },
+      blockedUntil: Date.now() + 300_000,
+      lastFailure: { detail: 'popup-action-required' },
+    });
+    assert.ok(blockedHtml.includes('data-stream-popup-blocked'), `${code}: missing popupBlocked banner`);
+    assert.ok(blockedHtml.includes('PartnerTV · Verify you are human'), `${code}: ${blockedHtml}`);
+    assert.ok(blockedHtml.includes(sandbox.escapeHtml(bundle['streams.fail.popup-action-required'])), `${code}: missing localized failure reason`);
+    assert.doesNotMatch(blockedHtml, /popup-action-required|\{\w+\}/);
+
+    // String blockingPopup slug also localizes cleanly with zero raw slug
+    const slugHtml = buildStreamTelemetryHtml('kick', {
+      prefs: { enabled: true, mode: 'lite', bonuses: ['xp'] },
+      status: 'watching',
+      linked: true,
+      gameConnected: true,
+      login: 'tester',
+      streams: [],
+      liveChannels: [],
+      blockingPopup: 'security-challenge',
+      blockedUntil: null,
+      lastFailure: null,
+    });
+    assert.ok(slugHtml.includes('data-stream-popup-blocked'));
+    assert.ok(slugHtml.includes(sandbox.escapeHtml(bundle['streams.fallbackReason.challenge'])));
+    assert.doesNotMatch(slugHtml, /security-challenge/);
+
+    // Clear blockingPopup omits warning banner
+    const clearHtml = buildStreamTelemetryHtml('twitch', {
+      prefs: { enabled: true, mode: 'lite', bonuses: ['xp'] },
+      status: 'watching',
+      linked: true,
+      gameConnected: true,
+      login: 'tester',
+      streams: [],
+      liveChannels: [],
+      blockingPopup: null,
+      blockedUntil: null,
+      lastFailure: null,
+    });
+    assert.equal(clearHtml.includes('data-stream-popup-blocked'), false);
   }
 });

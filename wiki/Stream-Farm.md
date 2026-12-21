@@ -1,6 +1,6 @@
 # Stream Farm
 
-![Stream Farm completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-stream-farm.png)
+![Full Stream Farm view](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-stream-farm.png)
 
 Stream Farm watches official PokeIdle Twitch and Kick partner channels and uses account channel points for the in-game XP, Capture, and Shiny bonuses you choose.
 
@@ -40,7 +40,7 @@ Browser mode keeps a full muted hidden player open for each watched stream:
 - muted playback and frame throttling;
 - third-party ads and trackers blocked;
 - Twitch bonus chest collection where available;
-- Kick redemption overlays and consent recovery.
+- safe dismissal of in-page cookie banners, mature-content gates, and onboarding modals.
 
 Use **Show stream** to temporarily bring a stream player into the main window for sign-in or inspection.
 
@@ -70,24 +70,30 @@ Use the manual **Browser / Lite** mode control to switch a platform immediately.
 
 ## Twitch
 
-Lite mode uses PokeIdle point GraphQL and minute-watched heartbeats. Browser mode rewrites the HLS master playlist and checks the Twitch player for live status.
+Lite mode uses Twitch web GraphQL and minute-watched heartbeats. Browser mode rewrites the HLS master playlist and checks the Twitch player for live status.
 
 Supported behavior includes:
 
 - integrity-gated bonus-chest claims;
-- consent/onboarding and security challenge detection;
+- safe dismissal of cookie banners, mature-content gates, and onboarding modals;
+- unrecoverable security-challenge detection with retry backoff;
 - balance tracking;
 - reward redemption plans;
 - count and not-counted status;
 - signed-out detection.
 
-If Twitch reports a blocker or challenge, Field Station surfaces it in Stream Farm and desktop notifications where enabled.
-
 ## Kick
 
-Lite mode verifies live status with Kick channel APIs and maintains dedicated viewer watch-time presence. Browser mode handles reward panels and account-specific overlays.
+Lite mode verifies live status with Kick channel APIs and maintains dedicated viewer watch-time presence. Browser mode handles reward panels and safe in-page overlay dismissal.
 
 Kick's transient reward windows can open at a desktop-oriented viewport and are checked for foreground visibility so unrelated popups are not treated as reward controls.
+
+## Popup and overlay recovery
+
+Automated Stream Farm and transient redemption windows deny child browser popups (`window.open`) by design.
+
+- **Safe in-page overlays**: cookie consent banners, mature-content/age gates, and onboarding or welcome modals are dismissed automatically without aborting channel-points readiness or interfering with Twitch bonus-chest collection.
+- **Unrecoverable blockers**: genuine security challenges (such as Cloudflare Turnstile or CAPTCHA prompts), two-factor checks, and login gates are never auto-dismissed. Field Station reports them in Stream Farm status and the Activity Log, sends a desktop notification when enabled, and applies exponential retry backoff (from 5 minutes up to 1 hour) instead of repeatedly opening redemption windows. Use **Show stream** to complete the check manually; once resolved, the blocker state clears automatically.
 
 ## Redemption settings
 

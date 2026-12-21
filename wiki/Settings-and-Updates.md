@@ -1,6 +1,6 @@
 # Settings and Updates
 
-![Pagina Settings completa](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-settings.png)
+![Full Settings page](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-settings.png)
 
 ## Appearance
 
@@ -40,14 +40,14 @@ The system tray includes the active-account state and quick actions. OS shutdown
 
 ## Notifications
 
-Notifications can be enabled per category:
+Notifications can be enabled per category once desktop notifications are turned on:
 
 - slot crash or load failure;
-- Stream Farm popups blocking automation;
-- Stream Farm sign-out or security challenge;
+- unrecoverable Stream Farm popups or security challenges blocking automation (enabled by default; safe cookie banners, mature-content gates, and onboarding modals are dismissed automatically without alerting, while unrecoverable challenges alert with retry backoff);
+- Stream Farm sign-out or challenge fallback alerts;
 - low restock funds;
 - update ready;
-- passive shiny catch alerts.
+- passive shiny catch alerts (opt-in).
 
 Notification clicks route to the affected account or relevant page. Categories include cooldowns to avoid repeated alerts.
 

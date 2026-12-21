@@ -1,6 +1,6 @@
 # Desktop releases
 
-Push a tag matching the `version` in `package.json` (for example, `v0.2.0`) to build and publish one GitHub Release. A `-fix` tag suffix is also accepted for corrective rebuilds that do not change the app version (for example, `v0.4.3-fix`). Because the updater compares app versions rather than tag names, a same-version `-fix` release will not update installations already on that version; bump `package.json` to a higher version when existing users need to receive the correction. Releases contain:
+Push a tag matching the `version` in `package.json` (for example, `v0.4.4`) to build and publish one GitHub Release. A `-fix` tag suffix is also accepted for corrective rebuilds that do not change the app version (for example, `v0.4.4-fix`). Because the updater compares app versions rather than tag names, a same-version `-fix` release will not update installations already on that version; bump `package.json` to a higher version when existing users need to receive the correction, and keep `package-lock.json`, `README.md`, `wiki/Home*.md`, and `CHANGELOG.md` in sync with `package.json` (enforced by CI). Releases contain:
 
 - Windows x64 NSIS setup executable
 - Linux x64 AppImage
@@ -12,7 +12,7 @@ The workflow builds each platform on its native GitHub Actions runner and publis
 The macOS build uses the `macos-15-intel` runner and packages both x64 and arm64 targets. Build jobs have a 120-minute execution timeout, which applies after a runner starts; hosted-runner queue delays are controlled by GitHub. If a tag-triggered run is cancelled before a runner starts, rerun **Desktop Releases** using the release tag as the workflow ref and enter the same value in `release_tag`. For example:
 
 ```text
-gh workflow run release.yml --ref v0.4.2 -f release_tag=v0.4.2
+gh workflow run release.yml --ref v0.4.4 -f release_tag=v0.4.4
 ```
 
 The workflow requires the dispatch ref and release tag to match so the recorded provenance identifies the source tag being built.
@@ -21,10 +21,10 @@ The workflow requires the dispatch ref and release tag to match so the recorded 
 
 Each release includes `SBOM.spdx.json`, `DEPENDENCY_AUDIT.json`, `PRODUCTION_DEPENDENCY_AUDIT.txt`, `MALWARE_SCAN.txt`, `BUILD_INFO.txt`, and `SHA256SUMS.txt`. CI test results and the build log are available from the workflow run linked in `BUILD_INFO.txt`.
 
-Verify a downloaded package's checksum against `SHA256SUMS.txt` (for example, run `sha256sum -c SHA256SUMS.txt` in a shell with the release files in the same directory, or use `Get-FileHash .\PokeIdle-Field-Station-0.4.2-Setup.exe -Algorithm SHA256` in PowerShell and compare the hash). Verify its GitHub build attestation with GitHub CLI:
+Verify a downloaded package's checksum against `SHA256SUMS.txt` (for example, run `sha256sum -c SHA256SUMS.txt` in a shell with the release files in the same directory, or use `Get-FileHash .\PokeIdle-Field-Station-0.4.4-Setup.exe -Algorithm SHA256` in PowerShell and compare the hash). Verify its GitHub build attestation with GitHub CLI:
 
 ```text
-gh attestation verify PokeIdle-Field-Station-0.4.2-Setup.exe --repo SoletherPy/PokeIdleFieldStation
+gh attestation verify PokeIdle-Field-Station-0.4.4-Setup.exe --repo SoletherPy/PokeIdleFieldStation
 ```
 
 Replace the example filename with the package you downloaded. The complete dependency report includes build tools as well as application dependencies. Releases are blocked on high- or critical-severity advisories in production dependencies; all findings, including development/build-tool findings, remain visible in the complete report. ClamAV's scan report records the scanner result for release packages.

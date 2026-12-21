@@ -2,11 +2,27 @@
 
 All notable changes to PokeIdle Field Station are documented in this file.
 
-## [0.4.4] - 2026-12-21
+## [Unreleased]
+
+## [0.4.5] - 2026-12-21
+
+### Changed
+
+- **Stream Farm Lite `brokerOnly` media blocking (`electron/stream-farm/manager.js`)**: transient `RedemptionBroker` windows now run with `brokerOnly: true`, setting `autoplay: false` and `autoplayPolicy: 'document-user-activation-required'`, skipping `localStorage` video-quality writes, and using per-`webContents` CDP with `Target.setAutoAttach` (`flatten: true`) to forward `Network.enable` and `Network.setBlockedURLs` (`BROKER_BLOCKED_MEDIA_URLS`) to dedicated Web Worker sessions and the main target—blocking `.ts`, `.m4s`, `.cmfv`, and `.cmfa` HLS segments on Twitch/Kick video CDNs (`*.ttvnw.net`, `*.live-video.net`) while leaving `.m3u8` manifests, Kasada, GQL/API traffic, and Browser-mode/`OriginHost` windows untouched.
+- **Hidden non-offscreen broker windows (`electron/stream-farm/manager.js`)**: transient `brokerOnly` windows now default to `show: false`, `skipTaskbar: true`, `paintWhenInitiallyHidden: true`, and `offscreen: false` (configurable via `liteOptions.brokerWindowOptions`) with OSR-only calls (`setFrameRate`, `startPainting`, `stopPainting`, `invalidate`) guarded behind `stream.offscreen`, backed by the empirical Electron 45.6.1 spike (`scripts/spike-broker-optimizations.cjs`, `agents/spikes/STREAM_FARM_LITE_SPIKES.md` §5).
+- **Same-channel `RedemptionBroker` action coalescing (`electron/stream-farm/lite/redemption-broker.js`)**: coalesces pre-queued and late-arriving same-`(slotId, platform, login)` actions (such as a Twitch bonus-chest claim and reward redemption) into a single transient `brokerOnly` window within the `maxOpenMs` budget (with `minCoalesceRemainingMs` headroom, `resetChannelState` between actions, error/crash isolation, and fatal-blocker abort) while preserving per-slot single-window and inter-window cooldown limits.
 
 ### Fixed
 
-- Versioned the Stream Farm popup recovery correction as 0.4.4 so existing 0.4.3 installations can receive it through automatic updates.
+- **Stream Farm popup recovery (`electron/stream-farm/`)**: fixed invalid and overly broad popup-detection selectors in `page-scripts.js`, prevented GDPR cookie banners mentioning security or authentication terms from being misclassified as unrecoverable blockers, restored automatic clicking for mature-content and age gates, guarded `#rewards-panel` ancestors and disabled/occluded/link controls without read-only `scrollIntoView()` side effects, stopped dismissible overlays from aborting the channel-points readiness wait or interfering with Twitch bonus-chest claims, and added exponential failure backoff plus `blockingPopup` cleanup on recovery/reset so genuine unrecoverable security challenges (CAPTCHA/Turnstile, login/2FA gates) no longer trigger an infinite transient-window retry loop.
+- **Stream Farm UI, notifications & localization (`electron/ui/`, `electron/main.js`)**: aligned the `notifications.popupBlocker` Settings toggle with its `true` config default, localized desktop popup-blocker notifications and `popup-action-required` Activity Log / failure reasons across all four locales (`en`, `es`, `it`, `pt-BR`), and wired `streams.popupBlocked` to display active blocker state in Stream Farm.
+- **Release metadata, documentation & regression guard**: synced `package-lock.json`, `README.md`, `wiki/Home*.md`, and `docs/Release.md` version references to `0.4.4`, audited multilingual wiki popup-recovery docs and removed remaining language mixups, and strengthened `tests/challenger-regression.test.js` to enforce exact version parity across `package.json`, `package-lock.json`, `README.md`, `wiki/Home*.md`, and `CHANGELOG.md`.
+
+## [0.4.4] - 2026-12-21
+
+### Changed
+
+- Bumped `package.json` from `0.4.3` to `0.4.4` so existing `0.4.3` installations can recognize subsequent builds via automatic updates, and documented in `docs/Release.md` that same-version `-fix` tags do not trigger `electron-updater` upgrades.
 
 ## [0.4.3] - 2026-12-20
 

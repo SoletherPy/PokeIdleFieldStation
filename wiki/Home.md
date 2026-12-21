@@ -1,6 +1,6 @@
 # PokeIdle Field Station Wiki
 
-> **Client version:** 0.4.3
+> **Client version:** 0.4.5
 >
 > Field Station is a local desktop client for PokeIdle with four isolated game sessions and optional automation tools.
 

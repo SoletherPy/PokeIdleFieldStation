@@ -2,7 +2,7 @@
 
 ## Dashboard
 
-![Dashboard completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-dashboard.png)
+![Full Dashboard view](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-dashboard.png)
 
 The dashboard combines session controls and live information:
 
@@ -30,7 +30,7 @@ Opening an account simply changes the active shell view. Its partition remains p
 
 ## Grid layouts
 
-![Vista completa 2×2](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-grid.png)
+![Full 2×2 grid view](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-grid.png)
 
 | Layout | Behavior |
 | --- | --- |

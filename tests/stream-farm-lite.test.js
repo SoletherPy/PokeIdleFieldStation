@@ -18,7 +18,7 @@ const {
   validateWorkerEnvelope,
   createOriginHost,
 } = require('../electron/stream-farm/lite/origin-host');
-const { createRedemptionBroker } = require('../electron/stream-farm/lite/redemption-broker');
+const { createRedemptionBroker, dismissBlockingPopups } = require('../electron/stream-farm/lite/redemption-broker');
 const {
   HISTORY_FILE,
   SAMPLE_INTERVAL_MS,
@@ -54,7 +54,12 @@ const {
   pickChannels,
   readPlatformInfo,
 } = require('../electron/stream-farm/planner');
-const { createStreamFarm, KICK_BROKER_VIEWPORT } = require('../electron/stream-farm/manager');
+const {
+  createStreamFarm,
+  KICK_BROKER_VIEWPORT,
+  STREAM_BLOCKED_URLS,
+  BROKER_BLOCKED_MEDIA_URLS,
+} = require('../electron/stream-farm/manager');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const STREAM_FARM_DIR = path.join(REPO_ROOT, 'electron', 'stream-farm');
@@ -589,8 +594,8 @@ test('RedemptionBroker clicks gate/consent targets, aborts on signed-out, enforc
   const broker = createRedemptionBroker({
     pollIntervalMs: 5,
     cooldownMs: 2,
-    maxOpenMs: 1_500,
-    readinessTimeoutMs: 1_000,
+    maxOpenMs: 45,
+    readinessTimeoutMs: 30,
     logger: { warn() {} },
     openChannelWindow: async ({ slotId, platform, channel }) => ({
       slotId,
@@ -615,7 +620,7 @@ test('RedemptionBroker clicks gate/consent targets, aborts on signed-out, enforc
         return { loggedIn: false, balance: null, clicks: [] };
       }
       if (mode === 'hang') {
-        await new Promise((r) => setTimeout(r, 2_000));
+        await new Promise((r) => setTimeout(r, 250));
         return { loggedIn: true, balance: 1000, clicks: [] };
       }
       return { loggedIn: true, balance: 1000, clicks: [] };
@@ -906,6 +911,9 @@ function createHybridFakeElectron({
       this.inputs = [];
       this.handlers = {};
       this.debuggerListeners = {};
+      this.debuggerCommands = [];
+      this.setFrameRateCalls = 0;
+      this.localStorageWrites = [];
       this.debugger = {
         attached: false,
         isAttached: () => this.debugger.attached,
@@ -913,11 +921,17 @@ function createHybridFakeElectron({
         detach: () => { this.debugger.attached = false; },
         on: (event, handler) => { this.debuggerListeners[event] = handler; },
         removeAllListeners: () => { this.debuggerListeners = {}; },
-        sendCommand: async () => ({}),
+        sendCommand: async (method, params, sessionId) => {
+          this.debuggerCommands.push({ method, params, sessionId });
+          return {};
+        },
       };
     }
     isDestroyed() { return this.destroyed; }
-    setFrameRate(fps) { this.fps = fps; }
+    setFrameRate(fps) {
+      this.fps = fps;
+      this.setFrameRateCalls += 1;
+    }
     setAudioMuted(muted) { this.muted = muted; }
     setImageAnimationPolicy(policy) { this.imagePolicy = policy; }
     setWindowOpenHandler(handler) { this.openHandler = handler; }
@@ -934,7 +948,10 @@ function createHybridFakeElectron({
         if (msg.__liteOp === 'sync') return liteSync(msg.command, this, msg);
         if (msg.__liteOp === 'claim') return liteClaim(msg.params, this, msg);
       }
-      if (trimmed.startsWith('try{localStorage')) return null;
+      if (trimmed.startsWith('try{localStorage')) {
+        this.localStorageWrites.push(trimmed);
+        return null;
+      }
       const options = JSON.parse(trimmed.slice(trimmed.lastIndexOf(')(') + 2, -1));
       return options.mode ? locate(options, this) : { liveSignal: true, ...probe(options, this) };
     }
@@ -3095,157 +3112,460 @@ test('Reactive reward-not-found caches channel items, switches to alternate watc
   farm.dispose();
 });
 
-test('classifyPopups detects known consent, FTUE and security blockers without generic overlays', () => {
+function makeStrictProbeDom(tree, {
+  href = 'https://www.twitch.tv/rodil',
+  width = 960,
+  height = 540,
+  elementFromPoint = null,
+} = {}) {
+  const selectorErrors = [];
+  let scrollIntoViewCalls = 0;
+
+  const parseSimple = (raw) => {
+    let rest = raw.trim();
+    if (!rest) throw new SyntaxError(`Empty selector segment: ${raw}`);
+    const parts = [];
+    const tagMatch = /^[a-z][a-z0-9-]*/i.exec(rest);
+    if (tagMatch) {
+      parts.push({ kind: 'tag', value: tagMatch[0].toUpperCase() });
+      rest = rest.slice(tagMatch[0].length);
+    }
+    while (rest.length) {
+      if (rest[0] === '#') {
+        const m = /^#([a-z0-9_-]+)/i.exec(rest);
+        if (!m) throw new SyntaxError(`Invalid ID selector: ${raw}`);
+        parts.push({ kind: 'id', value: m[1] });
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '.') {
+        const m = /^\.([a-z0-9_-]+)/i.exec(rest);
+        if (!m) throw new SyntaxError(`Invalid class selector: ${raw}`);
+        parts.push({ kind: 'class', value: m[1] });
+        rest = rest.slice(m[0].length);
+      } else if (rest[0] === '[') {
+        const m = /^\[([a-z0-9_-]+)(?:(\*?=)"([^"]*)"(\s+i)?)?\]/i.exec(rest);
+        if (!m) throw new SyntaxError(`Invalid attribute selector: ${raw}`);
+        parts.push({ kind: 'attr', attr: m[1], op: m[2] || null, value: m[3] ?? '', ci: Boolean(m[4]) });
+        rest = rest.slice(m[0].length);
+      } else {
+        throw new SyntaxError(`Unsupported or invalid CSS selector: ${raw}`);
+      }
+    }
+    return parts;
+  };
+
+  const parseSelectorList = (selectorList) => {
+    try {
+      const items = String(selectorList || '').split(',');
+      if (!items.length) throw new SyntaxError(`Empty selector list: ${selectorList}`);
+      return items.map((item) => {
+        const trimmed = item.trim();
+        if (!trimmed) throw new SyntaxError(`Empty selector in list: ${selectorList}`);
+        const tokens = trimmed.match(/(?:\[[^\]]*\]|[^\s])+/g);
+        if (!tokens || !tokens.length) throw new SyntaxError(`Invalid selector: ${trimmed}`);
+        return tokens.map(parseSimple);
+      });
+    } catch (error) {
+      selectorErrors.push({ selector: String(selectorList), error: error.message });
+      throw error;
+    }
+  };
+
+  const matchSimple = (node, parts) => parts.every((part) => {
+    if (part.kind === 'tag') return node.tagName === part.value;
+    if (part.kind === 'id') return node.id === part.value;
+    if (part.kind === 'class') return String(node.className || '').split(/\s+/).filter(Boolean).includes(part.value);
+    if (part.kind === 'attr') {
+      if (!node.hasAttribute(part.attr)) return false;
+      if (!part.op) return true;
+      const actual = String(node.getAttribute(part.attr) ?? '');
+      const a = part.ci ? actual.toLowerCase() : actual;
+      const b = part.ci ? part.value.toLowerCase() : part.value;
+      return part.op === '=' ? a === b : a.includes(b);
+    }
+    return false;
+  });
+
+  const matchChain = (node, chain) => {
+    if (!matchSimple(node, chain[chain.length - 1])) return false;
+    let cur = node.parentElement;
+    for (let i = chain.length - 2; i >= 0; i -= 1) {
+      while (cur && !matchSimple(cur, chain[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  };
+
+  const matchParsed = (node, parsed) => parsed.some((chain) => matchChain(node, chain));
+
+  const build = (spec, parent = null) => {
+    const attrs = { ...(spec.attrs || {}) };
+    if (spec.id != null) attrs.id = spec.id;
+    if (spec.cls != null) attrs.class = spec.cls;
+    const style = { display: 'block', visibility: 'visible', opacity: '1', ...(spec.style || {}) };
+    const node = {
+      tagName: (spec.tag || 'div').toUpperCase(),
+      id: attrs.id || '',
+      className: attrs.class || '',
+      type: attrs.type || '',
+      disabled: Boolean(spec.disabled),
+      parentElement: parent,
+      children: [],
+      _style: style,
+      _text: spec.text || '',
+      _shown: spec.shown !== false,
+      _rect: spec.rect || { left: 100, top: 100, width: 120, height: 40 },
+      get childElementCount() { return this.children.length; },
+      get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); },
+      getAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null; },
+      hasAttribute(name) { return Object.prototype.hasOwnProperty.call(attrs, name); },
+      getClientRects() { return this._shown ? [this._rect] : []; },
+      getBoundingClientRect() { return this._shown ? this._rect : { left: 0, top: 0, width: 0, height: 0 }; },
+      scrollIntoView() { scrollIntoViewCalls += 1; },
+      matches(sel) {
+        const parsed = parseSelectorList(sel);
+        return matchParsed(this, parsed);
+      },
+      closest(sel) {
+        const parsed = parseSelectorList(sel);
+        let cur = this;
+        while (cur) {
+          if (matchParsed(cur, parsed)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      contains(other) {
+        let cur = other;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentElement;
+        }
+        return false;
+      },
+      querySelectorAll(sel) {
+        const parsed = parseSelectorList(sel);
+        const out = [];
+        const walk = (n) => {
+          for (const child of n.children) {
+            if (matchParsed(child, parsed)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    };
+    for (const childSpec of spec.children || []) node.children.push(build(childSpec, node));
+    return node;
+  };
+
+  const root = build({ tag: 'body', children: tree });
+  const styleNode = { id: 'field-station-stream-farm-style', textContent: '', remove() {} };
+  const doc = {
+    title: 'Test Channel',
+    head: { appendChild() {} },
+    documentElement: root,
+    getElementById: (id) => (id === 'field-station-stream-farm-style' ? styleNode : null),
+    createElement: () => styleNode,
+    querySelector: (sel) => root.querySelector(sel),
+    querySelectorAll: (sel) => root.querySelectorAll(sel),
+    ...(elementFromPoint ? { elementFromPoint: (x, y) => elementFromPoint(x, y, root) } : {}),
+  };
+  const win = {
+    innerWidth: width,
+    innerHeight: height,
+    getComputedStyle: (el) => el?._style || { display: 'block', visibility: 'visible', opacity: '1' },
+  };
+  return {
+    root,
+    selectorErrors,
+    get scrollIntoViewCalls() { return scrollIntoViewCalls; },
+    run(script) {
+      return JSON.parse(JSON.stringify(vm.runInNewContext(script, {
+        document: doc,
+        window: win,
+        location: { href },
+        Array,
+        Boolean,
+        Number,
+        Object,
+        RegExp,
+        Set,
+        String,
+        Math,
+      })));
+    },
+  };
+}
+
+test('streamPageProbe classifyPopups executes valid CSS in VM, protects GDPR/gates/rewards/chests, filters controls, and never calls scrollIntoView', () => {
   const { buildProbeScript } = require('../electron/stream-farm/page-scripts');
-  // The probe script serializes classifyPopups into a string; verify it contains the key selectors.
-  const script = buildProbeScript({ platform: 'twitch', hideChat: true, autoplay: true });
-  assert.ok(script.includes('blockingPopups'), 'probe script includes blockingPopups field');
-  assert.ok(script.includes('classifyPopups'), 'probe script includes classifyPopups function');
-  // Verify cookie-consent selectors
-  assert.ok(script.includes('onetrust') || script.includes('cookie-consent'), 'includes cookie consent selectors');
-  // Verify security selectors
-  assert.ok(script.includes('security-check') || script.includes('challenge'), 'includes security selectors');
-  // Verify FTUE/welcome selectors
-  assert.ok(script.includes('ftue') || script.includes('welcome'), 'includes FTUE/welcome selectors');
-  // Verify safeToDismiss is set to false for security
-  assert.ok(script.includes('safeToDismiss = false'), 'security popups are marked unsafe');
-  assert.ok(!script.includes('bonus-claim-overlay'), 'Twitch bonus claims are not treated as dismissible popups');
-  assert.ok(!script.includes('channel-points-receipt-display'), 'Twitch chest receipts are not treated as dismissible popups');
-  assert.ok(!script.includes('unknown-overlay'), 'generic page overlays are ignored');
+
+  // 1. GDPR consent banner mentioning "security" and "authentication" stays safeToDismiss: true
+  //    even when preceded by a hidden OneTrust wrapper, and skips <a>, disabled, and occluded buttons.
+  const gdprDom = makeStrictProbeDom([
+    {
+      tag: 'div',
+      id: 'onetrust-banner-sdk',
+      shown: false,
+      style: { display: 'none' },
+      children: [{ tag: 'button', text: 'Reject All' }],
+    },
+    {
+      tag: 'div',
+      cls: 'cookie-banner',
+      attrs: { role: 'dialog' },
+      text: 'We use strictly necessary cookies for account security, verification, and authentication.',
+      rect: { left: 20, top: 20, width: 600, height: 180 },
+      children: [
+        { tag: 'a', attrs: { role: 'button', href: '/cookies' }, text: 'Close', rect: { left: 40, top: 140, width: 80, height: 32 } },
+        { tag: 'button', disabled: true, text: 'Reject', rect: { left: 130, top: 140, width: 80, height: 32 } },
+        { tag: 'button', attrs: { 'aria-disabled': 'true' }, text: 'Decline', rect: { left: 220, top: 140, width: 80, height: 32 } },
+        { tag: 'button', id: 'occluded-reject', text: 'Reject All', rect: { left: 310, top: 140, width: 100, height: 32 } },
+        { tag: 'button', id: 'fg-dismiss', text: 'Not now', rect: { left: 430, top: 140, width: 100, height: 32 } },
+      ],
+    },
+    { tag: 'div', id: 'overlay-shield', rect: { left: 300, top: 130, width: 120, height: 50 } },
+  ], {
+    elementFromPoint: (x, _y, root) => (x < 420
+      ? root.querySelector('#overlay-shield')
+      : root.querySelector('#fg-dismiss')),
+  });
+  const gdprProbe = gdprDom.run(buildProbeScript({ platform: 'twitch', hideChat: false }));
+  assert.deepEqual(gdprDom.selectorErrors, [], 'all selectors in classifyPopups must be valid CSS');
+  assert.equal(gdprDom.scrollIntoViewCalls, 0, 'read-only probe must never call scrollIntoView');
+  assert.equal(gdprProbe.blockingPopups.length, 1);
+  assert.equal(gdprProbe.blockingPopups[0].type, 'cookie-consent');
+  assert.equal(gdprProbe.blockingPopups[0].safeToDismiss, true, 'GDPR security/auth text must not self-sabotage');
+  assert.deepEqual(gdprProbe.blockingPopups[0].dismissCandidates, [{ x: 480, y: 156 }], 'only foreground enabled <button> accepted');
+
+  // 2. Mature-content gates (Twitch) and age gates (Kick) stay auto-clickable via clickGates() and are NEVER security-challenge.
+  const twitchGateDom = makeStrictProbeDom([
+    {
+      tag: 'div',
+      attrs: { 'data-a-target': 'mature-content-gate', role: 'dialog' },
+      text: 'This stream contains mature content.',
+      children: [{ tag: 'button', attrs: { 'data-a-target': 'content-classification-gate-overlay-start-watching-button' }, text: 'Start Watching', rect: { left: 400, top: 260, width: 140, height: 36 } }],
+    },
+    {
+      tag: 'div',
+      attrs: { 'data-a-target': 'player-content-gate' },
+      text: 'Content gate',
+    },
+  ]);
+  const twitchGateProbe = twitchGateDom.run(buildProbeScript({ platform: 'twitch', hideChat: false }));
+  assert.deepEqual(twitchGateDom.selectorErrors, []);
+  assert.equal(twitchGateDom.scrollIntoViewCalls, 0);
+  assert.deepEqual(twitchGateProbe.blockingPopups, [], 'mature-content gates must not be classified as blockers');
+  assert.deepEqual(twitchGateProbe.clicks, [{ x: 470, y: 278, reason: 'gate' }]);
+
+  const kickAgeGateDom = makeStrictProbeDom([
+    {
+      tag: 'div',
+      attrs: { 'data-testid': 'age-gate-modal', role: 'dialog' },
+      text: 'Age verification required to watch this channel.',
+      children: [{ tag: 'button', text: 'I am 18+', rect: { left: 400, top: 260, width: 120, height: 36 } }],
+    },
+  ], { href: 'https://kick.com/rodil' });
+  const kickAgeGateProbe = kickAgeGateDom.run(buildProbeScript({ platform: 'kick', hideChat: false }));
+  assert.deepEqual(kickAgeGateDom.selectorErrors, []);
+  assert.deepEqual(kickAgeGateProbe.blockingPopups, [], 'Kick age gate must remain auto-clickable');
+  assert.deepEqual(kickAgeGateProbe.clicks, [{ x: 460, y: 278, reason: 'gate' }]);
+
+  // 3. Bonus chest, verified badge, chat welcome, challenge/verify IDs, generic overlays, auth iframes,
+  //    and any ancestor/descendant of rewards UI (#rewards-panel, .reward-center__content, points buttons) are NEVER matched.
+  const noiseAndRewardsDom = makeStrictProbeDom([
+    { tag: 'button', attrs: { 'data-testid': 'bonus-chest-claim' }, text: 'Claim Bonus' },
+    { tag: 'span', attrs: { 'data-a-target': 'partner-verification-badge' }, text: 'Verified' },
+    { tag: 'div', id: 'community-challenge-card', text: 'Channel challenge' },
+    { tag: 'div', id: 'verify-status-pill', text: 'Verified' },
+    { tag: 'div', id: 'chat-welcome-banner', text: 'Welcome to the chat room!' },
+    { tag: 'div', cls: 'CookieCounterBadge', text: '12' },
+    { tag: 'div', cls: 'reward-overlay', text: 'Overlay' },
+    { tag: 'div', cls: 'page-overlay', text: 'Layout wrapper' },
+    { tag: 'iframe', attrs: { src: 'https://id.twitch.tv/oauth2/auth-frame' } },
+    {
+      tag: 'div',
+      cls: 'cookie-banner',
+      children: [{ tag: 'div', id: 'rewards-panel', children: [{ tag: 'button', text: 'Reject' }] }],
+    },
+    {
+      tag: 'div',
+      cls: 'onboarding-modal',
+      children: [{ tag: 'button', attrs: { 'data-testid': 'channel-points-button' }, text: '200' }],
+    },
+    {
+      tag: 'div',
+      cls: 'cookie-consent',
+      children: [{ tag: 'div', attrs: { 'data-test-selector': 'community-points-summary' }, text: '500' }],
+    },
+    {
+      tag: 'div',
+      cls: 'reward-center__content',
+      children: [{ tag: 'div', cls: 'onboarding-modal', children: [{ tag: 'button', text: 'Got it' }] }],
+    },
+  ], { href: 'https://kick.com/rodil' });
+  const noiseProbe = noiseAndRewardsDom.run(buildProbeScript({ platform: 'kick', hideChat: false }));
+  assert.deepEqual(noiseAndRewardsDom.selectorErrors, []);
+  assert.equal(noiseAndRewardsDom.scrollIntoViewCalls, 0);
+  assert.deepEqual(noiseProbe.blockingPopups, [], 'legitimate UI, chests, badges, and rewards ancestors/descendants are excluded');
+
+  // 4. Genuine visible security blockers (Cloudflare Turnstile iframe, visible login/2FA dialog) ARE classified as security-challenge,
+  //    while hidden/zero-size CAPTCHA iframes are ignored.
+  const challengeDom = makeStrictProbeDom([
+    {
+      tag: 'iframe',
+      attrs: { src: 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/hidden' },
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+    },
+    {
+      tag: 'iframe',
+      attrs: { src: 'https://challenges.cloudflare.com/cdn-cgi/challenge-platform/turnstile', title: 'Cloudflare Turnstile' },
+      rect: { left: 300, top: 200, width: 300, height: 65 },
+    },
+    {
+      tag: 'div',
+      attrs: { role: 'dialog', 'aria-labelledby': 'modal-root-header' },
+      text: 'Enter your 2FA verification code',
+      rect: { left: 260, top: 120, width: 420, height: 280 },
+      children: [{ tag: 'input', attrs: { autocomplete: 'one-time-code' } }],
+    },
+  ]);
+  const challengeProbe = challengeDom.run(buildProbeScript({ platform: 'twitch', hideChat: false }));
+  assert.deepEqual(challengeDom.selectorErrors, []);
+  assert.equal(challengeDom.scrollIntoViewCalls, 0);
+  assert.ok(challengeProbe.blockingPopups.length >= 2);
+  assert.ok(challengeProbe.blockingPopups.every((p) => p.type === 'security-challenge' && p.safeToDismiss === false && p.dismissCandidates.length === 0));
+  assert.ok(challengeProbe.blockingPopups.some((p) => /Cloudflare Turnstile/i.test(p.description)));
+  assert.ok(challengeProbe.blockingPopups.some((p) => /2FA verification code/i.test(p.description)));
 });
 
-test('redeem only reports a popup when it prevents opening the rewards panel', async () => {
-  const { createRedemptionBroker } = require('../electron/stream-farm/lite/redemption-broker');
+test('RedemptionBroker preserves readinessTimeoutMs for dismissible popups, protects claimChest, guards finalProbe, and reports genuine blockers accurately', async () => {
+  // 1. Direct dismissBlockingPopups unit checks (dedup skipPoints + separate actionRequired/dismissedDescription).
+  const directClicks = [];
+  const directRes = dismissBlockingPopups(
+    {},
+    {
+      blockingPopups: [
+        { type: 'security-challenge', safeToDismiss: false, description: 'Cloudflare Turnstile', dismissCandidates: [] },
+        { type: 'cookie-consent', safeToDismiss: true, description: 'Cookie banner', dismissCandidates: [{ x: 10, y: 20 }] },
+        { type: 'welcome', safeToDismiss: true, description: 'Welcome modal', dismissCandidates: [{ x: 30, y: 40 }] },
+      ],
+    },
+    (_stream, pt) => directClicks.push(pt),
+    [{ x: 10, y: 20 }],
+  );
+  assert.equal(directRes.dismissed, 1);
+  assert.equal(directRes.dismissedDescription, 'Welcome modal');
+  assert.equal(directRes.actionRequired?.description, 'Cloudflare Turnstile');
+  assert.deepEqual(directClicks, [{ x: 30, y: 40 }]);
 
-  // --- safe popup path: probe returns a cookie-consent with dismiss candidates,
-  //     then a clean probe on the next round. redeem() should succeed.
+  // 2. Dismissible popups must NOT abort the readinessTimeoutMs loop prematurely even past MAX_POPUP_DISMISS_ROUNDS,
+  //    and clickGates() runs alongside safe popup dismissal while waiting for hasPointsButton.
   let probeRound = 0;
-  const safeClicks = [];
-  const safeBroker = createRedemptionBroker({
-    openChannelWindow: () => ({
-      win: { isDestroyed: () => false },
-      wc: { isDestroyed: () => false },
-    }),
+  let redeemCalled = false;
+  const readinessClicks = [];
+  const readinessBroker = createRedemptionBroker({
+    openChannelWindow: () => ({ win: { isDestroyed: () => false }, wc: { isDestroyed: () => false } }),
     destroyChannelWindow: () => {},
     probeChannelWindow: () => {
       probeRound += 1;
-      if (probeRound === 1) {
+      if (probeRound <= 3) {
         return {
           loggedIn: true,
           balance: 500,
-          hasPointsButton: true,
-          clicks: [],
-          blockingPopups: [
-            {
-              type: 'cookie-consent',
-              safeToDismiss: true,
-              description: 'Cookie consent',
-              dismissCandidates: [{ x: 10, y: 20 }],
-            },
-          ],
+          hasPointsButton: false,
+          clicks: probeRound === 1 ? [{ x: 5, y: 6, reason: 'gate' }] : [],
+          blockingPopups: [{
+            type: 'cookie-consent',
+            safeToDismiss: true,
+            description: 'GDPR consent',
+            dismissCandidates: [{ x: 10, y: 20 }],
+          }],
         };
       }
       return { loggedIn: true, balance: 500, hasPointsButton: true, clicks: [], blockingPopups: [] };
     },
-    runRedeemSteps: () => ({ ok: true, title: 'Test Reward' }),
-    clickPoint: (stream, pt) => { safeClicks.push(pt); },
-    logger: { warn() {} },
-    pollIntervalMs: 10,
-    cooldownMs: 5,
-    maxOpenMs: 25_000,
-  });
-
-  const safeOutcome = await safeBroker.redeem({
-    slotId: 'main',
-    platform: 'twitch',
-    login: 'user',
-    name: 'User',
-    plan: { type: 'xp', login: 'user', cost: 100 },
-  });
-  assert.equal(safeOutcome.ok, true, 'redeem succeeds after safe popup dismissed');
-  assert.ok(safeClicks.some((pt) => pt.x === 10 && pt.y === 20), 'clicked the cookie-consent close button');
-
-  // --- unsafe popup path: every probe returns a security challenge with no dismiss candidates.
-  const unsafeClicks = [];
-  const unsafeBroker = createRedemptionBroker({
-    openChannelWindow: () => ({
-      win: { isDestroyed: () => false },
-      wc: { isDestroyed: () => false },
-    }),
-    destroyChannelWindow: () => {},
-    probeChannelWindow: () => ({
-      loggedIn: true,
-      balance: 500,
-      hasPointsButton: true,
-      clicks: [{ x: 2, y: 3, reason: 'gate' }],
-      blockingPopups: [
-        {
-          type: 'security',
-          safeToDismiss: false,
-          description: 'Verify your identity',
-          dismissCandidates: [],
-        },
-      ],
-    }),
-    runRedeemSteps: () => ({ ok: true, title: 'Test Reward' }),
-    clickPoint: (_stream, point) => { unsafeClicks.push(point); },
-    logger: { warn() {} },
-    pollIntervalMs: 10,
-    cooldownMs: 5,
-    maxOpenMs: 25_000,
-  });
-
-  const unsafeOutcome = await unsafeBroker.redeem({
-    slotId: 'main',
-    platform: 'twitch',
-    login: 'user',
-    name: 'User',
-    plan: { type: 'xp', login: 'user', cost: 100 },
-  });
-  assert.equal(unsafeOutcome.ok, true, 'popup is ignored when the rewards panel is available');
-  assert.deepEqual(unsafeClicks, [], 'unsafe popups are handled before gate clicks');
-
-  const blockedBroker = createRedemptionBroker({
-    openChannelWindow: () => ({
-      win: { isDestroyed: () => false },
-      wc: { isDestroyed: () => false },
-    }),
-    destroyChannelWindow: () => {},
-    probeChannelWindow: () => ({
-      loggedIn: true,
-      balance: 500,
-      hasPointsButton: true,
-      blockingPopups: [{
-        type: 'security-challenge',
-        safeToDismiss: false,
-        description: 'Verify your identity',
-        dismissCandidates: [],
-      }],
-    }),
-    runRedeemSteps: () => ({ ok: false, detail: 'rewards-panel-missing' }),
-    logger: { warn() {} },
-    pollIntervalMs: 10,
+    runRedeemSteps: () => {
+      redeemCalled = true;
+      assert.equal(probeRound, 4, 'waited for hasPointsButton instead of aborting after 2 dismiss rounds');
+      return { ok: true, title: 'PokeIdle XP' };
+    },
+    clickPoint: (_stream, pt) => readinessClicks.push(pt),
+    logger: { info() {}, warn() {} },
+    pollIntervalMs: 5,
+    readinessTimeoutMs: 500,
     cooldownMs: 0,
-    maxOpenMs: 25_000,
+    maxOpenMs: 2_000,
   });
-  const blockedOutcome = await blockedBroker.redeem({
+  const readinessRes = await readinessBroker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'rodil',
+    plan: { type: 'xp', login: 'rodil', cost: 100 },
+  });
+  assert.equal(readinessRes.ok, true);
+  assert.equal(redeemCalled, true);
+  assert.ok(readinessClicks.some((pt) => pt.reason === 'gate'), 'mature-content gate clicked during readiness');
+  assert.equal(readinessClicks.filter((pt) => pt.x === 10 && pt.y === 20).length, 2, 'safe popup dismissed at most MAX_POPUP_DISMISS_ROUNDS');
+  assert.deepEqual(readinessBroker.getPopupStats('main'), {
+    autoDismissed: 2,
+    actionRequired: 0,
+    lastPopupDescription: 'GDPR consent',
+  });
+  readinessBroker.dispose();
+
+  // 3. Verified unrecoverable security-challenge aborts readiness early when !pointsReady,
+  //    handles points-button-missing, and logs actionRequired cleanly without poisoning autoDismissed.
+  let blockedProbes = 0;
+  const blockedBroker = createRedemptionBroker({
+    openChannelWindow: () => ({ win: { isDestroyed: () => false }, wc: { isDestroyed: () => false } }),
+    destroyChannelWindow: () => {},
+    probeChannelWindow: () => {
+      blockedProbes += 1;
+      return {
+        loggedIn: true,
+        balance: null,
+        hasPointsButton: false,
+        clicks: [],
+        blockingPopups: [{
+          type: 'security-challenge',
+          safeToDismiss: false,
+          description: 'Cloudflare Turnstile',
+          dismissCandidates: [],
+        }],
+      };
+    },
+    runRedeemSteps: () => ({ ok: false, detail: 'points-button-missing' }),
+    clickPoint: () => {},
+    logger: { info() {}, warn() {} },
+    pollIntervalMs: 20,
+    readinessTimeoutMs: 5_000,
+    cooldownMs: 0,
+    maxOpenMs: 5_000,
+  });
+  const blockedRes = await blockedBroker.redeem({
     slotId: 'main',
     platform: 'kick',
-    login: 'user',
-    name: 'User',
-    plan: { type: 'xp', login: 'user', cost: 100 },
+    login: 'rodil',
+    plan: { type: 'xp', login: 'rodil', cost: 200 },
   });
-  assert.equal(blockedOutcome.detail, 'popup-action-required');
-  assert.equal(blockedOutcome.popupType, 'security-challenge');
-});
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.detail, 'popup-action-required');
+  assert.equal(blockedRes.popupType, 'security-challenge');
+  assert.equal(blockedRes.popupDescription, 'Cloudflare Turnstile');
+  assert.equal(blockedProbes, 2, 'aborted readiness immediately on probe 1, then confirmed on finalProbe');
+  assert.deepEqual(blockedBroker.getPopupStats('main'), {
+    autoDismissed: 0,
+    actionRequired: 1,
+    lastPopupDescription: 'Cloudflare Turnstile',
+  });
+  blockedBroker.dispose();
 
-test('blockingPopup state flows through manager public state when broker returns popup-action-required', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 80_000_000 });
-  let notifyFired = null;
-
-  // Build a broker that returns popup-action-required so we can verify the manager surfaces it.
-  const { createRedemptionBroker } = require('../electron/stream-farm/lite/redemption-broker');
-  const popupBroker = createRedemptionBroker({
+  // 4. Harmless safeToDismiss: true noise must NOT be misreported as popup-action-required on rewards-panel-missing.
+  const noiseBroker = createRedemptionBroker({
     openChannelWindow: () => ({ win: { isDestroyed: () => false }, wc: { isDestroyed: () => false } }),
     destroyChannelWindow: () => {},
     probeChannelWindow: () => ({
@@ -3253,30 +3573,141 @@ test('blockingPopup state flows through manager public state when broker returns
       balance: 500,
       hasPointsButton: true,
       clicks: [],
-      blockingPopups: [{ type: 'security-challenge', safeToDismiss: false, description: 'Account verification', dismissCandidates: [] }],
+      blockingPopups: [{
+        type: 'welcome',
+        safeToDismiss: true,
+        description: 'Passive welcome toast',
+        dismissCandidates: [],
+      }],
     }),
     runRedeemSteps: () => ({ ok: false, detail: 'rewards-panel-missing' }),
     clickPoint: () => {},
-    logger: { warn() {} },
-    pollIntervalMs: 10,
-    cooldownMs: 5,
-    maxOpenMs: 25_000,
+    logger: { info() {}, warn() {} },
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 1_000,
   });
-
-  // Verify the broker itself returns the popup-action-required detail.
-  const brokerOutcome = await popupBroker.redeem({
+  const noiseRes = await noiseBroker.redeem({
     slotId: 'main',
     platform: 'twitch',
-    login: 'testuser',
-    name: 'TestUser',
-    plan: { type: 'xp', login: 'testuser', cost: 100 },
+    login: 'rodil',
+    plan: { type: 'xp', login: 'rodil', cost: 100 },
   });
-  assert.equal(brokerOutcome.ok, false);
-  assert.equal(brokerOutcome.detail, 'popup-action-required');
-  assert.equal(brokerOutcome.popupType, 'security-challenge');
+  assert.equal(noiseRes.ok, false);
+  assert.equal(noiseRes.detail, 'rewards-panel-missing');
+  noiseBroker.dispose();
 
-  // Now verify the manager's executeRedemption path stores blockingPopup on the watcher
-  // by checking the manager's internal watcherFor state after calling redeemNow.
+  // 5. finalProbe timeout does not crash and safely preserves outcome when no unrecoverable blocker was observed.
+  let finalTimeoutCalls = 0;
+  const finalTimeoutBroker = createRedemptionBroker({
+    openChannelWindow: () => ({ win: { isDestroyed: () => false }, wc: { isDestroyed: () => false } }),
+    destroyChannelWindow: () => {},
+    probeChannelWindow: async () => {
+      finalTimeoutCalls += 1;
+      if (finalTimeoutCalls === 1) {
+        return { loggedIn: true, balance: 500, hasPointsButton: true, clicks: [], blockingPopups: [] };
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      return { loggedIn: true, balance: 500, hasPointsButton: true, clicks: [], blockingPopups: [] };
+    },
+    runRedeemSteps: () => ({ ok: false, detail: 'rewards-panel-missing' }),
+    clickPoint: () => {},
+    logger: { info() {}, warn() {} },
+    pollIntervalMs: 5,
+    readinessTimeoutMs: 30,
+    cooldownMs: 0,
+    maxOpenMs: 50,
+  });
+  const timeoutFinalRes = await finalTimeoutBroker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'rodil',
+    plan: { type: 'xp', login: 'rodil', cost: 100 },
+  });
+  assert.equal(timeoutFinalRes.ok, false);
+  assert.equal(timeoutFinalRes.detail, 'rewards-panel-missing');
+  finalTimeoutBroker.dispose();
+
+  // 6. claimChest() claims a clickable bonus chest immediately without letting popups interfere,
+  //    and dismisses a covering cookie banner when the chest isn't visible yet.
+  const immediateChestClicks = [];
+  const immediateChestBroker = createRedemptionBroker({
+    openChannelWindow: () => ({ win: { isDestroyed: () => false }, wc: { isDestroyed: () => false } }),
+    destroyChannelWindow: () => {},
+    probeChannelWindow: () => ({
+      loggedIn: true,
+      balance: 650,
+      clicks: [{ x: 77, y: 88, reason: 'chest' }],
+      blockingPopups: [{
+        type: 'welcome',
+        safeToDismiss: true,
+        description: 'Unrelated welcome banner',
+        dismissCandidates: [{ x: 1, y: 2 }],
+      }],
+    }),
+    runRedeemSteps: () => ({ ok: true }),
+    clickPoint: (_stream, pt) => immediateChestClicks.push(pt),
+    logger: { info() {}, warn() {} },
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 200,
+  });
+  const chestRes = await immediateChestBroker.claimChest({ slotId: 'main', platform: 'twitch', login: 'rodil' });
+  assert.deepEqual(chestRes, { ok: true, balance: 650 });
+  assert.deepEqual(immediateChestClicks, [{ x: 77, y: 88, reason: 'chest' }], 'clickable chest is claimed immediately without clicking unrelated popup');
+  immediateChestBroker.dispose();
+
+  // When a cookie banner occludes the chest on round 1, claimChest dismisses the banner and claims on round 2.
+  let chestRound = 0;
+  const occludedChestClicks = [];
+  const occludedChestBroker = createRedemptionBroker({
+    openChannelWindow: () => ({ win: { isDestroyed: () => false }, wc: { isDestroyed: () => false } }),
+    destroyChannelWindow: () => {},
+    probeChannelWindow: () => {
+      chestRound += 1;
+      if (chestRound === 1) {
+        return {
+          loggedIn: true,
+          balance: 600,
+          clicks: [],
+          blockingPopups: [{
+            type: 'cookie-consent',
+            safeToDismiss: true,
+            description: 'Cookie banner',
+            dismissCandidates: [{ x: 15, y: 25 }],
+          }],
+        };
+      }
+      return {
+        loggedIn: true,
+        balance: chestRound === 2 ? 600 : 650,
+        clicks: chestRound === 2 ? [{ x: 77, y: 88, reason: 'chest' }] : [],
+        blockingPopups: [],
+      };
+    },
+    runRedeemSteps: () => ({ ok: true }),
+    clickPoint: (_stream, pt) => occludedChestClicks.push(pt),
+    logger: { info() {}, warn() {} },
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 250,
+  });
+  const occludedChestRes = await occludedChestBroker.claimChest({ slotId: 'main', platform: 'twitch', login: 'rodil' });
+  assert.deepEqual(occludedChestRes, { ok: true, balance: 650 });
+  assert.deepEqual(occludedChestClicks, [{ x: 15, y: 25 }, { x: 77, y: 88, reason: 'chest' }]);
+  assert.deepEqual(occludedChestBroker.getPopupStats('main'), {
+    autoDismissed: 1,
+    actionRequired: 0,
+    lastPopupDescription: 'Cookie banner',
+  });
+  occludedChestBroker.dispose();
+});
+
+test('popup-action-required triggers exponential recordFailure backoff (preventing 20s spawn loop) and clears blockingPopup on recovery/reset', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 80_000_000 });
+  const notifications = [];
+  let probeBlocked = true;
+
   const player = {
     twitch: {
       vinculado: true,
@@ -3302,25 +3733,39 @@ test('blockingPopup state flows through manager public state when broker returns
       },
       events: [],
     }),
-    probe: () => ({
-      loggedIn: true,
-      balance: 500,
-      hasPointsButton: true,
-      clicks: [],
-      blockingPopups: [{ type: 'security-challenge', safeToDismiss: false, description: 'Account verification', dismissCandidates: [] }],
-    }),
-    locate: (opts) => {
-      if (opts.mode === 'opener') return { found: false, detail: 'points-button-occluded' };
-      if (opts.mode === 'reward') {
-        if (opts.cost === 100) return { found: false, detail: 'rewards-panel-missing', items: [] };
-        return { found: false, detail: 'insufficient-points', items: [] };
+    probe: () => (probeBlocked
+      ? {
+        loggedIn: true,
+        balance: 500,
+        hasPointsButton: false,
+        clicks: [],
+        blockingPopups: [{
+          type: 'security-challenge',
+          safeToDismiss: false,
+          description: 'Cloudflare Turnstile',
+          dismissCandidates: [],
+        }],
       }
+      : {
+        loggedIn: true,
+        balance: 500,
+        hasPointsButton: true,
+        clicks: [],
+        blockingPopups: [],
+      }),
+    locate: (opts) => {
+      if (probeBlocked) {
+        if (opts.mode === 'opener') return { found: false, detail: 'points-button-missing' };
+        return { found: false, detail: 'rewards-panel-missing', items: [] };
+      }
+      if (opts.mode === 'opener') return { found: true, point: { x: 10, y: 10 }, panelOpen: false };
+      if (opts.mode === 'reward') return { found: true, point: { x: 20, y: 20 }, title: 'PokeIdle XP', items: [] };
       if (opts.mode === 'confirm') return { found: true, point: { x: 30, y: 30 } };
       return { found: true, errorText: null };
     },
   });
 
-  let config = { accounts: { main: { twitch: { enabled: true, mode: 'lite', autoRedeem: true, bonuses: [] } } } };
+  let config = { accounts: { main: { twitch: { enabled: true, mode: 'lite', autoRedeem: true, bonuses: ['xp'] } } } };
   const farm = createStreamFarm({
     BrowserWindow: fake.BrowserWindow,
     WebContentsView: fake.WebContentsView,
@@ -3330,8 +3775,8 @@ test('blockingPopup state flows through manager public state when broker returns
     getConfig: () => config,
     updateConfig: (next) => { config = next; },
     logger: { info() {}, warn() {} },
-    onPopupActionRequired: ({ slotId, platform, popupType, description }) => {
-      notifyFired = { slotId, platform, popupType, description };
+    onPopupActionRequired: (payload) => {
+      notifications.push(payload);
     },
     liteOptions: {
       workerBuilders: TEST_LITE_WORKER_BUILDERS,
@@ -3339,14 +3784,962 @@ test('blockingPopup state flows through manager public state when broker returns
     },
   });
 
-  await settleWithFakeTimers(t, farm.tick());
-  const res = await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'));
-  assert.equal(res.status, 'failed', 'redeem fails with unsafe popup');
-  const twitchState = farm.getPublicState().accounts.main.twitch;
-  assert.equal(twitchState.pending, null, 'no pending redemption with unsafe popup');
-  assert.equal(twitchState.blockingPopup, 'security-challenge', 'blockingPopup surfaced in public state');
-  assert.equal(notifyFired?.popupType, 'security-challenge', 'onPopupActionRequired callback fires');
-  assert.ok(notifyFired?.description?.length > 0, 'description is non-empty');
+  // Tick 1: auto-redeem hits Cloudflare Turnstile -> fails with popup-action-required and sets 5m backoff.
+  await settleWithFakeTimers(t, farm.tick(), 250, 120);
+  const windowsAfterTick1 = fake.windows.filter((w) => w.options.width === 960).length;
+  assert.equal(windowsAfterTick1, 1, 'spawned 1 transient broker window on first attempt');
+
+  let twitchState = farm.getPublicState().accounts.main.twitch;
+  assert.equal(twitchState.pending, null);
+  assert.deepEqual(twitchState.blockingPopup, {
+    type: 'security-challenge',
+    description: 'Cloudflare Turnstile',
+    channel: 'Rodil',
+  });
+  assert.equal(twitchState.lastFailure?.detail, 'popup-action-required');
+  assert.ok(twitchState.blockedUntil > Date.now(), 'recordFailure() sets exponential blockedUntil backoff');
+  assert.equal(farm.getSummaryState().accounts.main.twitch.hasError, true, 'getSummaryState reflects blockingPopup');
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].popupType, 'security-challenge');
+  assert.equal(notifications[0].channel, 'Rodil');
+  assert.ok(farm.getPublicState().log.some((entry) => entry.code === 'popup-action-required'));
+  assert.ok(farm.getPublicState().log.some((entry) => entry.code === 'redeem-failed' && entry.params?.detail === 'popup-action-required'));
+
+  // Tick 2 (20s later): backoff prevents spawning another transient window or spamming notifications!
+  t.mock.timers.tick(20_000);
+  await settleWithFakeTimers(t, farm.tick(), 250, 120);
+  const windowsAfterTick2 = fake.windows.filter((w) => w.options.width === 960).length;
+  assert.equal(windowsAfterTick2, 1, 'backoff stops the 20s infinite Chromium window spawn loop');
+  assert.equal(notifications.length, 1, 'notification not spammed during backoff');
+
+  // Recovery via closeViewer clears blockingPopup AND popup-action-required backoff.
+  farm.openViewer('main', 'twitch');
+  farm.closeViewer({ reload: true });
+  twitchState = farm.getPublicState().accounts.main.twitch;
+  assert.equal(twitchState.blockingPopup, null, 'closeViewer clears blockingPopup');
+  assert.equal(twitchState.blockedUntil, null, 'closeViewer clears popup-action-required backoff');
+
+  // Re-trigger via manual redeemNow, then verify reloadStreams clears blockingPopup.
+  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
+  farm.reloadStreams('main', 'twitch');
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'reloadStreams clears blockingPopup');
+
+  // Re-trigger, then verify setOptions clears blockingPopup.
+  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
+  farm.setOptions('main', 'twitch', { autoRedeem: true });
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'setOptions clears blockingPopup');
+
+  // Re-trigger, then verify pause clears blockingPopup.
+  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
+  farm.pause();
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'pause clears blockingPopup');
+  farm.resume();
+  await settleWithFakeTimers(t, farm.tick(), 250, 120);
+
+  // Re-trigger, then verify stopAll clears blockingPopup.
+  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
+  farm.stopAll();
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'stopAll clears blockingPopup');
+  await settleWithFakeTimers(t, farm.tick(), 250, 120);
+
+  // Re-trigger, then clear blocker and verify clean probe + recordSuccess clear blockingPopup.
+  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
+  probeBlocked = false;
+  const recovered = await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
+  assert.equal(recovered.status, 'sent');
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'clean probe clears blockingPopup');
+  farm.handleGameEvents('main', [{ k: 'twitchBonus', tipo: 'xp', canal: 'Rodil', ate: Date.now() + 3_600_000 }]);
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'recordSuccess keeps blockingPopup cleared');
 
   farm.dispose();
+});
+
+test('main.js formatPopupActionDescription localizes raw popup slugs across all 4 locales without leaking slugs', () => {
+  const mainSource = fs.readFileSync(path.join(REPO_ROOT, 'electron', 'main.js'), 'utf8');
+  const start = mainSource.indexOf('let mainLocaleBundles = null;');
+  const end = mainSource.indexOf('function checkStreamAlertNotifications()', start);
+  assert.ok(start !== -1 && end > start, 'found main.js locale formatting helpers');
+  const helperCode = `${mainSource.slice(start, end)}\n({ resolveMainLocaleCode, formatMainLocale, formatPopupActionDescription });`;
+
+  const runWithLocale = (locale) => vm.runInNewContext(helperCode, {
+    app: { getLocale: () => locale },
+    require: (spec) => require(path.resolve(REPO_ROOT, 'electron', spec)),
+    Object,
+    Set,
+    String,
+  });
+
+  const expectedByLocale = {
+    'en-US': {
+      challenge: 'platform verification challenge detected',
+      fallback: 'a popup or verification challenge requires manual action',
+    },
+    'pt-BR': {
+      challenge: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'pt-BR.json'))['streams.fallbackReason.challenge'],
+      fallback: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'pt-BR.json'))['streams.fail.popup-action-required'],
+    },
+    'es-ES': {
+      challenge: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'es.json'))['streams.fallbackReason.challenge'],
+      fallback: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'es.json'))['streams.fail.popup-action-required'],
+    },
+    'it-IT': {
+      challenge: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'it.json'))['streams.fallbackReason.challenge'],
+      fallback: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'it.json'))['streams.fail.popup-action-required'],
+    },
+  };
+
+  for (const [osLocale, expected] of Object.entries(expectedByLocale)) {
+    const api = runWithLocale(osLocale);
+    assert.equal(api.formatPopupActionDescription('security-challenge', 'security-challenge'), expected.challenge);
+    assert.equal(api.formatPopupActionDescription('security-challenge', ''), expected.challenge);
+    assert.equal(api.formatPopupActionDescription('', 'security-challenge'), expected.challenge);
+    assert.equal(api.formatPopupActionDescription('cookie-consent', 'cookie-consent'), expected.fallback);
+    assert.equal(api.formatPopupActionDescription('welcome', 'popup-action-required'), expected.fallback);
+    assert.equal(api.formatPopupActionDescription('unknown', ''), expected.fallback);
+    assert.equal(api.formatPopupActionDescription('security-challenge', 'Cloudflare Turnstile'), 'Cloudflare Turnstile');
+  }
+});
+
+// ============================================================================
+// 8. Same-Channel Action Coalescing in RedemptionBroker
+// ============================================================================
+
+test('RedemptionBroker coalesces queued chest + redeem and multi-redeem on same (slotId, platform, login) into 1 window with resetChannelState', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 90_000_000 });
+  const openCalls = [];
+  const resetCalls = [];
+  const redeemStreamIds = [];
+  const confirmedTitles = [];
+  let destroyCount = 0;
+
+  const broker = createRedemptionBroker({
+    pollIntervalMs: 10,
+    cooldownMs: 20,
+    maxOpenMs: 10_000,
+    minCoalesceRemainingMs: 1_000,
+    readinessTimeoutMs: 500,
+    logger: { info() {}, warn() {} },
+    openChannelWindow: async (req) => {
+      openCalls.push(req);
+      return {
+        id: openCalls.length,
+        slotId: req.slotId,
+        platform: req.platform,
+        login: req.channel.login,
+        wc: { id: openCalls.length, isDestroyed: () => false },
+      };
+    },
+    probeChannelWindow: async () => ({
+      loggedIn: true,
+      balance: 2000,
+      hasPointsButton: true,
+      clicks: [{ x: 12, y: 34, reason: 'chest' }],
+    }),
+    runRedeemSteps: async (stream, plan, onConfirmClick) => {
+      redeemStreamIds.push({ streamId: stream.id, type: plan.type });
+      const title = `PokeIdle ${plan.type}`;
+      onConfirmClick?.(title);
+      return { ok: true, title };
+    },
+    resetChannelState: async (stream, info) => {
+      resetCalls.push({ streamId: stream.id, ...info });
+    },
+    destroyChannelWindow: async () => {
+      destroyCount += 1;
+    },
+  });
+
+  // 1. Chest + two redemptions queued together on same (main, twitch, alpha) -> 1 single window open!
+  const pChest = broker.claimChest({ slotId: 'main', platform: 'twitch', login: 'Alpha' });
+  const pRedeem1 = broker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'alpha',
+    plan: { type: 'xp', login: 'alpha', cost: 300 },
+    onConfirmClick: (title) => confirmedTitles.push(title),
+  });
+  const pRedeem2 = broker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'alpha',
+    plan: { type: 'shiny', login: 'alpha', cost: 500 },
+    onConfirmClick: (title) => confirmedTitles.push(title),
+  });
+
+  const [rChest, rRedeem1, rRedeem2] = await settleWithFakeTimers(
+    t,
+    Promise.all([pChest, pRedeem1, pRedeem2]),
+    100,
+    80,
+  );
+
+  assert.deepEqual(rChest, { ok: true, balance: 2000 });
+  assert.deepEqual(rRedeem1, { ok: true, title: 'PokeIdle xp' });
+  assert.deepEqual(rRedeem2, { ok: true, title: 'PokeIdle shiny' });
+  assert.equal(openCalls.length, 1, 'all 3 same-channel actions ran in a single transient window');
+  assert.equal(openCalls[0].brokerOnly, true, 'RedemptionBroker passes brokerOnly: true to openChannelWindow');
+  assert.equal(destroyCount, 1);
+  assert.deepEqual(redeemStreamIds, [
+    { streamId: 1, type: 'xp' },
+    { streamId: 1, type: 'shiny' },
+  ]);
+  assert.deepEqual(confirmedTitles, ['PokeIdle xp', 'PokeIdle shiny']);
+  assert.equal(resetCalls.length, 2);
+  assert.equal(resetCalls[0].prevKind, 'chest');
+  assert.equal(resetCalls[0].nextKind, 'redeem');
+  assert.equal(resetCalls[1].prevKind, 'redeem');
+  assert.equal(resetCalls[1].nextKind, 'redeem');
+  assert.equal(broker.isBusy(), false);
+  assert.deepEqual(broker.listWebContents(), []);
+  broker.dispose();
+});
+
+test('RedemptionBroker coalesces late-arriving same-channel actions into active window and never coalesces across slot/platform/login', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 91_000_000 });
+  const opened = [];
+  const openCountBySlot = new Map();
+  const maxOpenBySlot = new Map();
+  const closedAtBySlot = new Map();
+  const openedAtBySlot = new Map();
+  let releaseFirstProbe = null;
+  let firstProbeStarted = false;
+
+  const broker = createRedemptionBroker({
+    pollIntervalMs: 10,
+    cooldownMs: 50,
+    maxOpenMs: 10_000,
+    minCoalesceRemainingMs: 500,
+    readinessTimeoutMs: 500,
+    logger: { info() {}, warn() {} },
+    openChannelWindow: async ({ slotId, platform, channel }) => {
+      const key = `${slotId}:${platform}:${channel.login}`;
+      opened.push(key);
+      const cur = (openCountBySlot.get(slotId) || 0) + 1;
+      openCountBySlot.set(slotId, cur);
+      maxOpenBySlot.set(slotId, Math.max(maxOpenBySlot.get(slotId) || 0, cur));
+      const openList = openedAtBySlot.get(slotId) || [];
+      openList.push(Date.now());
+      openedAtBySlot.set(slotId, openList);
+      return { id: opened.length, slotId, platform, login: channel.login, wc: { isDestroyed: () => false } };
+    },
+    probeChannelWindow: async (stream) => {
+      if (stream.id === 1 && !firstProbeStarted) {
+        firstProbeStarted = true;
+        await new Promise((resolve) => { releaseFirstProbe = resolve; });
+      }
+      return {
+        loggedIn: true,
+        balance: 1000,
+        hasPointsButton: true,
+        clicks: [{ x: 1, y: 2, reason: 'chest' }],
+      };
+    },
+    runRedeemSteps: async (stream, plan) => ({ ok: true, title: `${stream.platform}:${stream.login}:${plan.type}`, streamId: stream.id }),
+    destroyChannelWindow: async (stream) => {
+      openCountBySlot.set(stream.slotId, (openCountBySlot.get(stream.slotId) || 1) - 1);
+      const closeList = closedAtBySlot.get(stream.slotId) || [];
+      closeList.push(Date.now());
+      closedAtBySlot.set(stream.slotId, closeList);
+    },
+  });
+
+  // Start action 1 on main:twitch:alpha and wait until its window is actively open mid-probe.
+  const p1 = broker.claimChest({ slotId: 'main', platform: 'twitch', login: 'alpha' });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(firstProbeStarted, true, 'window 1 is actively open and mid-probe');
+
+  // While window 1 is active:
+  // - Enqueue a DIFFERENT channel (main:twitch:beta)
+  // - Enqueue a DIFFERENT platform (main:kick:alpha)
+  // - Enqueue a DIFFERENT slot (farm-1:twitch:alpha)
+  // - Enqueue a LATE-ARRIVING SAME-CHANNEL redeem (main:twitch:alpha) -> MUST coalesce into active window 1!
+  const pDiffLogin = broker.redeem({ slotId: 'main', platform: 'twitch', login: 'beta', plan: { type: 'xp', login: 'beta', cost: 200 } });
+  const pDiffPlatform = broker.redeem({ slotId: 'main', platform: 'kick', login: 'alpha', plan: { type: 'xp', login: 'alpha', cost: 200 } });
+  const pDiffSlot = broker.redeem({ slotId: 'farm-1', platform: 'twitch', login: 'alpha', plan: { type: 'xp', login: 'alpha', cost: 200 } });
+  const pLateSame = broker.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'xp', login: 'alpha', cost: 200 } });
+
+  releaseFirstProbe();
+
+  const [r1, rDiffLogin, rDiffPlatform, rDiffSlot, rLateSame] = await settleWithFakeTimers(
+    t,
+    Promise.all([p1, pDiffLogin, pDiffPlatform, pDiffSlot, pLateSame]),
+    50,
+    120,
+  );
+
+  assert.equal(r1.ok, true);
+  assert.equal(rLateSame.ok, true);
+  assert.equal(rLateSame.streamId, 1, 'late-arriving same-channel action coalesced into already-open window 1');
+  assert.equal(rDiffLogin.ok, true);
+  assert.notEqual(rDiffLogin.streamId, 1, 'different login did not coalesce into window 1');
+  assert.equal(rDiffPlatform.ok, true);
+  assert.notEqual(rDiffPlatform.streamId, 1, 'different platform did not coalesce into window 1');
+  assert.equal(rDiffSlot.ok, true);
+  assert.notEqual(rDiffSlot.streamId, 1, 'different slot did not coalesce into window 1');
+
+  // main opened exactly 3 distinct windows (twitch:alpha coalesced, twitch:beta, kick:alpha), max 1 at a time.
+  assert.equal(opened.filter((k) => k.startsWith('main:')).length, 3);
+  assert.equal(maxOpenBySlot.get('main'), 1);
+  assert.equal(maxOpenBySlot.get('farm-1'), 1);
+
+  // Per-slot cooldown enforced between distinct window opens on main.
+  const mainOpens = openedAtBySlot.get('main');
+  const mainCloses = closedAtBySlot.get('main');
+  assert.ok(mainOpens[1] - mainCloses[0] >= 50, 'cooldown enforced between window 1 and window 2');
+  assert.ok(mainOpens[2] - mainCloses[1] >= 50, 'cooldown enforced between window 2 and window 3');
+  broker.dispose();
+});
+
+test('RedemptionBroker splits coalesced actions into a second window when remaining maxOpenMs budget is below minCoalesceRemainingMs', async () => {
+  let logicalNow = 1_000_000;
+  let openCount = 0;
+  const streamIds = [];
+
+  const broker = createRedemptionBroker({
+    now: () => logicalNow,
+    pollIntervalMs: 5,
+    cooldownMs: 10,
+    maxOpenMs: 1_000,
+    minCoalesceRemainingMs: 400,
+    readinessTimeoutMs: 500,
+    logger: { info() {}, warn() {} },
+    openChannelWindow: async ({ slotId, platform, channel }) => {
+      openCount += 1;
+      return { id: openCount, slotId, platform, login: channel.login, wc: { isDestroyed: () => false } };
+    },
+    probeChannelWindow: async () => ({
+      loggedIn: true,
+      balance: 1000,
+      hasPointsButton: true,
+      clicks: [],
+    }),
+    runRedeemSteps: async (stream, plan) => {
+      streamIds.push({ streamId: stream.id, type: plan.type });
+      // Action 1 consumes 700ms of the 1_000ms budget -> only 300ms (< 400ms) remains!
+      if (plan.type === 'xp') {
+        logicalNow += 700;
+      } else if (plan.type === 'shiny') {
+        // Action 2 on fresh window #2 consumes only 200ms -> 800ms (>= 400ms) remains for Action 3!
+        logicalNow += 200;
+      }
+      return { ok: true, title: plan.type, streamId: stream.id };
+    },
+    destroyChannelWindow: async () => {},
+  });
+
+  const p1 = broker.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'xp', login: 'alpha', cost: 100 } });
+  const p2 = broker.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'shiny', login: 'alpha', cost: 100 } });
+  const p3 = broker.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'captura', login: 'alpha', cost: 100 } });
+
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(r3.ok, true);
+  assert.equal(openCount, 2, 'budget < minCoalesceRemainingMs closed window 1 and split cleanly into window 2');
+  assert.deepEqual(streamIds, [
+    { streamId: 1, type: 'xp' },
+    { streamId: 2, type: 'shiny' },
+    { streamId: 2, type: 'captura' },
+  ], 'action 3 coalesced into window 2 since 800ms >= 400ms remained');
+  broker.dispose();
+});
+
+test('RedemptionBroker isolates recoverable errors across coalesced actions, recovers from crashed windows, and aborts on unrecoverable blockers', async () => {
+  // Part A: Error isolation on same open window (chest-not-found, reward-not-found, thrown exception -> next action still succeeds in SAME window!)
+  let opensA = 0;
+  const brokerA = createRedemptionBroker({
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 5_000,
+    minCoalesceRemainingMs: 500,
+    readinessTimeoutMs: 500,
+    logger: { info() {}, warn() {} },
+    openChannelWindow: async ({ slotId, platform, channel }) => {
+      opensA += 1;
+      return { id: opensA, slotId, platform, login: channel.login, wc: { isDestroyed: () => false } };
+    },
+    probeChannelWindow: async () => ({
+      loggedIn: true,
+      balance: 1000,
+      hasPointsButton: true,
+      clicks: [],
+    }),
+    runRedeemSteps: async (stream, plan) => {
+      if (plan.type === 'xp') return { ok: false, detail: 'reward-not-found' };
+      if (plan.type === 'captura') throw new Error('transient-ui-error');
+      return { ok: true, title: 'PokeIdle Shiny', streamId: stream.id };
+    },
+    destroyChannelWindow: async () => {},
+  });
+
+  const [resOutOfStock, resThrown, resSucceeded] = await Promise.all([
+    brokerA.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'xp', login: 'alpha', cost: 200 } }),
+    brokerA.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'captura', login: 'alpha', cost: 200 } }),
+    brokerA.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'shiny', login: 'alpha', cost: 200 } }),
+  ]);
+  assert.deepEqual(resOutOfStock, { ok: false, detail: 'reward-not-found' });
+  assert.deepEqual(resThrown, { ok: false, detail: 'transient-ui-error' });
+  assert.deepEqual(resSucceeded, { ok: true, title: 'PokeIdle Shiny', streamId: 1 });
+  assert.equal(opensA, 1, 'all 3 actions ran in 1 window with full error isolation');
+  brokerA.dispose();
+
+  // Part B: Crashed/closed window stops coalescing and lets action 2 open a fresh window cleanly.
+  let opensB = 0;
+  const brokerB = createRedemptionBroker({
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 5_000,
+    minCoalesceRemainingMs: 500,
+    logger: { info() {}, warn() {} },
+    openChannelWindow: async ({ slotId, platform, channel }) => {
+      opensB += 1;
+      const stream = {
+        id: opensB,
+        slotId,
+        platform,
+        login: channel.login,
+        destroyed: false,
+        wc: { isDestroyed: () => stream.destroyed },
+      };
+      return stream;
+    },
+    probeChannelWindow: async () => ({ loggedIn: true, balance: 1000, hasPointsButton: true, clicks: [] }),
+    runRedeemSteps: async (stream, plan) => {
+      if (stream.id === 1) {
+        stream.destroyed = true;
+        return { ok: false, detail: 'stream-closed' };
+      }
+      return { ok: true, title: plan.type, streamId: stream.id };
+    },
+    destroyChannelWindow: async () => {},
+  });
+  const [resCrashed, resFreshWin] = await Promise.all([
+    brokerB.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'xp', login: 'alpha', cost: 200 } }),
+    brokerB.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'shiny', login: 'alpha', cost: 200 } }),
+  ]);
+  assert.deepEqual(resCrashed, { ok: false, detail: 'stream-closed' });
+  assert.deepEqual(resFreshWin, { ok: true, title: 'shiny', streamId: 2 });
+  assert.equal(opensB, 2, 'crashed window closed and action 2 opened a fresh window');
+  brokerB.dispose();
+
+  // Part C: Unrecoverable popup-action-required aborts queued same-channel action without running it,
+  // while a different channel still opens its own window and succeeds.
+  const opensC = [];
+  const redeemCallsC = [];
+  const brokerC = createRedemptionBroker({
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 5_000,
+    minCoalesceRemainingMs: 500,
+    logger: { info() {}, warn() {} },
+    openChannelWindow: async ({ slotId, platform, channel }) => {
+      opensC.push(`${platform}:${channel.login}`);
+      return { id: opensC.length, slotId, platform, login: channel.login, wc: { isDestroyed: () => false } };
+    },
+    probeChannelWindow: async (stream) => {
+      if (stream.login === 'alpha') {
+        return {
+          loggedIn: true,
+          balance: null,
+          hasPointsButton: false,
+          clicks: [],
+          blockingPopups: [{
+            type: 'security-challenge',
+            safeToDismiss: false,
+            description: 'Cloudflare Turnstile',
+            dismissCandidates: [],
+          }],
+        };
+      }
+      return { loggedIn: true, balance: 1000, hasPointsButton: true, clicks: [] };
+    },
+    runRedeemSteps: async (stream, plan) => {
+      redeemCallsC.push(`${stream.login}:${plan.type}`);
+      if (stream.login === 'alpha') return { ok: false, detail: 'points-button-missing' };
+      return { ok: true, title: `PokeIdle ${plan.type}` };
+    },
+    destroyChannelWindow: async () => {},
+  });
+
+  const [rAlpha1, rAlpha2, rBeta] = await Promise.all([
+    brokerC.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'xp', login: 'alpha', cost: 200 } }),
+    brokerC.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'shiny', login: 'alpha', cost: 200 } }),
+    brokerC.redeem({ slotId: 'main', platform: 'twitch', login: 'beta', plan: { type: 'xp', login: 'beta', cost: 200 } }),
+  ]);
+  assert.equal(rAlpha1.ok, false);
+  assert.equal(rAlpha1.detail, 'popup-action-required');
+  assert.equal(rAlpha2.ok, false);
+  assert.equal(rAlpha2.detail, 'popup-action-required');
+  assert.equal(rAlpha2.popupType, 'security-challenge');
+  assert.equal(rAlpha2.popupDescription, 'Cloudflare Turnstile');
+  assert.deepEqual(rBeta, { ok: true, title: 'PokeIdle xp' });
+  assert.deepEqual(opensC, ['twitch:alpha', 'twitch:beta'], 'alpha was not re-opened after popup-action-required');
+  assert.deepEqual(redeemCallsC, ['alpha:xp', 'beta:xp'], 'second alpha redeem never ran after unrecoverable blocker');
+  brokerC.dispose();
+
+  // Part D: Unrecoverable not-logged-in aborts queued same-channel action cleanly in 1 window.
+  let opensD = 0;
+  const redeemCallsD = [];
+  const brokerD = createRedemptionBroker({
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 5_000,
+    minCoalesceRemainingMs: 500,
+    logger: { info() {}, warn() {} },
+    openChannelWindow: async ({ slotId, platform, channel }) => {
+      opensD += 1;
+      return { id: opensD, slotId, platform, login: channel.login, wc: { isDestroyed: () => false } };
+    },
+    probeChannelWindow: async () => ({ loggedIn: true, balance: 1000, hasPointsButton: true, clicks: [] }),
+    runRedeemSteps: async (_stream, plan) => {
+      redeemCallsD.push(plan.type);
+      return { ok: false, detail: 'not-logged-in' };
+    },
+    destroyChannelWindow: async () => {},
+  });
+
+  const [rLogin1, rLogin2] = await Promise.all([
+    brokerD.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'xp', login: 'alpha', cost: 200 } }),
+    brokerD.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'shiny', login: 'alpha', cost: 200 } }),
+  ]);
+  assert.deepEqual(rLogin1, { ok: false, detail: 'not-logged-in' });
+  assert.deepEqual(rLogin2, { ok: false, detail: 'not-logged-in' });
+  assert.equal(opensD, 1);
+  assert.deepEqual(redeemCallsD, ['xp']);
+  brokerD.dispose();
+});
+
+test('RedemptionBroker cancelSlot resolves both active and queued coalesced promises without leaking', async () => {
+  let releaseProbe = null;
+  let destroyed = 0;
+  const broker = createRedemptionBroker({
+    pollIntervalMs: 5,
+    cooldownMs: 0,
+    maxOpenMs: 5_000,
+    minCoalesceRemainingMs: 500,
+    logger: { info() {}, warn() {} },
+    openChannelWindow: async ({ slotId, platform, channel }) => ({
+      slotId,
+      platform,
+      login: channel.login,
+      wc: { isDestroyed: () => false },
+    }),
+    probeChannelWindow: async () => new Promise((resolve) => {
+      releaseProbe = () => resolve({ loggedIn: true, balance: 1000, hasPointsButton: true, clicks: [] });
+    }),
+    runRedeemSteps: async () => ({ ok: true }),
+    destroyChannelWindow: async () => { destroyed += 1; },
+  });
+
+  const p1 = broker.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'xp', login: 'alpha', cost: 200 } });
+  const p2 = broker.redeem({ slotId: 'main', platform: 'twitch', login: 'alpha', plan: { type: 'shiny', login: 'alpha', cost: 200 } });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  broker.cancelSlot('main', 'hibernated');
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.deepEqual(r1, { ok: false, detail: 'hibernated' });
+  assert.deepEqual(r2, { ok: false, detail: 'hibernated' });
+  assert.equal(destroyed, 1);
+  assert.equal(broker.isBusy('main'), false);
+  releaseProbe?.();
+  broker.dispose();
+});
+
+test('createStreamFarm Lite mode coalesces same-channel integrity-gated chest + auto-redeem in the same tick into 1 broker window', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 92_000_000 });
+  let pendingClaimId = 'claim-coalesce-1';
+  const observedProbeAutoplay = [];
+
+  const fake = createHybridFakeElectron({
+    liteSync: () => ({
+      ok: true,
+      loggedIn: true,
+      login: 'viewer_ash',
+      channels: {
+        alpha: {
+          live: true,
+          watching: true,
+          channelId: '111',
+          broadcastId: 'b1',
+          balance: 1500,
+          balanceAt: Date.now(),
+          availableClaimId: pendingClaimId,
+          heartbeats: 2,
+          lastHeartbeatAt: Date.now(),
+        },
+      },
+      events: [],
+    }),
+    liteClaim: () => {
+      pendingClaimId = null;
+      return { ok: false, gated: true, detail: 'integrity-required' };
+    },
+    probe: (opts) => {
+      observedProbeAutoplay.push(opts.autoplay);
+      return {
+        loggedIn: true,
+        balance: 1550,
+        hasPointsButton: true,
+        clicks: [{ x: 10, y: 20, reason: 'chest' }],
+      };
+    },
+    locate: (opts) => {
+      if (opts.mode === 'opener') return { found: true, point: { x: 11, y: 22 }, panelOpen: false };
+      if (opts.mode === 'reward') return { found: true, point: { x: 22, y: 33 }, title: 'PokeIdle +25% XP', items: [] };
+      if (opts.mode === 'confirm') return { found: true, point: { x: 33, y: 44 } };
+      return { found: true, errorText: null };
+    },
+  });
+
+  let config = {
+    accounts: { main: { twitch: { enabled: true, mode: 'lite', autoRedeem: true, bonuses: ['xp'] } } },
+  };
+  const player = sampleTwitchPlayer([{ login: 'alpha', nome: 'Alpha', aoVivo: true, ativo: true }]);
+
+  const farm = createStreamFarm({
+    BrowserWindow: fake.BrowserWindow,
+    WebContentsView: fake.WebContentsView,
+    accountIds: ['main'],
+    prepareSession: (s) => `persist:pokeidle-${s}`,
+    getPlayer: () => player,
+    getConfig: () => config,
+    updateConfig: (next) => { config = next; },
+    logger: { info() {}, warn() {} },
+    liteOptions: {
+      workerBuilders: TEST_LITE_WORKER_BUILDERS,
+      brokerOptions: { pollIntervalMs: 10, cooldownMs: 50, maxOpenMs: 25_000 },
+    },
+  });
+
+  await settleWithFakeTimers(t, farm.tick(), 250, 120);
+
+  const state = farm.getPublicState();
+  const tw = state.accounts.main.twitch;
+  const brokerWindows = fake.windows.filter((w) => w.options.width === 960);
+  assert.equal(brokerWindows.length, 1, 'chest claim and auto-redeem on alpha coalesced into a SINGLE broker window');
+  assert.equal(brokerWindows[0].isDestroyed(), true, 'coalesced broker window destroyed after both actions finished');
+  assert.equal(tw.streams[0].chests, 1, 'chest claim succeeded');
+  assert.equal(tw.totals.chests, 1);
+  assert.equal(tw.pending?.type, 'xp', 'auto-redeem succeeded in the same window');
+  assert.ok(state.log.some((e) => e.code === 'broker-chest'));
+  assert.ok(state.log.some((e) => e.code === 'broker-redeem'));
+  assert.ok(state.log.some((e) => e.code === 'chest'));
+  assert.ok(observedProbeAutoplay.length >= 2);
+  assert.ok(observedProbeAutoplay.every((flag) => flag === false), 'brokerOnly probes disable autoplay');
+  farm.dispose();
+});
+
+// ============================================================================
+// 9. brokerOnly Mode, Per-WebContents HLS Segment Blocking & Window Preferences
+// ============================================================================
+
+function matchesCdpWildcardPattern(url, pattern) {
+  let regex = '^';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '*') regex += '.*';
+    else if (ch === '?') regex += '.';
+    else regex += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  regex += '$';
+  return new RegExp(regex).test(url);
+}
+
+test('brokerOnly mode blocks only verified HLS media segments per-webContents (including Web Workers), disables autoplay, uses hidden paintWhenInitiallyHidden non-offscreen window, and leaves non-broker windows & Kasada/GQL/Kick/manifests untouched', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 93_000_000 });
+
+  // 1. Verify exact CDP URL pattern matching against live Twitch & Kick URLs.
+  const mustBlockMediaUrls = [
+    'https://f3c469a86b72.j.cloudfront.hls.ttvnw.net/v1/segment/CpsF12345.ts',
+    'https://video-edge-abc.sao01.abs.hls.ttvnw.net/v1/segment/chunk.m4s?sig=1',
+    'https://video-edge-abc.sao01.abs.hls.ttvnw.net/v1/segment/video.cmfv',
+    'https://video-edge-abc.sao01.abs.hls.ttvnw.net/v1/segment/audio.cmfa',
+    'https://7a85f4.rufio.hls.live-video.net/v1/segment/seg123.ts',
+    'https://fa723fc1b171.9d777d9c8578.j.cloudfront.hls.live-video.net/v1/segment/seg.ts?tok=1',
+    'https://abc.hls.live-video.net/v1/segment/chunk.m4s',
+    'https://abc.hls.live-video.net/v1/segment/video.cmfv',
+    'https://abc.hls.live-video.net/v1/segment/audio.cmfa',
+  ];
+  for (const url of mustBlockMediaUrls) {
+    assert.equal(
+      BROKER_BLOCKED_MEDIA_URLS.some((p) => matchesCdpWildcardPattern(url, p)),
+      true,
+      `expected brokerOnly media pattern to block ${url}`,
+    );
+    assert.equal(
+      STREAM_BLOCKED_URLS.some((p) => matchesCdpWildcardPattern(url, p)),
+      false,
+      `Browser-mode STREAM_BLOCKED_URLS must NOT block media segment ${url}`,
+    );
+  }
+
+  const mustAllowUrls = [
+    // Kasada / integrity
+    'https://k.twitchcdn.net/149e9513-01fa-4fb0-aad4-566afd725d1b/2d206a39-8ed7-437e-a3be-862e0f06eea3/ips.js',
+    'https://gql.twitch.tv/integrity',
+    'https://kick.com/149e9513-01fa-4fb0-aad4-566afd725d1b/2d206a39-8ed7-437e-a3be-862e0f06eea3/fp',
+    'https://kick.com/149e9513-01fa-4fb0-aad4-566afd725d1b/2d206a39-8ed7-437e-a3be-862e0f06eea3/tl',
+    // Twitch GQL / Hermes / static assets
+    'https://gql.twitch.tv/gql',
+    'https://static.twitchcdn.net/assets/core-abc123.js',
+    'https://static.twitchcdn.net/assets/styles.css',
+    // Kick REST API / WS / static assets
+    'https://kick.com/api/v2/channels/rodil/rewards/123/redeem',
+    'https://kick.com/api/v2/channels/rodil/points',
+    'https://websockets.kick.com/viewer/v1/token',
+    'https://kick.com/_next/static/chunks/app.js',
+    // HLS manifests (.m3u8) on both platforms
+    'https://usher.ttvnw.net/api/v2/channel/hls/alpha.m3u8?sig=1',
+    'https://abc.playlist.ttvnw.net/v1/playlist/160p30.m3u8',
+    'https://fa723fc1b171.us-west-2.playback.live-video.net/api/video/v1/us-west-2.123.channel.m3u8',
+    'https://abc.playlist.live-video.net/v1/playlist/160p.m3u8',
+  ];
+  const combinedBrokerPatterns = [...STREAM_BLOCKED_URLS, ...BROKER_BLOCKED_MEDIA_URLS];
+  for (const url of mustAllowUrls) {
+    assert.equal(
+      combinedBrokerPatterns.some((p) => matchesCdpWildcardPattern(url, p)),
+      false,
+      `brokerOnly patterns must NEVER block ${url}`,
+    );
+  }
+
+  // 2. End-to-end session isolation: same slot 'main' (shared partition persist:pokeidle-main)
+  //    runs Lite Twitch (opens brokerOnly window), Browser Kick (non-broker window), and openViewer.
+  const autoplayByUrl = new Map();
+  let workerEventDispatched = false;
+  let kickVideoTime = 0;
+
+  const fake = createHybridFakeElectron({
+    liteSync: () => ({
+      ok: true,
+      loggedIn: true,
+      login: 'viewer_ash',
+      channels: {
+        alpha: {
+          live: true,
+          watching: true,
+          channelId: '111',
+          broadcastId: 'b1',
+          balance: 1500,
+          balanceAt: Date.now(),
+          heartbeats: 2,
+          lastHeartbeatAt: Date.now(),
+        },
+      },
+      events: [],
+    }),
+    probe: async (opts, wc) => {
+      const url = wc.urls.at(-1) || '';
+      autoplayByUrl.set(url, opts.autoplay);
+      if (url.includes('twitch.tv/alpha') && !workerEventDispatched) {
+        workerEventDispatched = true;
+        // Simulate Twitch's dedicated HLS Web Worker attaching while broker window is open.
+        wc.handlers['dom-ready']?.();
+        await wc.debuggerListeners.message?.({}, 'Target.attachedToTarget', {
+          sessionId: 'hls-worker-sid-1',
+          targetInfo: { type: 'worker', url: 'blob:https://www.twitch.tv/hls-worker' },
+          waitingForDebugger: true,
+        });
+      }
+      if (url.includes('kick.com')) {
+        kickVideoTime += 20;
+        return {
+          video: { width: 284, height: 160, paused: false, currentTime: kickVideoTime, readyState: 4 },
+          loggedIn: true,
+          balance: 500,
+          clicks: [],
+        };
+      }
+      return { loggedIn: true, balance: 1500, hasPointsButton: true, clicks: [] };
+    },
+    locate: (opts) => {
+      if (opts.mode === 'opener') return { found: true, point: { x: 10, y: 10 }, panelOpen: false };
+      if (opts.mode === 'reward') return { found: true, point: { x: 20, y: 20 }, title: 'PokeIdle XP', items: [] };
+      if (opts.mode === 'confirm') return { found: true, point: { x: 30, y: 30 } };
+      return { found: true, errorText: null };
+    },
+  });
+
+  let config = {
+    accounts: {
+      main: {
+        twitch: { enabled: true, mode: 'lite', autoRedeem: false },
+        kick: { enabled: true, mode: 'browser', autoRedeem: false },
+      },
+    },
+  };
+  const player = {
+    twitch: {
+      vinculado: true,
+      login: 'viewer_ash',
+      pct: 25,
+      minutos: 60,
+      recompensas: [{ tipo: 'xp', custo: 1000 }],
+      bonus: { xp: 0 },
+      oficiais: [{ login: 'alpha', nome: 'Alpha', aoVivo: true, ativo: true, espectadores: 100 }],
+    },
+    kick: {
+      vinculado: true,
+      login: 'viewer_kick',
+      pct: 15,
+      minutos: 60,
+      recompensas: [{ tipo: 'xp', custo: 200 }],
+      bonus: { xp: 0 },
+      oficiais: [{ slug: 'kick_live', nome: 'KickLive', aoVivo: true, ativo: true, espectadores: 80 }],
+    },
+  };
+
+  const farm = createStreamFarm({
+    BrowserWindow: fake.BrowserWindow,
+    WebContentsView: fake.WebContentsView,
+    accountIds: ['main'],
+    prepareSession: (s) => `persist:pokeidle-${s}`,
+    getPlayer: () => player,
+    getConfig: () => config,
+    updateConfig: (next) => { config = next; },
+    logger: { info() {}, warn() {} },
+    liteOptions: {
+      workerBuilders: TEST_LITE_WORKER_BUILDERS,
+      brokerOptions: { pollIntervalMs: 10, cooldownMs: 5, maxOpenMs: 25_000 },
+    },
+  });
+
+  await settleWithFakeTimers(t, farm.tick(), 100, 60);
+  farm.openViewer('main', 'twitch');
+  const redeemRes = await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 100);
+  assert.deepEqual(redeemRes, { status: 'sent' });
+
+  const brokerWin = fake.windows.find((w) => w.webContents.urls.includes('https://www.twitch.tv/alpha'));
+  const browserKickWin = fake.windows.find((w) => w.webContents.urls.includes('https://kick.com/kick_live'));
+  const originHostWin = fake.windows.find((w) => w.options.width === 64);
+  const viewerObj = farm.getViewer();
+
+  assert.ok(brokerWin, 'brokerOnly window was created for Twitch redemption');
+  assert.ok(browserKickWin, 'Browser-mode window was created for Kick in the same slot');
+  assert.ok(originHostWin, 'OriginHost window exists in the same slot');
+  assert.ok(viewerObj, 'openViewer exists in the same slot');
+
+  // Broker window preferences & lifecycle:
+  assert.equal(brokerWin.options.show, false);
+  assert.equal(brokerWin.options.skipTaskbar, true);
+  assert.equal(brokerWin.options.paintWhenInitiallyHidden, true);
+  assert.equal(brokerWin.options.webPreferences.partition, 'persist:pokeidle-main');
+  assert.equal(brokerWin.options.webPreferences.offscreen, false);
+  assert.equal(brokerWin.options.webPreferences.backgroundThrottling, false);
+  assert.equal(brokerWin.options.webPreferences.autoplayPolicy, 'document-user-activation-required');
+  assert.equal(brokerWin.options.webPreferences.sandbox, true);
+  assert.equal(brokerWin.options.webPreferences.contextIsolation, true);
+  assert.equal(brokerWin.options.webPreferences.nodeIntegration, false);
+  assert.equal(brokerWin.webContents.muted, true);
+  assert.equal(brokerWin.webContents.setFrameRateCalls, 0, 'OSR-only setFrameRate not called when offscreen: false');
+  assert.equal(brokerWin.webContents.localStorageWrites.length, 0, 'brokerOnly skips video-quality localStorage write');
+  assert.equal(autoplayByUrl.get('https://www.twitch.tv/alpha'), false, 'brokerOnly probe passes autoplay: false');
+  assert.equal(brokerWin.isDestroyed(), true);
+  assert.equal(brokerWin.webContents.debugger.attached, false, 'debugger detached cleanly on close');
+
+  // Broker CDP commands: auto-attach enabled, main + worker targets block HLS segments, NO Fetch.enable.
+  const brokerAutoAttach = brokerWin.webContents.debuggerCommands.find((c) => c.method === 'Target.setAutoAttach');
+  assert.deepEqual(brokerAutoAttach?.params, {
+    autoAttach: true,
+    waitForDebuggerOnStart: false,
+    flatten: true,
+  });
+  const brokerMainBlock = brokerWin.webContents.debuggerCommands.find(
+    (c) => c.method === 'Network.setBlockedURLs' && !c.sessionId,
+  );
+  assert.deepEqual(brokerMainBlock?.params?.urls, [...STREAM_BLOCKED_URLS, ...BROKER_BLOCKED_MEDIA_URLS]);
+  const brokerWorkerBlock = brokerWin.webContents.debuggerCommands.find(
+    (c) => c.method === 'Network.setBlockedURLs' && c.sessionId === 'hls-worker-sid-1',
+  );
+  assert.deepEqual(brokerWorkerBlock?.params?.urls, [...STREAM_BLOCKED_URLS, ...BROKER_BLOCKED_MEDIA_URLS]);
+  assert.equal(
+    brokerWin.webContents.debuggerCommands.some(
+      (c) => c.method === 'Runtime.runIfWaitingForDebugger' && c.sessionId === 'hls-worker-sid-1',
+    ),
+    true,
+    'resumes worker if waitingForDebugger was set',
+  );
+  assert.equal(
+    brokerWin.webContents.debuggerCommands.some((c) => c.method === 'Fetch.enable'),
+    false,
+    'brokerOnly leaves .m3u8 manifests untouched without Fetch.enable',
+  );
+
+  // Browser-mode window in the SAME slot partition is 100% unaffected!
+  assert.equal(browserKickWin.options.webPreferences.partition, 'persist:pokeidle-main');
+  assert.equal(browserKickWin.options.webPreferences.offscreen, true);
+  assert.equal(browserKickWin.options.webPreferences.autoplayPolicy, 'no-user-gesture-required');
+  assert.equal(browserKickWin.webContents.fps, 1);
+  assert.equal(autoplayByUrl.get('https://kick.com/kick_live'), true, 'Browser-mode stream keeps autoplay: true');
+  const browserBlock = browserKickWin.webContents.debuggerCommands.find((c) => c.method === 'Network.setBlockedURLs');
+  assert.deepEqual(browserBlock?.params?.urls, [...STREAM_BLOCKED_URLS], 'Browser-mode never blocks HLS media segments');
+  assert.equal(
+    browserKickWin.webContents.debuggerCommands.some((c) => c.method === 'Target.setAutoAttach'),
+    false,
+  );
+  assert.equal(
+    browserKickWin.webContents.debuggerCommands.some((c) => c.method === 'Fetch.enable'),
+    true,
+    'Browser-mode keeps 160p Fetch.enable quality guard',
+  );
+
+  // openViewer in the SAME slot partition has no debugger/blocking attached!
+  assert.equal(viewerObj.view.options.webPreferences.partition, 'persist:pokeidle-main');
+  assert.equal(viewerObj.view.webContents.debugger.attached, false);
+  assert.equal(viewerObj.view.webContents.debuggerCommands.length, 0);
+
+  farm.dispose();
+
+  // 3. Broker window preferences remain configurable via liteOptions.brokerWindowOptions.
+  const fake2 = createHybridFakeElectron({
+    liteSync: () => ({
+      ok: true,
+      loggedIn: true,
+      login: 'viewer_ash',
+      channels: {
+        alpha: { live: true, watching: true, channelId: '111', balance: 1500, balanceAt: Date.now(), heartbeats: 2 },
+      },
+      events: [],
+    }),
+    probe: () => ({ loggedIn: true, balance: 1500, hasPointsButton: true, clicks: [] }),
+    locate: (opts) => {
+      if (opts.mode === 'opener') return { found: true, point: { x: 10, y: 10 }, panelOpen: false };
+      if (opts.mode === 'reward') return { found: true, point: { x: 20, y: 20 }, title: 'PokeIdle XP', items: [] };
+      if (opts.mode === 'confirm') return { found: true, point: { x: 30, y: 30 } };
+      return { found: true, errorText: null };
+    },
+  });
+  let config2 = { accounts: { main: { twitch: { enabled: true, mode: 'lite', autoRedeem: false } } } };
+  const farm2 = createStreamFarm({
+    BrowserWindow: fake2.BrowserWindow,
+    WebContentsView: fake2.WebContentsView,
+    accountIds: ['main'],
+    prepareSession: (s) => `persist:pokeidle-${s}`,
+    getPlayer: () => player,
+    getConfig: () => config2,
+    updateConfig: (next) => { config2 = next; },
+    logger: { info() {}, warn() {} },
+    liteOptions: {
+      workerBuilders: TEST_LITE_WORKER_BUILDERS,
+      brokerOptions: { pollIntervalMs: 10, cooldownMs: 5, maxOpenMs: 25_000 },
+      brokerWindowOptions: { offscreen: true, paintWhenInitiallyHidden: false, focusable: false },
+    },
+  });
+  await settleWithFakeTimers(t, farm2.tick(), 100, 60);
+  const res2 = await settleWithFakeTimers(t, farm2.redeemNow('main', 'twitch', 'xp'), 250, 100);
+  assert.deepEqual(res2, { status: 'sent' });
+  const customBrokerWin = fake2.windows.find((w) => w.webContents.urls.includes('https://www.twitch.tv/alpha'));
+  assert.equal(customBrokerWin.options.webPreferences.offscreen, true);
+  assert.equal(customBrokerWin.options.paintWhenInitiallyHidden, false);
+  assert.equal(customBrokerWin.options.focusable, false);
+  assert.equal(customBrokerWin.options.webPreferences.autoplayPolicy, 'document-user-activation-required');
+  assert.equal(customBrokerWin.webContents.fps, 15);
+  farm2.dispose();
 });

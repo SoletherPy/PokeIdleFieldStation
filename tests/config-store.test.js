@@ -356,3 +356,31 @@ test('createConfigStore backs up corrupt JSON files and performs atomic saves', 
     assert.equal(persisted.minimizeToTray, true);
   });
 });
+
+test('notifications.popupBlocker defaults to true, rejects non-booleans, respects explicit false, and resets to true', () => {
+  assert.equal(defaultClientConfig().notifications.popupBlocker, true);
+  assert.equal(normalizeClientConfig({}).notifications.popupBlocker, true);
+  assert.equal(normalizeClientConfig({ notifications: {} }).notifications.popupBlocker, true);
+  assert.equal(normalizeClientConfig({ notifications: { popupBlocker: false } }).notifications.popupBlocker, false);
+  assert.equal(normalizeClientConfig({ notifications: { popupBlocker: true } }).notifications.popupBlocker, true);
+  assert.equal(normalizeClientConfig({ notifications: { popupBlocker: 'false' } }).notifications.popupBlocker, true);
+  assert.equal(normalizeClientConfig({ notifications: { popupBlocker: 0 } }).notifications.popupBlocker, true);
+  assert.equal(normalizeClientConfig({ notifications: { popupBlocker: null } }).notifications.popupBlocker, true);
+
+  withTempDir((dir) => {
+    const store = createConfigStore(dir);
+    assert.equal(store.get().notifications.popupBlocker, true);
+
+    const disabled = store.update({ notifications: { enabled: true, popupBlocker: false } });
+    assert.equal(disabled.notifications.enabled, true);
+    assert.equal(disabled.notifications.popupBlocker, false);
+
+    // Reload from disk preserves explicit false
+    const reloaded = createConfigStore(dir);
+    assert.equal(reloaded.get().notifications.popupBlocker, false);
+
+    // Reset restores default true
+    const reset = reloaded.reset();
+    assert.equal(reset.notifications.popupBlocker, true);
+  });
+});

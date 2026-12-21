@@ -52,8 +52,10 @@ function streamPageProbe(options) {
     const hit = document.elementFromPoint(x, y);
     return Boolean(hit && (hit === el || (typeof el.contains === 'function' && el.contains(hit))));
   };
+  const isDisabled = (el) => Boolean(
+    el && (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')),
+  );
   const pointOf = (el, reason) => {
-    el.scrollIntoView({ block: 'center', inline: 'center' });
     const rect = el.getBoundingClientRect();
     if (!(rect.width > 0 && rect.height > 0)) return null;
     const x = Math.round(rect.left + rect.width / 2);
@@ -61,10 +63,10 @@ function streamPageProbe(options) {
     if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
       if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return null;
     }
-    return { x, y, reason };
+    return reason !== undefined ? { x, y, reason } : { x, y };
   };
   const addClick = (el, reason) => {
-    if (!isShown(el) || result.clicks.some((click) => click.reason === reason)) return;
+    if (!isShown(el) || isDisabled(el) || result.clicks.some((click) => click.reason === reason)) return;
     const point = pointOf(el, reason);
     if (point && isHitAt(el, point.x, point.y)) result.clicks.push(point);
   };
@@ -75,62 +77,160 @@ function streamPageProbe(options) {
   const classifyPopups = () => {
     const popups = [];
     const seenRoots = new Set();
+    const acceptedRoots = [];
+
+    const rewardsUiSelector = [
+      '#rewards-panel',
+      '.reward-center__content',
+      '[data-test-selector="reward-center-content"]',
+      '[aria-labelledby="channel-points-reward-center-header"]',
+      '[data-testid="channel-points-button"]',
+      '[data-test-selector="community-points-summary"]',
+      '.community-points-summary',
+    ].join(', ');
+    const involvesRewardsUi = (el) => {
+      if (!el) return false;
+      if (el.id === 'rewards-panel') return true;
+      if (typeof el.matches === 'function' && el.matches(rewardsUiSelector)) return true;
+      if (typeof el.closest === 'function' && el.closest(rewardsUiSelector)) return true;
+      if (typeof el.querySelector === 'function' && el.querySelector(rewardsUiSelector)) return true;
+      return false;
+    };
+
+    const matureGateSelector = [
+      '[data-a-target="mature-content-gate"]',
+      '[data-a-target="player-content-gate"]',
+      '[data-a-target="content-classification-gate-overlay-start-watching-button"]',
+      '[data-a-target="player-overlay-mature-accept"]',
+      '[data-testid*="age-gate" i]',
+    ].join(', ');
+    const isMatureGate = (el) => Boolean(
+      el && (
+        (typeof el.matches === 'function' && el.matches(matureGateSelector)) ||
+        (typeof el.closest === 'function' && el.closest(matureGateSelector)) ||
+        (typeof el.querySelector === 'function' && el.querySelector(matureGateSelector))
+      ),
+    );
+
+    const captchaIframeSelector = [
+      'iframe[src*="challenges.cloudflare.com"]',
+      'iframe[src*="hcaptcha.com"]',
+      'iframe[src*="recaptcha"]',
+      'iframe[src*="arkoselabs.com"]',
+      'iframe[src*="funcaptcha"]',
+      'iframe[title*="hcaptcha" i]',
+      'iframe[title*="recaptcha" i]',
+      'iframe[title*="cloudflare" i]',
+    ].join(', ');
+    const authInputSelector = [
+      'input[type="password"]',
+      'input[type="tel"][inputmode="numeric"]',
+      'input[autocomplete="one-time-code"]',
+    ].join(', ');
+
+    const isVisibleBox = (el) => {
+      if (!isShown(el)) return false;
+      if (typeof el.getBoundingClientRect === 'function') {
+        const rect = el.getBoundingClientRect();
+        if (!(rect.width > 0 && rect.height > 0)) return false;
+      }
+      return true;
+    };
 
     const addPopup = (el, type, safeToDismiss, description) => {
-      if (!el || seenRoots.has(el)) return;
+      if (!el || seenRoots.has(el)) return null;
       seenRoots.add(el);
-      if (!isShown(el)) return;
-      // Skip if it IS the rewards panel or a known rewards-panel child.
-      if (typeof el.closest === 'function') {
-        const rewardsRoot = el.closest(
-          '#rewards-panel, .reward-center__content, [data-test-selector="reward-center-content"], [aria-labelledby="channel-points-reward-center-header"]',
-        );
-        if (rewardsRoot && rewardsRoot !== el) return;
+      if (!isVisibleBox(el)) return null;
+      // Skip anything inside or wrapping the channel-points / rewards UI.
+      if (involvesRewardsUi(el)) return null;
+      // Mature-content / age gates remain auto-clickable via clickGates(), never blockers.
+      if (isMatureGate(el)) return null;
+      // Do not classify Twitch's login modal as a dismissible consent/welcome popup.
+      if (type !== 'security-challenge' && el.getAttribute?.('aria-labelledby') === 'modal-root-header') {
+        return null;
       }
-      if (el.id === 'rewards-panel') return;
-      if (el.getAttribute?.('aria-labelledby') === 'modal-root-header') return;
+      // Avoid recording duplicate entries for nested containers of an already-accepted popup.
+      if (acceptedRoots.some((root) => (
+        root === el ||
+        (typeof root.contains === 'function' && root.contains(el)) ||
+        (typeof el.contains === 'function' && el.contains(root))
+      ))) {
+        return null;
+      }
 
-      // Security / verification overlays are NEVER auto-dismissed.
-      const hasPasswordInput = typeof el.querySelector === 'function'
-        && el.querySelector('input[type="password"], input[type="tel"][inputmode="numeric"]');
-      const hasSecurityText = /security|verification|verify your|two.factor|2fa|authenticat/i.test(
-        textOf(el).slice(0, 200),
-      );
-      const unsafe = hasPasswordInput || hasSecurityText;
-      if (unsafe) safeToDismiss = false;
+      // Security challenges are never auto-dismissed. Cookie-consent banners must stay
+      // safeToDismiss=true even when GDPR text mentions "security" or "authentication".
+      let effectiveType = type;
+      let effectiveSafe = Boolean(safeToDismiss);
+      if (effectiveType === 'security-challenge') {
+        effectiveSafe = false;
+      } else if (typeof el.querySelector === 'function') {
+        const hasAuthInput = Boolean(el.querySelector(authInputSelector));
+        const hasVisibleCaptcha = Array.from(el.querySelectorAll(captchaIframeSelector)).some(isVisibleBox);
+        if (hasAuthInput || hasVisibleCaptcha) {
+          effectiveType = 'security-challenge';
+          effectiveSafe = false;
+        }
+      }
 
       const dismissCandidates = [];
-      if (typeof el.querySelectorAll === 'function') {
+      if (effectiveSafe && typeof el.querySelectorAll === 'function') {
         const dismissPatterns = [
           /^reject\s*all$/i, /^decline\s*all$/i, /^reject$/i, /^decline$/i,
           /^not\s*now$/i, /^maybe\s*later$/i, /^no\s*thanks$/i, /^dismiss$/i,
           /^got\s*it$/i, /^close$/i, /^skip$/i, /^continue\s*without$/i,
-          /^rejeitar\s*tudo$/i, /^recusar\s*tudo$/i, /^recusar$/i, /^rechazar$/i,
+          /^rejeitar\s*tudo$/i, /^recusar\s*tudo$/i, /^recusar$/i,
+          /^rechazar\s*todo$/i, /^rechazar$/i,
           /^rifiuta\s*tutto$/i, /^tout\s*refuser$/i, /^alle\s*ablehnen$/i,
           /^agora\s*n[aã]o$/i, /^talvez\s*depois$/i, /^ahora\s*no$/i,
           /^pas\s*maintenant$/i, /^sp[aä]ter$/i, /^non\s*ora$/i,
           /^entendi$/i, /^entendido$/i,
         ];
-        for (const btn of el.querySelectorAll('button, [role="button"], a')) {
-          if (!isShown(btn)) continue;
+        for (const btn of el.querySelectorAll('button, [role="button"]')) {
+          if (String(btn.tagName || '').toUpperCase() === 'A') continue;
+          if (!isShown(btn) || isDisabled(btn)) continue;
           const txt = textOf(btn) || labelOf(btn);
           if (dismissPatterns.some((p) => p.test(txt))) {
             const pt = pointOf(btn);
-            if (pt) dismissCandidates.push(pt);
+            if (pt && isHitAt(btn, pt.x, pt.y)) dismissCandidates.push(pt);
           }
         }
       }
 
-      popups.push({
-        type,
-        safeToDismiss: Boolean(safeToDismiss),
-        description: description.slice(0, 120),
+      const entry = {
+        type: effectiveType,
+        safeToDismiss: effectiveSafe,
+        description: String(description || '').slice(0, 120),
         dismissCandidates,
-      });
+      };
+      acceptedRoots.push(el);
+      popups.push(entry);
+      return entry;
+    };
+
+    const scanPopupGroup = (selectors, type, safeToDismiss, getDescription) => {
+      let accepted = false;
+      for (const sel of selectors) {
+        let matches;
+        try {
+          matches = document.querySelectorAll(sel);
+        } catch {
+          continue;
+        }
+        for (const el of matches) {
+          const entry = addPopup(el, type, safeToDismiss, getDescription(el));
+          if (entry && (!safeToDismiss || entry.dismissCandidates.length > 0)) {
+            accepted = true;
+          }
+        }
+        if (accepted) break;
+      }
     };
 
     // 1. Cookie / privacy consent banners.
     const consentSelectors = [
+      '#onetrust-pc-sdk',
+      '#onetrust-banner-sdk',
       '[id*="onetrust" i]',
       '[id*="cookie-consent" i]',
       '[id*="cookie-banner" i]',
@@ -146,29 +246,26 @@ function streamPageProbe(options) {
       '[data-testid*="cookie" i]',
       '[data-testid*="consent" i]',
       '[data-a-target*="consent" i]',
-      '[role="dialog"][class*="consent" i]',
-      // Twitch-specific consent containers
       '[data-a-target="consent-modal"]',
       '[data-a-target="cookie-preferences"]',
-      // Generic cookie accept/reject banners
-      '[class*="Cookie" i]',
+      '[role="dialog"][class*="consent" i]',
       '[class*="cookie" i][class*="banner" i]',
-      '[class*="Cookie" i][class* "Banner" i]',
     ];
-    for (const sel of consentSelectors) {
-      try {
-        const el = document.querySelector(sel);
-        if (el) {
-          addPopup(el, 'cookie-consent', true, 'Cookie / privacy consent banner');
-          break;
-        }
-      } catch {}
-    }
+    scanPopupGroup(consentSelectors, 'cookie-consent', true, () => 'Cookie / privacy consent banner');
 
-    // 2. Security / verification challenges (safeToDismiss = false).
+    // 2. Genuine unrecoverable security / CAPTCHA / 2FA challenges (safeToDismiss = false).
     const challengeSelectors = [
-      '[id*="challenge" i]',
-      '[id*="verify" i]',
+      'iframe[src*="challenges.cloudflare.com"]',
+      'iframe[src*="hcaptcha.com"]',
+      'iframe[src*="recaptcha"]',
+      'iframe[src*="arkoselabs.com"]',
+      'iframe[src*="funcaptcha"]',
+      'iframe[title*="hcaptcha" i]',
+      'iframe[title*="recaptcha" i]',
+      'iframe[title*="cloudflare" i]',
+      '.cf-turnstile',
+      '.h-captcha',
+      '.g-recaptcha',
       '[id*="security-check" i]',
       '[id*="captcha" i]',
       '[id*="authy" i]',
@@ -179,35 +276,17 @@ function streamPageProbe(options) {
       '[class*="verify-identity" i]',
       '[class*="account-security" i]',
       '[class*="login-verification" i]',
-      // Twitch-specific: account security verification
       '[data-a-target*="security-check" i]',
-      '[data-a-target*="verification" i]',
-      // Twitch: parent PIN / mature content gate
-      '[data-a-target="mature-content-gate"]',
-      '[data-a-target="player-content-gate"]',
-      // Twitch: login / auth challenges
-      'iframe[src*="challenges.cloudflare.com"]',
-      'iframe[src*="captcha"]',
-      'iframe[src*="verify"]',
-      'iframe[src*="auth"]',
-      // Kick: security / age gate
-      '[data-testid*="age-gate" i]',
-      '[data-testid*="age-gate-modal" i]',
     ];
-    for (const sel of challengeSelectors) {
-      try {
-        const el = document.querySelector(sel);
-        if (el) {
-          const desc = textOf(el).slice(0, 80) || 'Security verification challenge';
-          addPopup(el, 'security-challenge', false, desc);
-          break;
-        }
-      } catch {}
-    }
+    scanPopupGroup(
+      challengeSelectors,
+      'security-challenge',
+      false,
+      (el) => textOf(el).slice(0, 80) || labelOf(el).slice(0, 80) || 'Security verification challenge',
+    );
 
     // 3. Welcome / onboarding / first-time popups.
     const welcomeSelectors = [
-      '[id*="welcome" i]',
       '[id*="onboarding" i]',
       '[id*="first-time" i]',
       '[id*="ftue" i]',
@@ -215,44 +294,28 @@ function streamPageProbe(options) {
       '[class*="onboarding-modal" i]',
       '[class*="first-time" i]',
       '[class*="welcome" i][class*="modal" i]',
-      // Twitch first-time reward center popup
       '[data-a-target="reward-center-onboarding"]',
       '[class*="ftue" i]',
-      // Kick welcome / chest / onboarding popups
-      '[data-testid*="welcome" i]',
+      '[data-testid*="welcome-modal" i]',
       '[data-testid*="onboarding" i]',
-      '[data-testid*="chest" i]',
       '[data-testid*="daily-bonus" i]',
       '[data-testid*="daily-reward" i]',
       '[class*="welcome-back" i]',
       '[class*="daily-bonus" i]',
-      '[class*="chest-modal" i]',
-      '[class*="reward-overlay" i]',
-      // Generic full-screen overlay patterns
-      '[class*="fullscreen-overlay" i]',
-      '[class*="page-overlay" i]',
     ];
-    for (const sel of welcomeSelectors) {
-      try {
-        const el = document.querySelector(sel);
-        if (el) {
-          addPopup(el, 'welcome', true, 'Welcome / onboarding popup');
-          break;
-        }
-      } catch {}
-    }
+    scanPopupGroup(welcomeSelectors, 'welcome', true, () => 'Welcome / onboarding popup');
 
-    // Unknown dialogs are not blockers: chat, navigation and platform overlays are common.
-    // Only classify a generic dialog when it clearly represents a security challenge.
+    // Only classify a generic dialog when it clearly represents a visible login, 2FA, or CAPTCHA blocker.
     try {
+      const challengeTextPattern = /\b(two[- ]factor|2fa|captcha|one[- ]time code|verification code|security check|verify your (identity|account|email|phone)|confirm it'?s you|log in to continue|sign in to continue)\b/i;
       const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]'))
-        .filter((el) => isShown(el));
+        .filter((el) => isVisibleBox(el));
       for (const dialog of dialogs) {
-        const hasPasswordInput = typeof dialog.querySelector === 'function'
-          && dialog.querySelector('input[type="password"], input[type="tel"][inputmode="numeric"]');
+        const hasAuthInput = typeof dialog.querySelector === 'function' && Boolean(dialog.querySelector(authInputSelector));
+        const hasVisibleCaptcha = typeof dialog.querySelectorAll === 'function'
+          && Array.from(dialog.querySelectorAll(captchaIframeSelector)).some(isVisibleBox);
         const description = textOf(dialog).slice(0, 120);
-        const hasSecurityText = /security|verification|verify your|two.factor|2fa|authenticat/i.test(description);
-        if (hasPasswordInput || hasSecurityText) {
+        if (hasAuthInput || hasVisibleCaptcha || challengeTextPattern.test(description)) {
           addPopup(dialog, 'security-challenge', false, description || 'Security verification challenge');
         }
       }
@@ -347,7 +410,7 @@ function streamPageProbe(options) {
       if (typeof dialog.getAttribute === 'function' && dialog.getAttribute('aria-labelledby') === 'modal-root-header') {
         return false;
       }
-      if (typeof dialog.querySelector === 'function' && dialog.querySelector('input[type="password"]')) {
+      if (typeof dialog.querySelector === 'function' && dialog.querySelector('input[type="password"], input[type="tel"][inputmode="numeric"], input[autocomplete="one-time-code"], iframe[src*="challenges.cloudflare.com"], iframe[src*="hcaptcha.com"], iframe[src*="recaptcha"]')) {
         return false;
       }
       return true;

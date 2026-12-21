@@ -1,10 +1,10 @@
 # PokeIdle Field Station — Wiki en español
 
-> **Versión:** 0.4.3
+> **Versión:** 0.4.5
 
 PokeIdle Field Station es un cliente de escritorio local basado en Electron con cuatro sesiones PokeIdle aisladas: **Main**, **Farm 1**, **Farm 2** y **Farm 3**. Incluye Dashboard, Route Scout, automatización por cuenta, Stream Farm, cuadrículas y controles avanzados de memoria.
 
-![Dashboard en español](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-dashboard-es.png)
+![Panel en español](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-dashboard-es.png)
 
 ## Idiomas
 

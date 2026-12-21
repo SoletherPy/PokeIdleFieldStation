@@ -1,6 +1,6 @@
 # Automation
 
-![Pagina Automation completa](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-automation.png)
+![Full Automation page](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-automation.png)
 
 All gameplay automation is configured **per account**. Select the account at the top before changing a toggle.
 

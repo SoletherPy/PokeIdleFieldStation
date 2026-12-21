@@ -690,13 +690,47 @@ test('Probe 4: detectShinyCaptureEvent handles malformed events, startAutoUpdate
 // 5. Security & Guardrail Audit
 // ---------------------------------------------------------------------------
 
-test('Probe 5: repository enforces LF launch_client.sh, a valid app version, zero new runtime deps, zero reference/ imports, safe UI, and locale parity', () => {
+test('Probe 5: repository enforces LF launch_client.sh, version parity across manifest/lockfile/docs/changelog, zero new runtime deps, zero reference/ imports, safe UI, and locale parity', () => {
   const sh = fs.readFileSync(path.join(REPO_ROOT, 'launch_client.sh'), 'utf8');
   assert.equal(sh.includes('\r\n'), false, 'launch_client.sh must be LF-only');
 
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   assert.match(pkg.version, /^\d+\.\d+\.\d+$/);
   assert.deepEqual(Object.keys(pkg.dependencies || {}), ['electron-updater']);
+
+  const lock = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.version, pkg.version, 'package-lock.json root version must match package.json');
+  assert.equal(lock.packages?.['']?.version, pkg.version, 'package-lock.json packages[""].version must match package.json');
+
+  const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+  const readmeVersionMatch = readme.match(/^Current release:\s+\*\*(\d+\.\d+\.\d+)\*\*/m);
+  assert.ok(readmeVersionMatch, 'README.md must declare a current release version');
+  assert.equal(readmeVersionMatch[1], pkg.version, 'README.md current release version must match package.json');
+
+  const wikiHomeFiles = [
+    'Home.md',
+    'Home-Espanol.md',
+    'Home-Italiano.md',
+    'Home-Portugues-Brasil.md',
+  ];
+  const discoveredHomeFiles = fs.readdirSync(path.join(REPO_ROOT, 'wiki'))
+    .filter((name) => /^Home.*\.md$/.test(name))
+    .sort();
+  assert.deepEqual(discoveredHomeFiles, [...wikiHomeFiles].sort(), 'Unexpected wiki/Home*.md file list');
+  for (const homeFile of wikiHomeFiles) {
+    const homeContent = fs.readFileSync(path.join(REPO_ROOT, 'wiki', homeFile), 'utf8');
+    const homeVersionMatch = homeContent.match(/^>\s+\*\*[^*\r\n]+:\*\*\s*(\d+\.\d+\.\d+)\b/m);
+    assert.ok(homeVersionMatch, `wiki/${homeFile} must declare a release version`);
+    assert.equal(homeVersionMatch[1], pkg.version, `wiki/${homeFile} version must match package.json`);
+  }
+
+  const changelog = fs.readFileSync(path.join(REPO_ROOT, 'CHANGELOG.md'), 'utf8');
+  const escapedVersion = pkg.version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  assert.match(
+    changelog,
+    new RegExp(`^##\\s+\\[${escapedVersion}\\](?:\\s|$)`, 'm'),
+    `CHANGELOG.md must contain a heading for [${pkg.version}]`,
+  );
 
   const walk = (dir, exts) => {
     const out = [];

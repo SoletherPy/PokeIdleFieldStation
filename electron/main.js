@@ -764,6 +764,71 @@ function updateTrayStatus() {
   });
 }
 
+let mainLocaleBundles = null;
+
+function getMainLocaleBundles() {
+  if (!mainLocaleBundles) {
+    const names = require('./ui/locales/index.json');
+    mainLocaleBundles = Object.fromEntries(
+      Object.keys(names).map((code) => [code, require(`./ui/locales/${code}.json`)]),
+    );
+  }
+  return mainLocaleBundles;
+}
+
+function resolveMainLocaleCode() {
+  const bundles = getMainLocaleBundles();
+  const supported = Object.keys(bundles);
+  const raw = String(
+    (typeof app?.getLocale === 'function' ? app.getLocale() : '') || 'en',
+  ).trim();
+  if (!raw) return 'en';
+  const exact = supported.find((code) => code.toLowerCase() === raw.toLowerCase());
+  if (exact) return exact;
+  const base = raw.split(/[-_]/)[0].toLowerCase();
+  const byPrefix = supported.find((code) => code.split(/[-_]/)[0].toLowerCase() === base);
+  return byPrefix || 'en';
+}
+
+function formatMainLocale(key, params = {}, fallback = '') {
+  const bundles = getMainLocaleBundles();
+  const locale = resolveMainLocaleCode();
+  const template = bundles[locale]?.[key] ?? bundles.en?.[key] ?? fallback;
+  return String(template).replace(/\{(\w+)\}/g, (_match, name) => (
+    params[name] !== undefined && params[name] !== null ? String(params[name]) : ''
+  ));
+}
+
+const MAIN_POPUP_TYPE_SLUGS = new Set([
+  'security-challenge',
+  'cookie-consent',
+  'welcome',
+  'unknown',
+  'popup-action-required',
+]);
+
+function formatPopupActionDescription(popupType, description) {
+  const rawDesc = typeof description === 'string' ? description.trim() : '';
+  const lowerDesc = rawDesc.toLowerCase();
+  if (rawDesc && !MAIN_POPUP_TYPE_SLUGS.has(lowerDesc)) {
+    return rawDesc;
+  }
+  const rawType = typeof popupType === 'string' ? popupType.trim() : '';
+  const code = (rawType || lowerDesc).toLowerCase();
+  if (code === 'security-challenge') {
+    return formatMainLocale(
+      'streams.fallbackReason.challenge',
+      {},
+      'platform verification challenge detected',
+    );
+  }
+  return formatMainLocale(
+    'streams.fail.popup-action-required',
+    {},
+    'a popup or verification challenge requires manual action',
+  );
+}
+
 function checkStreamAlertNotifications() {
   if (!streamFarm) return;
   const summary = streamFarm.getSummaryState?.();
@@ -3744,11 +3809,27 @@ if (!gotSingleInstanceLock) {
       isAllowed: () => isOfficialPokeIdleUrl((configStore.peek ? configStore.peek() : configStore.get()).gameUrl),
       isSlotHibernated: (slotId) => slots.get(slotId)?.status === 'hibernated',
       onPopupActionRequired: ({ slotId, platform, channel, popupType, description }) => {
+        const account = slotDisplayLabel(slotId);
+        const platformName = formatMainLocale(
+          platform === 'kick' ? 'streams.platformKick' : 'streams.platformTwitch',
+          {},
+          platform === 'kick' ? 'Kick' : 'Twitch',
+        );
+        const reason = formatPopupActionDescription(popupType, description);
+        const channelLabel = channel || platformName;
         notificationManager.notify({
           category: 'popupBlocker',
           slotId,
-          title: `Stream Farm popup (${slotDisplayLabel(slotId)})`,
-          body: `${platform} · ${channel}: ${description || popupType}`,
+          title: formatMainLocale(
+            'streams.notif.popupTitle',
+            { account },
+            `${formatMainLocale('streams.title', {}, 'Stream Farm')} (${account})`,
+          ),
+          body: formatMainLocale(
+            'streams.notif.popupBody',
+            { platform: platformName, channel: channelLabel, description: reason },
+            `${platformName} · ${channelLabel}: ${reason}`,
+          ),
           viewMode: 'streams',
           icon: STATION_ICON,
         });

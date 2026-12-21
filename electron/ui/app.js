@@ -1287,10 +1287,10 @@
     if (closeToTray) closeToTray.checked = Boolean(cfg.closeToTray);
     if (notifEnabled) notifEnabled.checked = Boolean(cfg.notifications?.enabled);
     if (notifCrash) notifCrash.checked = cfg.notifications?.slotCrash !== false;
+    if (notifPopup) notifPopup.checked = cfg.notifications?.popupBlocker !== false;
     if (notifStream) notifStream.checked = cfg.notifications?.streamAlert !== false;
     if (notifRestock) notifRestock.checked = cfg.notifications?.restockWarning !== false;
     if (notifUpdate) notifUpdate.checked = cfg.notifications?.updateReady !== false;
-    if (notifPopup) notifPopup.checked = Boolean(cfg.notifications?.popupBlocker);
     if (notifShiny) notifShiny.checked = Boolean(cfg.notifications?.shinyCatch);
 
     if (namesHost) {
@@ -2288,6 +2288,52 @@
     return text === key ? String(reason) : text;
   }
 
+  const POPUP_TYPE_SLUGS = new Set([
+    'security-challenge',
+    'cookie-consent',
+    'welcome',
+    'unknown',
+    'popup-action-required',
+  ]);
+
+  function streamPopupDescription(blockingPopup, lastFailure = null) {
+    if (!blockingPopup) return '';
+    let channel = '';
+    let rawDesc = '';
+    let rawType = '';
+    if (typeof blockingPopup === 'object') {
+      channel = typeof blockingPopup.channel === 'string' ? blockingPopup.channel.trim() : '';
+      rawDesc = typeof blockingPopup.description === 'string' ? blockingPopup.description.trim() : '';
+      rawType = typeof blockingPopup.type === 'string' ? blockingPopup.type.trim() : '';
+    } else if (typeof blockingPopup === 'string') {
+      const value = blockingPopup.trim();
+      const failureDesc = lastFailure?.detail === 'popup-action-required' && typeof lastFailure.popupDescription === 'string'
+        ? lastFailure.popupDescription.trim()
+        : '';
+      if (failureDesc && !POPUP_TYPE_SLUGS.has(failureDesc.toLowerCase())) {
+        rawDesc = failureDesc;
+      } else if (POPUP_TYPE_SLUGS.has(value.toLowerCase())) {
+        rawType = value;
+      } else {
+        rawDesc = value;
+      }
+    }
+    const lowerDesc = rawDesc.toLowerCase();
+    let label = '';
+    if (rawDesc && !POPUP_TYPE_SLUGS.has(lowerDesc)) {
+      label = rawDesc;
+    } else {
+      const code = (rawType || lowerDesc).toLowerCase();
+      label = code === 'security-challenge'
+        ? t('streams.fallbackReason.challenge')
+        : streamFailureText('popup-action-required');
+    }
+    if (channel && !label.toLowerCase().startsWith(channel.toLowerCase())) {
+      return `${channel} · ${label}`;
+    }
+    return label;
+  }
+
   function streamStatusClass(status) {
     if (status === 'watching') return 'running';
     if (status === 'loading' || status === 'stalled' || status === 'waiting-game') return 'loading';
@@ -2299,11 +2345,13 @@
     const params = entry.params || {};
     const stopKey = params.reason ? `streams.stopReason.${params.reason}` : '';
     const stopText = stopKey ? t(stopKey) : '';
+    const rawDescription = typeof params.description === 'string' ? params.description.trim() : '';
     const values = {
       ...params,
       bonus: params.type ? bonusLabel(params.type) : (params.bonus || ''),
       channel: params.channel || params.login || '',
       cost: params.cost != null ? formatInt(params.cost) : '',
+      description: streamPopupDescription(rawDescription || params.popupType || 'popup-action-required'),
       minutes: params.retryMinutes != null ? formatInt(params.retryMinutes) : '',
       reason: streamFailureText(params.detail),
       reasonText: stopKey ? (stopText === stopKey ? String(params.reason) : stopText) : '',
@@ -2531,6 +2579,9 @@
       notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.limited', { watching: formatInt(streams.length), live: formatInt(data.wanted || liveCount) }))}</p>`);
     }
     if (data.pending) notes.push(`<p class="stream-note">${escapeHtml(t('streams.pending', { bonus: bonusLabel(data.pending.type), channel: data.pending.channel }))}</p>`);
+    if (data.blockingPopup) {
+      notes.push(`<p class="stream-note warn" data-stream-popup-blocked>${escapeHtml(t('streams.popupBlocked', { description: streamPopupDescription(data.blockingPopup, data.lastFailure) }))}</p>`);
+    }
     if (data.blockedUntil) {
       notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.blocked', { time: formatClock(data.blockedUntil), reason: streamFailureText(data.lastFailure?.detail) }))}</p>`);
     }
@@ -3109,7 +3160,7 @@
       notifications: {
         enabled: Boolean(document.getElementById('setting-notifications-enabled')?.checked),
         slotCrash: document.getElementById('setting-notif-slot-crash')?.checked !== false,
-        popupBlocker: document.getElementById('setting-notif-popup-blocker')?.checked === true,
+        popupBlocker: document.getElementById('setting-notif-popup-blocker')?.checked !== false,
         streamAlert: document.getElementById('setting-notif-stream-alert')?.checked !== false,
         restockWarning: document.getElementById('setting-notif-restock-warning')?.checked !== false,
         updateReady: document.getElementById('setting-notif-update-ready')?.checked !== false,

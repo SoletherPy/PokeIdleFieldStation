@@ -1,6 +1,6 @@
 # Route Scout
 
-![Route Scout completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-route-scout.png)
+![Full Route Scout view](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-route-scout.png)
 
 Route Scout is a passive planning tool. It evaluates routes using the active account's live game state and compares XP, Gold, Shiny, and Shard outcomes.
 

@@ -14,7 +14,12 @@ after(() => {
   }
 });
 
-const { createStreamFarm, isAllowedStreamUrl } = require('../electron/stream-farm/manager');
+const {
+  createStreamFarm,
+  isAllowedStreamUrl,
+  STREAM_BLOCKED_URLS,
+  BROKER_BLOCKED_MEDIA_URLS,
+} = require('../electron/stream-farm/manager');
 
 // Minimal stand-ins for Electron's BrowserWindow / WebContents used by the farm.
 function createFakeElectron({ probe = () => ({}), locate = () => ({ found: false, detail: 'points-button-missing' }) } = {}) {
@@ -28,13 +33,15 @@ function createFakeElectron({ probe = () => ({}), locate = () => ({ found: false
       this.handlers = {};
       this.responseBodies = new Map();
       this.debuggerListeners = {};
+      this.debuggerCommands = [];
       this.debugger = {
         attached: false,
         isAttached: () => this.debugger.attached,
         attach: () => { this.debugger.attached = true; },
         detach: () => { this.debugger.attached = false; },
         on: (event, handler) => { this.debuggerListeners[event] = handler; },
-        sendCommand: async (method, params) => {
+        sendCommand: async (method, params, sessionId) => {
+          this.debuggerCommands.push({ method, params, sessionId });
           if (method === 'Fetch.getResponseBody') return { body: this.responseBodies.get(params.requestId) ?? '', base64Encoded: false };
           return {};
         },
@@ -151,10 +158,20 @@ test('an enabled farm opens one hidden, muted, offscreen player per channel', as
   const [win] = fake.windows;
   assert.equal(win.options.show, false);
   assert.equal(win.options.webPreferences.offscreen, true);
+  assert.equal(win.options.webPreferences.autoplayPolicy, 'no-user-gesture-required');
   assert.equal(win.options.webPreferences.partition, 'persist:pokeidle-main');
   assert.equal(win.webContents.muted, true);
   assert.equal(win.webContents.fps, 1);
   assert.equal(win.webContents.debugger.attached, true);
+  const blockedCmd = win.webContents.debuggerCommands.find((c) => c.method === 'Network.setBlockedURLs');
+  assert.deepEqual(blockedCmd?.params?.urls, [...STREAM_BLOCKED_URLS]);
+  assert.equal(
+    BROKER_BLOCKED_MEDIA_URLS.some((p) => blockedCmd?.params?.urls.includes(p)),
+    false,
+    'Browser-mode streams must not include brokerOnly HLS media-segment block patterns',
+  );
+  assert.equal(win.webContents.debuggerCommands.some((c) => c.method === 'Target.setAutoAttach'), false);
+  assert.equal(win.webContents.debuggerCommands.some((c) => c.method === 'Fetch.enable'), true);
   assert.deepEqual(win.webContents.urls, ['https://www.twitch.tv/alpha']);
   const state = farm.getPublicState();
   assert.equal(state.accounts.main.twitch.streams[0].login, 'alpha');

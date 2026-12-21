@@ -2,19 +2,48 @@
 
 // On-demand full-page broker for channel-point redemptions and integrity-gated bonus chests.
 // Serializes transient full-page BrowserWindows per account slot (at most 1 open per slot across
-// Twitch and Kick), enforces a hard open-time cap (<= 45 s) plus inter-window cooldown, and
-// deduplicates concurrent chest claims for the same channel.
+// Twitch and Kick), coalesces compatible same-(slotId, platform, login) actions into a single
+// open window within the hard open-time cap (<= 45 s), enforces inter-window cooldown between
+// distinct opens, and deduplicates concurrent chest claims for the same channel.
 
 const { cleanLogin } = require('../planner');
 
 const CHEST_FIND_TIMEOUT_MS = 20_000;
 const CHEST_POST_CLICK_WAIT_MS = 1_200;
+const DEFAULT_MIN_COALESCE_REMAINING_MS = 10_000;
+
+const FATAL_BLOCKER_DETAILS = new Set([
+  'popup-action-required',
+  'signed-out',
+  'not-logged-in',
+]);
+
+const STOP_COALESCING_DETAILS = new Set([
+  ...FATAL_BLOCKER_DETAILS,
+  'timeout',
+  'disposed',
+  'stopped',
+  'hibernated',
+  'cancelled',
+  'stream-closed',
+  'window-crashed',
+]);
 
 function extractStreamWebContents(stream) {
   if (!stream || typeof stream !== 'object') return null;
   const wc = stream.wc || stream.webContents || stream.win?.webContents || null;
   if (!wc || wc.isDestroyed?.()) return null;
   return wc;
+}
+
+function isStreamAlive(stream) {
+  if (!stream || typeof stream !== 'object') return false;
+  if (stream.status === 'crashed' || stream.status === 'closed') return false;
+  if ('win' in stream && !stream.win) return false;
+  if (stream.win?.isDestroyed?.() === true) return false;
+  if (stream.wc?.isDestroyed?.() === true) return false;
+  if (stream.webContents?.isDestroyed?.() === true) return false;
+  return true;
 }
 
 function createTaskHandle(slotId) {
@@ -110,41 +139,51 @@ function raceWithDeadline(promise, timeoutMs, task) {
   });
 }
 
-function clickGates(stream, probe, clickPoint) {
+function clickGateTargets(stream, probe, clickPoint) {
   const clicks = Array.isArray(probe?.clicks) ? probe.clicks : [];
-  let clicked = 0;
+  const clickedPoints = [];
   for (const click of clicks) {
     if (click && (click.reason === 'gate' || click.reason === 'consent')) {
       clickPoint(stream, click);
-      clicked += 1;
+      clickedPoints.push(click);
     }
   }
-  return clicked;
+  return clickedPoints;
 }
 
 const MAX_POPUP_DISMISS_ROUNDS = 2;
 const POPUP_DISMISS_WAIT_MS = 600;
 const ACTIONABLE_POPUP_TYPES = new Set(['cookie-consent', 'security-challenge', 'welcome']);
+const POPUP_BLOCKED_DETAILS = new Set(['rewards-panel-missing', 'points-button-missing']);
 
-function dismissBlockingPopups(stream, probe, clickPoint) {
+function dismissBlockingPopups(stream, probe, clickPoint, skipPoints = []) {
   const popups = Array.isArray(probe?.blockingPopups) ? probe.blockingPopups : [];
   let dismissed = 0;
+  let dismissedDescription = null;
   let actionRequired = null;
+  const alreadyClicked = (pt) => Array.isArray(skipPoints)
+    && skipPoints.some((other) => other && other.x === pt.x && other.y === pt.y);
   for (const popup of popups) {
-    if (!popup.safeToDismiss) {
-      actionRequired = popup;
-      break;
+    if (!popup || typeof popup !== 'object') continue;
+    if (popup.safeToDismiss === false) {
+      if (!actionRequired) actionRequired = popup;
+      continue;
     }
+    if (!popup.safeToDismiss) continue;
     const candidates = Array.isArray(popup.dismissCandidates) ? popup.dismissCandidates : [];
     for (const point of candidates) {
       if (point && typeof point.x === 'number' && typeof point.y === 'number') {
+        if (alreadyClicked(point)) break;
         clickPoint(stream, point);
         dismissed += 1;
+        if (!dismissedDescription && typeof popup.description === 'string' && popup.description.trim()) {
+          dismissedDescription = popup.description.trim();
+        }
         break;
       }
     }
   }
-  return { dismissed, actionRequired };
+  return { dismissed, dismissedDescription, actionRequired };
 }
 
 function createRedemptionBroker({
@@ -152,10 +191,12 @@ function createRedemptionBroker({
   probeChannelWindow,
   runRedeemSteps,
   destroyChannelWindow,
+  resetChannelState = null,
   clickPoint = () => {},
   logger = console,
   now = () => Date.now(),
   maxOpenMs = 45_000,
+  minCoalesceRemainingMs,
   pollIntervalMs = 1_200,
   readinessTimeoutMs = 18_000,
   cooldownMs = 2_500,
@@ -173,8 +214,12 @@ function createRedemptionBroker({
     throw new Error('RedemptionBroker requires destroyChannelWindow');
   }
 
+  const effectiveMinCoalesceRemainingMs = Number.isFinite(minCoalesceRemainingMs)
+    ? Math.max(0, Math.round(minCoalesceRemainingMs))
+    : Math.min(DEFAULT_MIN_COALESCE_REMAINING_MS, Math.floor(maxOpenMs * 0.25));
+
   let disposed = false;
-  const tailBySlot = new Map();
+  const slotQueues = new Map();
   const tasksBySlot = new Map();
   const activeBySlot = new Map();
   const lastClosedBySlot = new Map();
@@ -208,6 +253,22 @@ function createRedemptionBroker({
     };
   }
 
+  function getSlotState(slotId, { create = false } = {}) {
+    let state = slotQueues.get(slotId);
+    if (!state && create) {
+      state = { queue: [], running: false };
+      slotQueues.set(slotId, state);
+    }
+    return state || null;
+  }
+
+  function settleJob(job, outcome) {
+    if (!job || job.settled) return;
+    job.settled = true;
+    job.untrack?.();
+    job.resolve(outcome);
+  }
+
   async function waitSlotCooldown(slotId, task) {
     const lastClose = lastClosedBySlot.get(slotId);
     if (!lastClose || cooldownMs <= 0 || task.cancelled) return;
@@ -221,70 +282,369 @@ function createRedemptionBroker({
     }
   }
 
-  function enqueueForSlot(slotId, workFn) {
-    if (disposed) {
-      return Promise.resolve({ ok: false, detail: 'disposed' });
+  function popNextJob(state) {
+    while (state.queue.length > 0) {
+      const job = state.queue.shift();
+      if (!job || job.settled) continue;
+      if (disposed || job.task.cancelled) {
+        settleJob(job, { ok: false, detail: disposed ? 'disposed' : job.task.reason });
+        continue;
+      }
+      return job;
     }
-    const task = createTaskHandle(slotId);
-    const untrack = trackSlotTask(slotId, task);
-    const prev = tailBySlot.get(slotId) || Promise.resolve();
-
-    const run = async () => {
-      if (disposed || task.cancelled) {
-        return { ok: false, detail: disposed ? 'disposed' : task.reason };
-      }
-      await waitSlotCooldown(slotId, task);
-      if (disposed || task.cancelled) {
-        return { ok: false, detail: disposed ? 'disposed' : task.reason };
-      }
-      return workFn(task);
-    };
-
-    const current = prev.then(run, run).finally(() => {
-      untrack();
-      if (tailBySlot.get(slotId) === current) {
-        tailBySlot.delete(slotId);
-      }
-    });
-    tailBySlot.set(slotId, current);
-    return current;
+    return null;
   }
 
-  async function withTransientStream({ slotId, platform, login, name }, task, runner) {
-    const cleanSlug = cleanLogin(login);
-    const displayName = (typeof name === 'string' && name.trim()) ? name.trim() : cleanSlug;
-    if (!cleanSlug) {
-      return { ok: false, detail: 'invalid-channel' };
+  function pullCompatibleJob(state, platform, login) {
+    for (let i = 0; i < state.queue.length; i += 1) {
+      const candidate = state.queue[i];
+      if (!candidate || candidate.settled) {
+        state.queue.splice(i, 1);
+        i -= 1;
+        continue;
+      }
+      if (disposed || candidate.task.cancelled) {
+        state.queue.splice(i, 1);
+        i -= 1;
+        settleJob(candidate, { ok: false, detail: disposed ? 'disposed' : candidate.task.reason });
+        continue;
+      }
+      if (candidate.platform === platform && candidate.login === login) {
+        state.queue.splice(i, 1);
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  function drainCompatibleQueuedJobs(state, platform, login) {
+    const drained = [];
+    for (let i = 0; i < state.queue.length; i += 1) {
+      const candidate = state.queue[i];
+      if (!candidate || candidate.settled) {
+        state.queue.splice(i, 1);
+        i -= 1;
+        continue;
+      }
+      if (candidate.platform === platform && candidate.login === login) {
+        state.queue.splice(i, 1);
+        i -= 1;
+        drained.push(candidate);
+      }
+    }
+    return drained;
+  }
+
+  async function executeRedeemOnStream(job, stream, { remaining }) {
+    const { slotId, platform, plan, onConfirmClick, task } = job;
+    const actionStartLogical = now();
+    const actionStartWall = Date.now();
+    const actionElapsed = () => Math.max(now() - actionStartLogical, Date.now() - actionStartWall);
+    const readinessBudget = Math.min(readinessTimeoutMs, maxOpenMs);
+    let gateRounds = 0;
+    let popupDismissRounds = 0;
+    let unrecoverableBlocker = null;
+
+    while (!task.cancelled && !disposed) {
+      if (!isStreamAlive(stream)) {
+        return { ok: false, detail: 'stream-closed' };
+      }
+      const budgetLeft = remaining();
+      if (budgetLeft <= 0) {
+        return { ok: false, detail: 'timeout' };
+      }
+      const probe = await raceWithDeadline(probeChannelWindow(stream), budgetLeft, task);
+      if (probe && probe.__aborted) return { ok: false, detail: probe.__aborted };
+      if (probe && probe.__timedOut) return { ok: false, detail: 'timeout' };
+
+      if (probe?.loggedIn === false) {
+        return { ok: false, detail: 'signed-out' };
+      }
+
+      // Always allow mature/consent gate clicks and safe popup dismissal while waiting for
+      // channel-points readiness. Never abort the 18s readiness loop for dismissible popups.
+      const clickedGatePoints = gateRounds < 2 ? clickGateTargets(stream, probe, clickPoint) : [];
+      const clickedGates = clickedGatePoints.length;
+      if (clickedGates > 0) gateRounds += 1;
+
+      const popups = Array.isArray(probe?.blockingPopups) ? probe.blockingPopups : [];
+      let actionRequired = popups.find((popup) => popup && popup.safeToDismiss === false) || null;
+      let dismissedSafePopups = 0;
+      if (popups.length > 0 && popupDismissRounds < MAX_POPUP_DISMISS_ROUNDS) {
+        const dismissRes = dismissBlockingPopups(stream, probe, clickPoint, clickedGatePoints);
+        if (!actionRequired && dismissRes.actionRequired) {
+          actionRequired = dismissRes.actionRequired;
+        }
+        if (dismissRes.dismissed > 0) {
+          dismissedSafePopups = dismissRes.dismissed;
+          popupDismissRounds += 1;
+          recordPopupEvent(
+            slotId,
+            'auto-dismissed',
+            dismissRes.dismissedDescription || `Dismissed ${dismissRes.dismissed} popup(s)`,
+          );
+          logger.info?.(
+            `[RedemptionBroker] ${slotId}/${platform} auto-dismissed ${dismissRes.dismissed} popup(s)`,
+          );
+        }
+      }
+
+      // Wait for the clickable channel points button to mount, not only the navbar user
+      // menu: Twitch mounts user-menu-toggle seconds before community-points-summary, and
+      // Kick mounts chat-input before channel-points-button finishes loading.
+      const authOrBalanceReady = probe?.loggedIn === true || Number.isFinite(probe?.balance);
+      const pointsReady = probe?.hasPointsButton === true
+        ? authOrBalanceReady
+        : (probe?.hasPointsButton === undefined && Number.isFinite(probe?.balance));
+      if (pointsReady && clickedGates === 0 && dismissedSafePopups === 0) {
+        break;
+      }
+
+      // Only abort readiness early when a verified unrecoverable blocker prevents readiness.
+      if (actionRequired && !pointsReady && clickedGates === 0 && dismissedSafePopups === 0) {
+        unrecoverableBlocker = actionRequired;
+        break;
+      }
+
+      const readinessLeft = Math.min(readinessBudget - actionElapsed(), remaining());
+      if (readinessLeft <= 0) {
+        if (actionRequired) unrecoverableBlocker = actionRequired;
+        break;
+      }
+      const stepWait = dismissedSafePopups > 0
+        ? Math.min(POPUP_DISMISS_WAIT_MS, pollIntervalMs)
+        : pollIntervalMs;
+      const sleepFor = Math.min(stepWait, readinessLeft, remaining());
+      if (sleepFor <= 0) break;
+      await waitMs(sleepFor, task);
     }
 
+    if (task.cancelled || disposed) {
+      return { ok: false, detail: disposed ? 'disposed' : task.reason };
+    }
+    if (!isStreamAlive(stream)) {
+      return { ok: false, detail: 'stream-closed' };
+    }
+    const redeemBudget = remaining();
+    if (redeemBudget <= 0) {
+      return { ok: false, detail: 'timeout' };
+    }
+
+    const outcome = await raceWithDeadline(
+      runRedeemSteps(stream, plan, onConfirmClick),
+      redeemBudget,
+      task,
+    );
+    if (outcome && outcome.__aborted) return { ok: false, detail: outcome.__aborted };
+    if (outcome && outcome.__timedOut) return { ok: false, detail: 'timeout' };
+    if (!outcome || typeof outcome !== 'object') {
+      return { ok: false, detail: 'no-redeem-result' };
+    }
+    const normalizedOutcome = { ...outcome, ok: Boolean(outcome.ok) };
+    if (
+      !normalizedOutcome.ok &&
+      POPUP_BLOCKED_DETAILS.has(normalizedOutcome.detail)
+    ) {
+      let finalPopups = [];
+      let finalProbeResolved = false;
+      const finalBudget = remaining();
+      if (finalBudget > 0 && !task.cancelled && !disposed && isStreamAlive(stream)) {
+        const finalProbe = await raceWithDeadline(probeChannelWindow(stream), finalBudget, task);
+        if (finalProbe && finalProbe.__aborted) return { ok: false, detail: finalProbe.__aborted };
+        if (finalProbe && !finalProbe.__timedOut) {
+          finalProbeResolved = true;
+          finalPopups = Array.isArray(finalProbe.blockingPopups) ? finalProbe.blockingPopups : [];
+        }
+      }
+      const isUnrecoverable = (popup) => Boolean(
+        popup &&
+        popup.safeToDismiss === false &&
+        ACTIONABLE_POPUP_TYPES.has(popup.type),
+      );
+      const unrecoverable = finalPopups.find(isUnrecoverable)
+        || (!finalProbeResolved && isUnrecoverable(unrecoverableBlocker) ? unrecoverableBlocker : null);
+      const persistent = !unrecoverable &&
+        normalizedOutcome.detail === 'rewards-panel-missing' &&
+        Boolean(normalizedOutcome.occluder) &&
+        popupDismissRounds >= MAX_POPUP_DISMISS_ROUNDS
+        ? finalPopups.find((popup) => (
+          popup &&
+          popup.safeToDismiss === true &&
+          ACTIONABLE_POPUP_TYPES.has(popup.type)
+        )) || null
+        : null;
+      const blocker = unrecoverable || persistent;
+      if (blocker) {
+        const description = (typeof blocker.description === 'string' && blocker.description.trim())
+          ? blocker.description.trim()
+          : (blocker.type || 'security-challenge');
+        recordPopupEvent(slotId, 'action-required', description);
+        logger.warn?.(
+          `[RedemptionBroker] ${slotId}/${platform} action required: ${description}`,
+        );
+        return {
+          ...normalizedOutcome,
+          detail: 'popup-action-required',
+          popupType: blocker.type || 'security-challenge',
+          popupDescription: description,
+          popupAutoDismissed: popupDismissRounds,
+        };
+      }
+    }
+    return normalizedOutcome;
+  }
+
+  async function executeChestOnStream(job, stream, { remaining }) {
+    const { slotId, platform, task } = job;
+    const actionStartLogical = now();
+    const actionStartWall = Date.now();
+    const actionElapsed = () => Math.max(now() - actionStartLogical, Date.now() - actionStartWall);
+    const chestBudget = Math.min(CHEST_FIND_TIMEOUT_MS, maxOpenMs);
+    let popupDismissRounds = 0;
+
+    while (!task.cancelled && !disposed) {
+      if (!isStreamAlive(stream)) {
+        return { ok: false, detail: 'stream-closed' };
+      }
+      const budgetLeft = Math.min(chestBudget - actionElapsed(), remaining());
+      if (budgetLeft <= 0) break;
+
+      const probe = await raceWithDeadline(probeChannelWindow(stream), budgetLeft, task);
+      if (probe && probe.__aborted) return { ok: false, detail: probe.__aborted };
+      if (probe && probe.__timedOut) break;
+
+      if (probe?.loggedIn === false) {
+        return { ok: false, detail: 'signed-out' };
+      }
+
+      // If the bonus chest is already visible and hit-testable, claim it immediately
+      // without letting unrelated background popups delay or interfere.
+      const clicks = Array.isArray(probe?.clicks) ? probe.clicks : [];
+      const chestClick = clicks.find((c) => c && c.reason === 'chest');
+      if (chestClick) {
+        clickPoint(stream, chestClick);
+        const finalProbeReserveMs = Math.min(250, Math.max(25, Math.floor(maxOpenMs * 0.2)));
+        const settleMs = Math.min(
+          CHEST_POST_CLICK_WAIT_MS,
+          Math.max(0, remaining() - finalProbeReserveMs),
+        );
+        if (settleMs > 0) {
+          await waitMs(settleMs, task);
+        }
+        if (task.cancelled || disposed) {
+          return { ok: false, detail: disposed ? 'disposed' : task.reason };
+        }
+        let updatedBalance = Number.isFinite(probe?.balance) ? Math.round(probe.balance) : null;
+        if (isStreamAlive(stream)) {
+          const finalBudget = Math.max(finalProbeReserveMs, remaining());
+          const finalProbe = await raceWithDeadline(probeChannelWindow(stream), finalBudget, task);
+          if (finalProbe && !finalProbe.__aborted && !finalProbe.__timedOut && Number.isFinite(finalProbe.balance)) {
+            updatedBalance = Math.round(finalProbe.balance);
+          }
+        }
+        return { ok: true, balance: updatedBalance };
+      }
+
+      const clickedGatePoints = clickGateTargets(stream, probe, clickPoint);
+      let dismissedSafePopups = 0;
+      const popups = Array.isArray(probe?.blockingPopups) ? probe.blockingPopups : [];
+      const actionRequired = popups.find((popup) => (
+        popup &&
+        popup.safeToDismiss === false &&
+        ACTIONABLE_POPUP_TYPES.has(popup.type)
+      )) || null;
+      if (popups.length > 0 && popupDismissRounds < MAX_POPUP_DISMISS_ROUNDS) {
+        const dismissRes = dismissBlockingPopups(stream, probe, clickPoint, clickedGatePoints);
+        if (dismissRes.dismissed > 0) {
+          dismissedSafePopups = dismissRes.dismissed;
+          popupDismissRounds += 1;
+          recordPopupEvent(
+            slotId,
+            'auto-dismissed',
+            dismissRes.dismissedDescription || `Dismissed ${dismissRes.dismissed} popup(s)`,
+          );
+          logger.info?.(
+            `[RedemptionBroker] ${slotId}/${platform} auto-dismissed ${dismissRes.dismissed} popup(s)`,
+          );
+        }
+      }
+
+      if (actionRequired && clickedGatePoints.length === 0 && dismissedSafePopups === 0) {
+        const description = (typeof actionRequired.description === 'string' && actionRequired.description.trim())
+          ? actionRequired.description.trim()
+          : (actionRequired.type || 'security-challenge');
+        recordPopupEvent(slotId, 'action-required', description);
+        logger.warn?.(
+          `[RedemptionBroker] ${slotId}/${platform} action required: ${description}`,
+        );
+        return {
+          ok: false,
+          detail: 'popup-action-required',
+          popupType: actionRequired.type || 'security-challenge',
+          popupDescription: description,
+          popupAutoDismissed: popupDismissRounds,
+        };
+      }
+
+      const stepWait = dismissedSafePopups > 0
+        ? Math.min(POPUP_DISMISS_WAIT_MS, pollIntervalMs)
+        : pollIntervalMs;
+      const nextWait = Math.min(stepWait, chestBudget - actionElapsed(), remaining());
+      if (nextWait <= 0) break;
+      await waitMs(nextWait, task);
+    }
+
+    if (task.cancelled || disposed) {
+      return { ok: false, detail: disposed ? 'disposed' : task.reason };
+    }
+    return { ok: false, detail: 'chest-not-found' };
+  }
+
+  async function runCoalescedWindowSession(slotId, state, firstJob) {
+    const { platform, login: cleanSlug, name: displayName } = firstJob;
     const startLogical = now();
     const startWall = Date.now();
-    const elapsed = () => Math.max(now() - startLogical, Date.now() - startWall);
-    const remaining = () => Math.max(0, maxOpenMs - elapsed());
+    const windowElapsed = () => Math.max(now() - startLogical, Date.now() - startWall);
+    const remaining = () => Math.max(0, maxOpenMs - windowElapsed());
 
     let stream = null;
+    let currentJob = firstJob;
+    const deferredSettlements = [];
+
     try {
       const opened = await raceWithDeadline(
         openChannelWindow({
           slotId,
           platform,
           channel: { login: cleanSlug, name: displayName },
+          brokerOnly: true,
         }),
         maxOpenMs,
-        task,
+        firstJob.task,
       );
       if (opened && opened.__aborted) {
-        return { ok: false, detail: opened.__aborted };
+        deferredSettlements.push({ job: firstJob, outcome: { ok: false, detail: opened.__aborted } });
+        currentJob = null;
+        return;
       }
       if (opened && opened.__timedOut) {
-        return { ok: false, detail: 'timeout' };
+        deferredSettlements.push({ job: firstJob, outcome: { ok: false, detail: 'timeout' } });
+        currentJob = null;
+        return;
       }
       stream = opened;
       if (!stream) {
-        return { ok: false, detail: 'window-open-failed' };
+        deferredSettlements.push({ job: firstJob, outcome: { ok: false, detail: 'window-open-failed' } });
+        currentJob = null;
+        return;
       }
-      if (task.cancelled || disposed) {
-        return { ok: false, detail: disposed ? 'disposed' : task.reason };
+      if (firstJob.task.cancelled || disposed) {
+        deferredSettlements.push({
+          job: firstJob,
+          outcome: { ok: false, detail: disposed ? 'disposed' : firstJob.task.reason },
+        });
+        currentJob = null;
+        return;
       }
 
       activeBySlot.set(slotId, {
@@ -294,10 +654,126 @@ function createRedemptionBroker({
         stream,
       });
 
-      return await runner({ stream, elapsed, remaining });
+      let actionCount = 0;
+      while (currentJob) {
+        actionCount += 1;
+        const job = currentJob;
+        currentJob = null;
+
+        let outcome;
+        try {
+          if (job.task.cancelled || disposed) {
+            outcome = { ok: false, detail: disposed ? 'disposed' : job.task.reason };
+          } else if (!isStreamAlive(stream)) {
+            outcome = { ok: false, detail: 'stream-closed' };
+          } else if (job.kind === 'redeem') {
+            outcome = await executeRedeemOnStream(job, stream, { remaining });
+          } else {
+            outcome = await executeChestOnStream(job, stream, { remaining });
+          }
+        } catch (error) {
+          logger.warn?.(`[RedemptionBroker] ${slotId}/${platform}/${cleanSlug} failed:`, error);
+          outcome = { ok: false, detail: error?.message || 'broker-error' };
+        }
+
+        // Unrecoverable blocker: abort queued same-channel jobs and close window before settling.
+        if (outcome && !outcome.ok && FATAL_BLOCKER_DETAILS.has(outcome.detail)) {
+          deferredSettlements.push({ job, outcome });
+          const abortedOutcome = {
+            ok: false,
+            detail: outcome.detail,
+            ...(outcome.popupType ? { popupType: outcome.popupType } : {}),
+            ...(outcome.popupDescription ? { popupDescription: outcome.popupDescription } : {}),
+          };
+          for (const abortedJob of drainCompatibleQueuedJobs(state, platform, cleanSlug)) {
+            deferredSettlements.push({ job: abortedJob, outcome: { ...abortedOutcome } });
+          }
+          break;
+        }
+
+        const canCoalesce = !disposed
+          && !(outcome && !outcome.ok && STOP_COALESCING_DETAILS.has(outcome.detail))
+          && isStreamAlive(stream);
+
+        let nextJob = null;
+        if (canCoalesce) {
+          const remBeforeNext = remaining();
+          if (remBeforeNext > 0 && remBeforeNext >= effectiveMinCoalesceRemainingMs) {
+            nextJob = pullCompatibleJob(state, platform, cleanSlug);
+          }
+        }
+
+        if (!nextJob) {
+          deferredSettlements.push({ job, outcome });
+          break;
+        }
+
+        // Resolve the completed action immediately while keeping the window open for nextJob.
+        settleJob(job, outcome);
+        logger.info?.(
+          `[RedemptionBroker] ${slotId}/${platform}/${cleanSlug} coalescing ${nextJob.kind} into open window (${remaining()}ms remaining)`,
+        );
+
+        if (typeof resetChannelState === 'function') {
+          const resetBudget = remaining();
+          if (resetBudget <= 0 || resetBudget < effectiveMinCoalesceRemainingMs) {
+            state.queue.push(nextJob);
+            break;
+          }
+          try {
+            const resetRes = await raceWithDeadline(
+              resetChannelState(stream, {
+                slotId,
+                platform,
+                login: cleanSlug,
+                prevKind: job.kind,
+                nextKind: nextJob.kind,
+                prevOutcome: outcome,
+                actionIndex: actionCount,
+              }),
+              resetBudget,
+              nextJob.task,
+            );
+            if (resetRes && resetRes.__aborted) {
+              deferredSettlements.push({ job: nextJob, outcome: { ok: false, detail: resetRes.__aborted } });
+              break;
+            }
+            if (resetRes && resetRes.__timedOut) {
+              state.queue.push(nextJob);
+              break;
+            }
+          } catch (error) {
+            logger.warn?.(`[RedemptionBroker] Reset state failed for ${slotId}/${platform}/${cleanSlug}:`, error);
+          }
+          if (disposed || nextJob.task.cancelled) {
+            deferredSettlements.push({
+              job: nextJob,
+              outcome: { ok: false, detail: disposed ? 'disposed' : nextJob.task.reason },
+            });
+            break;
+          }
+          if (!isStreamAlive(stream)) {
+            state.queue.push(nextJob);
+            break;
+          }
+          const remAfterReset = remaining();
+          if (remAfterReset <= 0 || remAfterReset < effectiveMinCoalesceRemainingMs) {
+            state.queue.push(nextJob);
+            break;
+          }
+        }
+
+        currentJob = nextJob;
+      }
     } catch (error) {
       logger.warn?.(`[RedemptionBroker] ${slotId}/${platform}/${cleanSlug} failed:`, error);
-      return { ok: false, detail: error?.message || 'broker-error' };
+      if (currentJob && !currentJob.settled) {
+        deferredSettlements.push({
+          job: currentJob,
+          outcome: { ok: false, detail: error?.message || 'broker-error' },
+        });
+        currentJob = null;
+      }
     } finally {
       activeBySlot.delete(slotId);
       if (stream) {
@@ -311,132 +787,96 @@ function createRedemptionBroker({
           wallAt: Date.now(),
         });
       }
+      if (currentJob && !currentJob.settled) {
+        deferredSettlements.push({ job: currentJob, outcome: { ok: false, detail: 'broker-error' } });
+      }
+      for (const item of deferredSettlements) {
+        settleJob(item.job, item.outcome);
+      }
     }
+  }
+
+  async function drainSlotQueue(slotId, state) {
+    try {
+      while (true) {
+        const firstJob = popNextJob(state);
+        if (!firstJob) break;
+
+        await waitSlotCooldown(slotId, firstJob.task);
+        if (disposed || firstJob.task.cancelled) {
+          settleJob(firstJob, { ok: false, detail: disposed ? 'disposed' : firstJob.task.reason });
+          continue;
+        }
+
+        await runCoalescedWindowSession(slotId, state, firstJob);
+      }
+    } finally {
+      state.running = false;
+      if (disposed) {
+        while (state.queue.length > 0) {
+          const leftover = state.queue.shift();
+          settleJob(leftover, { ok: false, detail: 'disposed' });
+        }
+        slotQueues.delete(slotId);
+      } else if (state.queue.length > 0) {
+        state.running = true;
+        void drainSlotQueue(slotId, state);
+      } else {
+        slotQueues.delete(slotId);
+      }
+    }
+  }
+
+  function enqueueJob(jobSpec) {
+    if (disposed) {
+      return Promise.resolve({ ok: false, detail: 'disposed' });
+    }
+    let resolveFn;
+    const promise = new Promise((resolve) => {
+      resolveFn = resolve;
+    });
+    const task = createTaskHandle(jobSpec.slotId);
+    const untrack = trackSlotTask(jobSpec.slotId, task);
+    const job = {
+      ...jobSpec,
+      task,
+      untrack,
+      resolve: resolveFn,
+      settled: false,
+    };
+    const state = getSlotState(job.slotId, { create: true });
+    state.queue.push(job);
+    if (!state.running) {
+      state.running = true;
+      void drainSlotQueue(job.slotId, state);
+    }
+    return promise;
   }
 
   function redeem({ slotId, platform, login, name, plan, onConfirmClick = null }) {
     if (!slotId || !platform || !plan) {
       return Promise.resolve({ ok: false, detail: 'invalid-redeem-request' });
     }
+    if (disposed) {
+      return Promise.resolve({ ok: false, detail: 'disposed' });
+    }
     const targetLogin = login || plan.login;
-    const targetName = name || plan.channel || targetLogin;
+    const cleanSlug = cleanLogin(targetLogin);
+    if (!cleanSlug) {
+      return Promise.resolve({ ok: false, detail: 'invalid-channel' });
+    }
+    const targetName = name || plan.channel || cleanSlug;
+    const displayName = (typeof targetName === 'string' && targetName.trim()) ? targetName.trim() : cleanSlug;
 
-    return enqueueForSlot(slotId, (task) => (
-      withTransientStream({ slotId, platform, login: targetLogin, name: targetName }, task, async ({
-        stream,
-        elapsed,
-        remaining,
-      }) => {
-        const readinessBudget = Math.min(readinessTimeoutMs, maxOpenMs);
-        let gateRounds = 0;
-        let popupDismissRounds = 0;
-
-        while (!task.cancelled && !disposed) {
-          const budgetLeft = remaining();
-          if (budgetLeft <= 0) {
-            return { ok: false, detail: 'timeout' };
-          }
-          const probe = await raceWithDeadline(probeChannelWindow(stream), budgetLeft, task);
-          if (probe && probe.__aborted) return { ok: false, detail: probe.__aborted };
-          if (probe && probe.__timedOut) return { ok: false, detail: 'timeout' };
-
-          if (probe?.loggedIn === false) {
-            return { ok: false, detail: 'signed-out' };
-          }
-
-          // Detect and handle blocking popups before attempting redemption.
-          const popups = Array.isArray(probe?.blockingPopups) ? probe.blockingPopups : [];
-          const hasBlockingPopups = popups.length > 0;
-          if (hasBlockingPopups) {
-            const { dismissed, actionRequired } = dismissBlockingPopups(stream, probe, clickPoint);
-            if (dismissed > 0) {
-              recordPopupEvent(slotId, 'auto-dismissed',
-                actionRequired?.description || `Dismissed ${dismissed} popup(s)`);
-              logger.info?.(
-                `[RedemptionBroker] ${slotId}/${platform} auto-dismissed ${dismissed} popup(s)`,
-              );
-            }
-            if (actionRequired) {
-              break;
-            }
-            popupDismissRounds += 1;
-            if (popupDismissRounds >= MAX_POPUP_DISMISS_ROUNDS) {
-              break;
-            }
-            // Wait for the popup to close and page to settle before re-probing.
-            await waitMs(POPUP_DISMISS_WAIT_MS, task);
-            continue;
-          }
-
-          const clickedGates = gateRounds < 2 ? clickGates(stream, probe, clickPoint) : 0;
-          if (clickedGates > 0) gateRounds += 1;
-
-          // Wait for the clickable channel points button to mount, not only the navbar user
-          // menu: Twitch mounts user-menu-toggle seconds before community-points-summary, and
-          // Kick mounts chat-input before channel-points-button finishes loading.
-          const authOrBalanceReady = probe?.loggedIn === true || Number.isFinite(probe?.balance);
-          const pointsReady = probe?.hasPointsButton === true
-            ? authOrBalanceReady
-            : (probe?.hasPointsButton === undefined && Number.isFinite(probe?.balance));
-          if (pointsReady && clickedGates === 0) {
-            break;
-          }
-          const readinessLeft = readinessBudget - elapsed();
-          if (readinessLeft <= 0) {
-            break;
-          }
-          const sleepFor = Math.min(pollIntervalMs, readinessLeft, remaining());
-          if (sleepFor <= 0) break;
-          await waitMs(sleepFor, task);
-        }
-
-        if (task.cancelled || disposed) {
-          return { ok: false, detail: disposed ? 'disposed' : task.reason };
-        }
-        const redeemBudget = remaining();
-        if (redeemBudget <= 0) {
-          return { ok: false, detail: 'timeout' };
-        }
-
-        const outcome = await raceWithDeadline(
-          runRedeemSteps(stream, plan, onConfirmClick),
-          redeemBudget,
-          task,
-        );
-        if (outcome && outcome.__aborted) return { ok: false, detail: outcome.__aborted };
-        if (outcome && outcome.__timedOut) return { ok: false, detail: 'timeout' };
-        if (!outcome || typeof outcome !== 'object') {
-          return { ok: false, detail: 'no-redeem-result' };
-        }
-        const normalizedOutcome = { ...outcome, ok: Boolean(outcome.ok) };
-        if (
-          !normalizedOutcome.ok &&
-          normalizedOutcome.detail === 'rewards-panel-missing'
-        ) {
-          const finalProbe = await raceWithDeadline(probeChannelWindow(stream), remaining(), task);
-          const finalPopups = Array.isArray(finalProbe?.blockingPopups) ? finalProbe.blockingPopups : [];
-          const blocker = finalPopups.find((popup) => (
-            popup &&
-            ACTIONABLE_POPUP_TYPES.has(popup.type) &&
-            typeof popup.description === 'string'
-          ));
-          if (blocker) {
-            recordPopupEvent(slotId, 'action-required', blocker.description);
-            logger.warn?.(
-              `[RedemptionBroker] ${slotId}/${platform} action required: ${blocker.description}`,
-            );
-            return {
-              ...normalizedOutcome,
-              detail: 'popup-action-required',
-              popupType: blocker.type || 'unknown',
-              popupDescription: blocker.description,
-              popupAutoDismissed: popupDismissRounds,
-            };
-          }
-        }
-        return normalizedOutcome;
-      })
-    ));
+    return enqueueJob({
+      kind: 'redeem',
+      slotId,
+      platform,
+      login: cleanSlug,
+      name: displayName,
+      plan,
+      onConfirmClick,
+    });
   }
 
   function claimChest({ slotId, platform, login, name }) {
@@ -454,85 +894,14 @@ function createRedemptionBroker({
       return existing;
     }
 
-    const claimPromise = enqueueForSlot(slotId, (task) => (
-      withTransientStream({ slotId, platform, login: cleanSlug, name }, task, async ({
-        stream,
-        elapsed,
-        remaining,
-      }) => {
-        const chestBudget = Math.min(CHEST_FIND_TIMEOUT_MS, maxOpenMs);
-        let popupDismissRounds = 0;
-
-        while (!task.cancelled && !disposed) {
-          const budgetLeft = Math.min(chestBudget - elapsed(), remaining());
-          if (budgetLeft <= 0) break;
-
-          const probe = await raceWithDeadline(probeChannelWindow(stream), budgetLeft, task);
-          if (probe && probe.__aborted) return { ok: false, detail: probe.__aborted };
-          if (probe && probe.__timedOut) break;
-
-          // Detect and handle blocking popups before looking for the chest.
-          const popups = Array.isArray(probe?.blockingPopups) ? probe.blockingPopups : [];
-          if (popups.length > 0) {
-            const { dismissed, actionRequired } = dismissBlockingPopups(stream, probe, clickPoint);
-            if (dismissed > 0) {
-              recordPopupEvent(slotId, 'auto-dismissed',
-                actionRequired?.description || `Dismissed ${dismissed} popup(s)`);
-              logger.info?.(
-                `[RedemptionBroker] ${slotId}/${platform} auto-dismissed ${dismissed} popup(s)`,
-              );
-            }
-            if (actionRequired) {
-              popupDismissRounds = MAX_POPUP_DISMISS_ROUNDS;
-            }
-            if (dismissed > 0 && popupDismissRounds < MAX_POPUP_DISMISS_ROUNDS) {
-              popupDismissRounds += 1;
-              await waitMs(POPUP_DISMISS_WAIT_MS, task);
-              continue;
-            }
-          }
-
-          clickGates(stream, probe, clickPoint);
-
-          const clicks = Array.isArray(probe?.clicks) ? probe.clicks : [];
-          const chestClick = clicks.find((c) => c && c.reason === 'chest');
-          if (chestClick) {
-            clickPoint(stream, chestClick);
-            const finalProbeReserveMs = Math.min(250, Math.max(25, Math.floor(maxOpenMs * 0.2)));
-            const settleMs = Math.min(
-              CHEST_POST_CLICK_WAIT_MS,
-              Math.max(0, remaining() - finalProbeReserveMs),
-            );
-            if (settleMs > 0) {
-              await waitMs(settleMs, task);
-            }
-            if (task.cancelled || disposed) {
-              return { ok: false, detail: disposed ? 'disposed' : task.reason };
-            }
-            let updatedBalance = Number.isFinite(probe?.balance) ? Math.round(probe.balance) : null;
-            const finalBudget = Math.max(finalProbeReserveMs, remaining());
-            const finalProbe = await raceWithDeadline(probeChannelWindow(stream), finalBudget, task);
-            if (finalProbe && !finalProbe.__aborted && !finalProbe.__timedOut && Number.isFinite(finalProbe.balance)) {
-              updatedBalance = Math.round(finalProbe.balance);
-            }
-            return { ok: true, balance: updatedBalance };
-          }
-
-          if (probe?.loggedIn === false) {
-            return { ok: false, detail: 'signed-out' };
-          }
-
-          const nextWait = Math.min(pollIntervalMs, chestBudget - elapsed(), remaining());
-          if (nextWait <= 0) break;
-          await waitMs(nextWait, task);
-        }
-
-        if (task.cancelled || disposed) {
-          return { ok: false, detail: disposed ? 'disposed' : task.reason };
-        }
-        return { ok: false, detail: 'chest-not-found' };
-      })
-    )).finally(() => {
+    const displayName = (typeof name === 'string' && name.trim()) ? name.trim() : cleanSlug;
+    const claimPromise = enqueueJob({
+      kind: 'chest',
+      slotId,
+      platform,
+      login: cleanSlug,
+      name: displayName,
+    }).finally(() => {
       if (inFlightClaims.get(dedupeKey) === claimPromise) {
         inFlightClaims.delete(dedupeKey);
       }
@@ -561,11 +930,18 @@ function createRedemptionBroker({
 
   function isBusy(slotId) {
     if (slotId !== undefined) {
-      return Boolean(activeBySlot.has(slotId) || (tasksBySlot.get(slotId)?.size > 0));
+      return Boolean(
+        activeBySlot.has(slotId)
+        || (tasksBySlot.get(slotId)?.size > 0)
+        || (slotQueues.get(slotId)?.queue.length > 0),
+      );
     }
     if (activeBySlot.size > 0) return true;
     for (const set of tasksBySlot.values()) {
       if (set.size > 0) return true;
+    }
+    for (const state of slotQueues.values()) {
+      if (state.queue.length > 0) return true;
     }
     return false;
   }
@@ -575,6 +951,14 @@ function createRedemptionBroker({
     if (tasks) {
       for (const task of [...tasks]) {
         task.cancel(reason);
+      }
+    }
+    const state = slotQueues.get(slotId);
+    if (state && state.queue.length > 0) {
+      const detail = disposed ? 'disposed' : reason;
+      while (state.queue.length > 0) {
+        const queued = state.queue.shift();
+        settleJob(queued, { ok: false, detail });
       }
     }
     const prefix = `${slotId}:`;
@@ -588,15 +972,24 @@ function createRedemptionBroker({
   function dispose() {
     if (disposed) return;
     disposed = true;
-    for (const slotId of new Set([...tasksBySlot.keys(), ...activeBySlot.keys()])) {
+    const allSlots = new Set([
+      ...tasksBySlot.keys(),
+      ...activeBySlot.keys(),
+      ...slotQueues.keys(),
+    ]);
+    for (const slotId of allSlots) {
       cancelSlot(slotId, 'disposed');
     }
     inFlightClaims.clear();
+    popupStatsBySlot.clear();
   }
 
   function getPopupStats(slotId) {
     if (slotId) {
-      return popupStatsBySlot.get(slotId) || { autoDismissed: 0, actionRequired: 0, lastPopupDescription: null };
+      const stats = popupStatsBySlot.get(slotId);
+      return stats
+        ? { ...stats }
+        : { autoDismissed: 0, actionRequired: 0, lastPopupDescription: null };
     }
     const total = { autoDismissed: 0, actionRequired: 0, lastPopupDescription: null };
     for (const stats of popupStatsBySlot.values()) {
@@ -621,6 +1014,7 @@ function createRedemptionBroker({
 }
 
 module.exports = {
+  DEFAULT_MIN_COALESCE_REMAINING_MS,
   createRedemptionBroker,
   dismissBlockingPopups,
 };

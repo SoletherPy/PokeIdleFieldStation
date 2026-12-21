@@ -1,6 +1,6 @@
 # PokeIdle Field Station — Wiki italiana
 
-> **Versione:** 0.4.3
+> **Versione:** 0.4.5
 
 PokeIdle Field Station è un client desktop Electron locale con quattro sessioni PokeIdle isolate: **Main**, **Farm 1**, **Farm 2** e **Farm 3**. Include Dashboard, Route Scout, automazioni per account, Stream Farm, layout a griglia e controlli avanzati di memoria.
 
@@ -43,4 +43,4 @@ PokeIdle Field Station è un client desktop Electron locale con quattro sessioni
 
 ## Sicurezza
 
-Le sessioni dei quattro account sono isolate. Non copiare cookie, credenziali o cartelle partition. Reset settings non cancella i login. Stream Farm e le automazioni possono essere rilevate o limitate da PokeIdle, Twitch o Kick; usarle è a proprio rischio.
+Le sessioni dei quattro account sono isolate. Non copiare cookie, credenziali o cartelle partizione. Ripristinare le impostazioni non cancella i login. Stream Farm e le automazioni possono essere rilevate o limitate da PokeIdle, Twitch o Kick; usarle è a proprio rischio.
