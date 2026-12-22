@@ -942,3 +942,140 @@ test('page-scripts detects occluded opener/consent buttons, prefers foreground R
   assert.equal(scrolledOpener.found, true);
   assert.equal(scrolledOpener.scrolled, true);
 });
+
+test('page-scripts Twitch locate ignores Error #2000 player gates and extension dialogs when checking rewards panel', () => {
+  // In brokerOnly mode Twitch blocks HLS media segments, so the video player mounts an inline
+  // Error #2000 [role="dialog"] alongside extension popover dialogs before the rewards panel opens.
+  const closedDom = makeMiniDom([
+    { tag: 'button', attrs: { 'data-a-target': 'user-menu-toggle' } },
+    {
+      tag: 'div',
+      cls: 'video-player',
+      attrs: { 'data-a-target': 'video-player' },
+      children: [
+        {
+          tag: 'div',
+          cls: 'Attached-sc-go6eno-0 eDIDnV',
+          attrs: { role: 'dialog', 'aria-labelledby': 'popover-extensions-header' },
+          rect: { left: 10, top: 10, width: 220, height: 120 },
+          text: 'Deadlock Match Overlay',
+        },
+        {
+          tag: 'div',
+          cls: 'content-overlay-gate__content content-overlay-gate__content--full',
+          attrs: {
+            role: 'dialog',
+            'aria-labelledby': 'content-overlay-gate-text',
+            'data-a-target': 'player-overlay-content-gate',
+          },
+          rect: { left: 50, top: 200, width: 556, height: 152 },
+          children: [
+            { tag: 'div', attrs: { role: 'alert' }, text: 'There was a network error. Please try again. (Error #2000)' },
+            { tag: 'button', text: 'Reload Player', rect: { left: 260, top: 290, width: 120, height: 32 } },
+          ],
+        },
+      ],
+    },
+    {
+      tag: 'div',
+      cls: 'generic-promo',
+      attrs: { role: 'dialog' },
+      rect: { left: 100, top: 100, width: 300, height: 160 },
+      children: [{ tag: 'button', text: 'Dismiss' }],
+    },
+    {
+      tag: 'div',
+      attrs: { 'data-test-selector': 'community-points-summary' },
+      children: [{
+        tag: 'button',
+        attrs: { 'aria-label': 'Bits and Points Balances' },
+        rect: { left: 630, top: 447, width: 100, height: 32 },
+        children: [{ tag: 'div', attrs: { 'data-test-selector': 'copo-balance-string' }, text: '1,390' }],
+      }],
+    },
+  ], { href: 'https://www.twitch.tv/clovaobengala' });
+
+  const opener = closedDom.run(buildLocateScript({ platform: 'twitch', mode: 'opener' }));
+  assert.equal(opener.found, true);
+  assert.equal(opener.panelOpen, false, 'Error #2000 and unrelated dialogs must never report panelOpen: true');
+  assert.deepEqual(opener.point, { x: 680, y: 463 });
+
+  const rewardBeforeOpen = closedDom.run(buildLocateScript({
+    platform: 'twitch',
+    mode: 'reward',
+    type: 'xp',
+    cost: 300,
+    keyword: '\\bxp\\b',
+  }));
+  assert.equal(rewardBeforeOpen.found, false);
+  assert.equal(rewardBeforeOpen.detail, 'rewards-panel-missing');
+
+  const resultAfterClose = closedDom.run(buildLocateScript({ platform: 'twitch', mode: 'result' }));
+  assert.equal(resultAfterClose.found, true);
+  assert.equal(resultAfterClose.panelOpen, false);
+  assert.equal(resultAfterClose.errorText, null, 'player overlay alert must not be treated as a redemption error');
+
+  // Once the actual Twitch rewards dialog opens alongside Error #2000, opener reports panelOpen: true
+  // and mode: reward finds the PokeIdle item (even via a generic [role="dialog"] fallback carrying rewards markers).
+  const openFallbackDom = makeMiniDom([
+    {
+      tag: 'div',
+      cls: 'video-player',
+      children: [{
+        tag: 'div',
+        attrs: {
+          role: 'dialog',
+          'aria-labelledby': 'content-overlay-gate-text',
+          'data-a-target': 'player-overlay-content-gate',
+        },
+        rect: { left: 50, top: 200, width: 556, height: 152 },
+        text: 'There was a network error. Please try again. (Error #2000)',
+      }],
+    },
+    {
+      tag: 'div',
+      attrs: { 'data-test-selector': 'community-points-summary' },
+      children: [{
+        tag: 'button',
+        attrs: { 'aria-label': 'Bits and Points Balances' },
+        rect: { left: 630, top: 447, width: 100, height: 32 },
+        children: [{ tag: 'div', attrs: { 'data-test-selector': 'copo-balance-string' }, text: '1,390' }],
+      }],
+    },
+    {
+      tag: 'div',
+      attrs: { role: 'dialog' },
+      rect: { left: 620, top: 100, width: 324, height: 378 },
+      children: [{
+        tag: 'div',
+        cls: 'rewards-list',
+        children: [{
+          tag: 'div',
+          cls: 'rewardListItem--abc',
+          children: [
+            {
+              tag: 'button',
+              rect: { left: 640, top: 160, width: 92, height: 92 },
+              children: [
+                { tag: 'img', attrs: { alt: 'Bônus +15% XP PokeIdle' } },
+                { tag: 'div', attrs: { 'data-test-selector': 'cost' }, children: [{ tag: 'p', text: '300' }] },
+              ],
+            },
+            { tag: 'p', attrs: { title: 'Bônus +15% XP PokeIdle' }, text: 'Bônus +15% XP PokeIdle' },
+          ],
+        }],
+      }],
+    },
+  ], { href: 'https://www.twitch.tv/clovaobengala' });
+
+  assert.equal(openFallbackDom.run(buildLocateScript({ platform: 'twitch', mode: 'opener' })).panelOpen, true);
+  const foundReward = openFallbackDom.run(buildLocateScript({
+    platform: 'twitch',
+    mode: 'reward',
+    type: 'xp',
+    cost: 300,
+    keyword: '\\bxp\\b',
+  }));
+  assert.equal(foundReward.found, true);
+  assert.equal(foundReward.title, 'Bônus +15% XP PokeIdle');
+});

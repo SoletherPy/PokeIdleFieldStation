@@ -4,6 +4,12 @@ All notable changes to PokeIdle Field Station are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-22
+
+### Fixed
+
+- **Twitch `brokerOnly` redemption panel detection & timeouts (`electron/stream-farm/`)**: tightened Twitch `panel()` and `mode: 'result'` dialog checks in `page-scripts.js` so inline video player `Error #2000` gates (`player-overlay-content-gate`, `content-overlay-gate-text`, `.video-player`) and extension overlays (`popover-extensions-header`) are never mistaken for an open Channel Points rewards panel or redemption error when HLS segments are blocked, and increased `RedemptionBroker` default `readinessTimeoutMs` (`18 s` → `26 s`, capped at 60% of `maxOpenMs`) and `CHEST_FIND_TIMEOUT_MS` (`20 s` → `28 s`) so `community-points-summary` has time to mount under multi-account `brokerOnly` load.
+
 ## [0.4.5] - 2026-12-21
 
 ### Changed

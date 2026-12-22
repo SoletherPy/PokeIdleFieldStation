@@ -1,6 +1,6 @@
 # PokeIdle Field Station — Wiki italiana
 
-> **Versione:** 0.4.5
+> **Versione:** 0.4.6
 
 PokeIdle Field Station è un client desktop Electron locale con quattro sessioni PokeIdle isolate: **Main**, **Farm 1**, **Farm 2** e **Farm 3**. Include Dashboard, Route Scout, automazioni per account, Stream Farm, layout a griglia e controlli avanzati di memoria.
 

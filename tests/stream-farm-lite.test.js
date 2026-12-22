@@ -953,7 +953,7 @@ function createHybridFakeElectron({
         return null;
       }
       const options = JSON.parse(trimmed.slice(trimmed.lastIndexOf(')(') + 2, -1));
-      return options.mode ? locate(options, this) : { liveSignal: true, ...probe(options, this) };
+      return options.mode ? locate(options, this) : { liveSignal: true, ...(await probe(options, this)) };
     }
   }
 
@@ -4742,4 +4742,61 @@ test('brokerOnly mode blocks only verified HLS media segments per-webContents (i
   assert.equal(customBrokerWin.options.webPreferences.autoplayPolicy, 'document-user-activation-required');
   assert.equal(customBrokerWin.webContents.fps, 15);
   farm2.dispose();
+});
+
+test('RedemptionBroker default readiness and chest timeouts tolerate 22s Twitch brokerOnly mount latency inside maxOpenMs', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+
+  let openedAt = 0;
+  let redeemCalled = false;
+  let chestClicked = false;
+  const broker = createRedemptionBroker({
+    openChannelWindow: () => {
+      openedAt = Date.now();
+      return { id: 1, win: { isDestroyed: () => false }, wc: { isDestroyed: () => false } };
+    },
+    probeChannelWindow: () => {
+      const elapsed = Date.now() - openedAt;
+      if (elapsed < 22_000) {
+        return { loggedIn: true, hasPointsButton: false, balance: null, clicks: [] };
+      }
+      return {
+        loggedIn: true,
+        hasPointsButton: true,
+        balance: chestClicked ? 1450 : 1400,
+        clicks: chestClicked ? [] : [{ x: 640, y: 400, reason: 'chest' }],
+      };
+    },
+    runRedeemSteps: () => {
+      redeemCalled = true;
+      return { ok: true, title: 'Bônus +15% XP PokeIdle' };
+    },
+    clickPoint: (_stream, pt) => {
+      if (pt?.reason === 'chest') chestClicked = true;
+    },
+    destroyChannelWindow: () => {},
+    logger: { info() {}, warn() {} },
+    // Keep defaults for maxOpenMs (45s), readinessTimeoutMs (26s), and CHEST_FIND_TIMEOUT_MS (28s).
+  });
+
+  const redeemPromise = broker.redeem({
+    slotId: 'main',
+    platform: 'twitch',
+    login: 'clovaobengala',
+    plan: { type: 'xp', login: 'clovaobengala', cost: 300 },
+  });
+  const redeemRes = await settleWithFakeTimers(t, redeemPromise, 1_000, 40);
+  assert.equal(redeemCalled, true);
+  assert.equal(redeemRes.ok, true);
+
+  const chestPromise = broker.claimChest({
+    slotId: 'farm-1',
+    platform: 'twitch',
+    login: 'clovaobengala',
+  });
+  const chestRes = await settleWithFakeTimers(t, chestPromise, 1_000, 40);
+  assert.equal(chestClicked, true);
+  assert.deepEqual(chestRes, { ok: true, balance: 1450 });
+
+  broker.dispose();
 });

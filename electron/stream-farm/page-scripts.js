@@ -621,12 +621,50 @@ function streamPageLocate(options) {
       el.querySelector('[role="tooltip"], [data-radix-tooltip-content]')
     )
   ));
+  const hasVisiblePanelBox = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return true;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 10 && rect.height > 10;
+  };
   const twitchPanel = () => {
     const matches = Array.from(document.querySelectorAll(
       '.reward-center__content, [data-test-selector="reward-center-content"], #channel-points-reward-center-body, .reward-center-body, [aria-labelledby="channel-points-reward-center-header"]',
-    )).filter(isShown);
+    )).filter((el) => isShown(el) && hasVisiblePanelBox(el));
     // Prefer the last match so an entering transition view wins over an exiting one.
     return matches.length ? matches[matches.length - 1] : null;
+  };
+  const twitchRewardsMarkerSelector = [
+    '.rewards-list',
+    '.rewards-popover-header',
+    '[data-a-target="reward-filter-rewards"]',
+    '[data-a-target="reward-filter-all"]',
+    '[data-a-target="reward-center-onboarding"]',
+    '[data-test-selector="RequiredPoints"]',
+    '[data-test-selector*="reward-list-item" i]',
+    '[data-test-selector*="custom-reward" i]',
+    '[class*="rewardListItem" i]',
+    '[class*="reward-list-item" i]',
+    'img[src*="power-ups-and-rewards_ftue"]',
+  ].join(', ');
+  const isTwitchRewardsDialog = (d) => {
+    if (!d || typeof d.getAttribute !== 'function' || !hasVisiblePanelBox(d)) return false;
+    const labelledBy = d.getAttribute('aria-labelledby') || '';
+    if (
+      labelledBy === 'modal-root-header' ||
+      labelledBy === 'content-overlay-gate-text' ||
+      labelledBy === 'popover-extensions-header'
+    ) {
+      return false;
+    }
+    if (typeof d.matches === 'function' && d.matches(
+      '[id*="onetrust" i], [data-a-target*="consent" i], [data-a-target="player-overlay-content-gate"], [data-a-target="mature-content-gate"], [data-a-target="player-content-gate"]',
+    )) {
+      return false;
+    }
+    if (typeof d.closest === 'function' && d.closest('.video-player, [data-a-target="video-player"], [data-a-target="player-overlay-content-gate"]')) {
+      return false;
+    }
+    return typeof d.querySelector === 'function' && Boolean(d.querySelector(twitchRewardsMarkerSelector));
   };
   const kickPanel = () => {
     const el = document.querySelector('#rewards-panel');
@@ -660,11 +698,10 @@ function streamPageLocate(options) {
     const rect = el.getBoundingClientRect();
     return rect.height > 10 && rect.width > 10 ? el : null;
   };
+  // Never fall back to arbitrary Twitch dialogs (e.g. inline player Error #2000 gates or
+  // extension overlays), which would falsely report panelOpen: true and skip clicking the opener.
   const panel = () => (platform === 'twitch'
-    ? (twitchPanel() || dialogs().find((d) => (
-      !(typeof d.getAttribute === 'function' && d.getAttribute('aria-labelledby') === 'modal-root-header') &&
-      !(typeof d.matches === 'function' && d.matches('[id*="onetrust" i], [data-a-target*="consent" i]'))
-    )) || null)
+    ? (twitchPanel() || dialogs().find(isTwitchRewardsDialog) || null)
     : kickPanel());
   // Use a non-letter lookahead instead of \b so "Redeem300" (button text + inline cost) still matches.
   const redeemPattern = /^(redeem|resgatar|canjear|einl[oö]sen|[eé]changer|riscatta|confirm|confirmar)(?![a-z\u00c0-\u024f])/i;
@@ -719,7 +756,13 @@ function streamPageLocate(options) {
   const root = panel();
   if (mode === 'result') {
     const scope = root || document;
+    const isPlayerOverlayError = (el) => Boolean(
+      !root &&
+      typeof el?.closest === 'function' &&
+      el.closest('.video-player, [data-a-target="video-player"], [data-a-target="player-overlay-content-gate"]'),
+    );
     const alertEls = Array.from(scope.querySelectorAll('[role="alert"], [data-test-selector*="error" i]'))
+      .filter((el) => !isPlayerOverlayError(el))
       .concat(root ? Array.from(root.querySelectorAll('.tw-callout-message')) : [])
       .concat(platform === 'kick' ? Array.from(document.querySelectorAll('[data-sonner-toast][data-type="error"]')) : []);
     const errorText = alertEls

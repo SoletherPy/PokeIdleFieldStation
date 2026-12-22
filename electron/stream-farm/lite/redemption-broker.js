@@ -8,8 +8,13 @@
 
 const { cleanLogin } = require('../planner');
 
-const CHEST_FIND_TIMEOUT_MS = 20_000;
+// Twitch brokerOnly windows block HLS segments, which defers community-points-summary
+// mounting until after the player's ~9–11 s Error #2000 backoff (~15–22 s under multi-account
+// load). Keep readiness/chest budgets generous inside maxOpenMs (45 s) so opener + redeem still
+// have ~17–19 s of headroom.
+const CHEST_FIND_TIMEOUT_MS = 28_000;
 const CHEST_POST_CLICK_WAIT_MS = 1_200;
+const DEFAULT_READINESS_TIMEOUT_MS = 26_000;
 const DEFAULT_MIN_COALESCE_REMAINING_MS = 10_000;
 
 const FATAL_BLOCKER_DETAILS = new Set([
@@ -198,7 +203,7 @@ function createRedemptionBroker({
   maxOpenMs = 45_000,
   minCoalesceRemainingMs,
   pollIntervalMs = 1_200,
-  readinessTimeoutMs = 18_000,
+  readinessTimeoutMs,
   cooldownMs = 2_500,
 }) {
   if (typeof openChannelWindow !== 'function') {
@@ -214,6 +219,9 @@ function createRedemptionBroker({
     throw new Error('RedemptionBroker requires destroyChannelWindow');
   }
 
+  const effectiveReadinessTimeoutMs = Number.isFinite(readinessTimeoutMs)
+    ? Math.max(0, Math.round(readinessTimeoutMs))
+    : Math.min(DEFAULT_READINESS_TIMEOUT_MS, Math.floor(maxOpenMs * 0.6));
   const effectiveMinCoalesceRemainingMs = Number.isFinite(minCoalesceRemainingMs)
     ? Math.max(0, Math.round(minCoalesceRemainingMs))
     : Math.min(DEFAULT_MIN_COALESCE_REMAINING_MS, Math.floor(maxOpenMs * 0.25));
@@ -340,7 +348,7 @@ function createRedemptionBroker({
     const actionStartLogical = now();
     const actionStartWall = Date.now();
     const actionElapsed = () => Math.max(now() - actionStartLogical, Date.now() - actionStartWall);
-    const readinessBudget = Math.min(readinessTimeoutMs, maxOpenMs);
+    const readinessBudget = Math.min(effectiveReadinessTimeoutMs, maxOpenMs);
     let gateRounds = 0;
     let popupDismissRounds = 0;
     let unrecoverableBlocker = null;
