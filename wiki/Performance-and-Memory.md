@@ -34,6 +34,8 @@ The goal is lower hidden-slot RAM without disconnecting normal account storage o
 
 ## Resource Monitor
 
+![Resource Monitor](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-resource-monitor.png)
+
 Open **Resource Monitor** from the Dashboard or Settings.
 
 It provides:

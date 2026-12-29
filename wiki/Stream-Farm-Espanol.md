@@ -1,6 +1,6 @@
 # Farmeo de directos
 
-![Vista completa de Farmeo de Directos](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-stream-farm.png)
+![Vista completa de Farmeo de Directos](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-stream-farm-es.png)
 
 Stream Farm sigue canales oficiales de PokeIdle en Twitch y Kick y utiliza puntos de canal para bonos XP, Captura y Shiny.
 

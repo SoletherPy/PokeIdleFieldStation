@@ -1,6 +1,6 @@
 # Ajustes y actualizaciones
 
-![Página Ajustes completa](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-settings.png)
+![Página Ajustes completa](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-settings-es.png)
 
 ## Apariencia
 

@@ -1,6 +1,6 @@
 # Farm dirette
 
-![Vista completa di Farm Dirette](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-stream-farm.png)
+![Vista completa di Farm Dirette](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-stream-farm-it.png)
 
 Stream Farm segue i canali ufficiali PokeIdle su Twitch e Kick e utilizza i punti account per bonus XP, Cattura e Shiny.
 

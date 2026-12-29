@@ -1,6 +1,6 @@
 # Automazione
 
-![Pagina Automazione completa](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-automation.png)
+![Pagina Automazione completa](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-automation-it.png)
 
 Scegli l'account in **Configura account**. Le impostazioni sono separate per ogni account. Disattiva le automazioni prima di accedere con un altro utente nello stesso slot.
 
@@ -17,7 +17,7 @@ Usa **Avvia Caccia al Pokédex** per iniziare. La **Modalità intelligente** pri
 
 ## Mercato
 
-![Offerte e regole del Mercato](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-market.png)
+![Offerte e regole del Mercato](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-market-it.png)
 
 Verifica account, oggetto e valuta. Selezionare un'offerta ASK compila soltanto il campo **Prezzo massimo unitario**. La **Quantità totale** comprende le unità già acquistate. Se ne hai acquistate tre e imposti cinque, ne mancano due.
 

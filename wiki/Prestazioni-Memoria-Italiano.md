@@ -12,7 +12,7 @@ L'ibernazione scarica il renderer ma conserva il login su disco. Usa **Hibernate
 
 ## Resource Monitor
 
-![Monitor risorse completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-resource-monitor.png)
+![Monitor risorse completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-resource-monitor-it.png)
 
 Il Resource Monitor mostra memoria per processo, CPU, storage delle partition, Stream Farm e cache. Include **Trim RAM now** e **Clear all caches**.
 

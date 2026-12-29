@@ -1,6 +1,6 @@
 # Farm de lives
 
-![Visualização completa do Farm de Lives](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-stream-farm.png)
+![Visualização completa do Farm de Lives](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-stream-farm-pt-BR.png)
 
 O Stream Farm acompanha canais oficiais do PokeIdle na Twitch e Kick e usa pontos de canal para bônus XP, Captura e Shiny.
 

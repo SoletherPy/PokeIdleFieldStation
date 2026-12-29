@@ -1,6 +1,6 @@
 # Explorador de rotas
 
-![Explorador de rotas completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-route-scout.png)
+![Explorador de rotas completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-route-scout-pt-BR.png)
 
 O Route Scout avalia rotas sem controlar o jogo. Usa o estado da conta selecionada.
 

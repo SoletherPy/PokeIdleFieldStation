@@ -12,7 +12,7 @@ Se aparecer um ponto de exclamação ao lado de **Farm de Lives**, abra a págin
 
 ## Layouts
 
-![Layout 2×2 completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-grid.png)
+![Layout 2×2 completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-grid-pt-BR.png)
 
 Na barra da **Grade**, escolha **2×2** para ver as quatro contas, **Foco** para ampliar uma e manter as demais em uma faixa ou **1×2** para comparar duas contas. Confira o nome da conta nos controles rápidos antes de usá-los.
 

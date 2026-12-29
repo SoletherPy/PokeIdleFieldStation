@@ -154,19 +154,34 @@ async function replayGrid() {
 }
 
 // Use the same offline fixture to refresh the illustrated guides independently of timing.
-async function captureGuides({ evaluate, capture }) {
+async function captureGuides(driver) {
+  const { evaluate } = driver;
   await evaluate(prepareFixture);
+  for (const locale of ['en', 'es', 'it', 'pt-BR']) {
+    await evaluate(async language => {
+      const selector = document.getElementById('language');
+      selector.value = language;
+      selector.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise(resolve => setTimeout(resolve, 400));
+      if (document.documentElement.lang !== language) throw new Error('Missing locale ' + language);
+    }, locale);
+    const suffix = locale === 'en' ? '' : '-' + locale;
+    await captureLanguage(evaluate, name => driver.capture(name + suffix), locale);
+  }
+}
+
+async function captureLanguage(evaluate, capture, locale) {
   for (const [view, name] of [
     ['dashboard', 'dashboard'], ['grid', 'grid'], ['streams', 'stream-farm'],
     ['automation', 'automation'], ['market', 'market'], ['settings', 'settings'],
   ]) {
     await evaluate(showFixture, view);
     if (view === 'automation') {
-      await evaluate(() => {
-        if (document.getElementById('activity-streamKick').textContent !== 'Signed out') {
+      await evaluate(signedOut => {
+        if (document.getElementById('activity-streamKick').textContent !== signedOut) {
           throw new Error('Automation and Stream Farm must both show Main signed out of Kick');
         }
-      });
+      }, require('../electron/ui/locales/' + locale + '.json')['streams.status.signed-out']);
     }
     await capture('full-' + name);
   }
@@ -185,16 +200,6 @@ async function captureGuides({ evaluate, capture }) {
   });
   await capture('full-resource-monitor');
   await evaluate(() => document.querySelector('dialog[open]').close());
-  for (const locale of ['es', 'it', 'pt-BR']) {
-    await evaluate(async language => {
-      const selector = document.getElementById('language');
-      selector.value = language;
-      selector.dispatchEvent(new Event('change', { bubbles: true }));
-      await new Promise(resolve => setTimeout(resolve, 400));
-      if (document.documentElement.lang !== language) throw new Error('Missing locale ' + language);
-    }, locale);
-    await capture('full-dashboard-' + locale);
-  }
 }
 
 async function benchmark(output) {

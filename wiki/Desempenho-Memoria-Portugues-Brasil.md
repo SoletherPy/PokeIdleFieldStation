@@ -12,7 +12,7 @@ Hibernar descarrega o renderer e conserva o login. Use o botão da conta ou **Hi
 
 ## Monitor de recursos
 
-![Monitor de recursos completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-resource-monitor.png)
+![Monitor de recursos completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-resource-monitor-pt-BR.png)
 
 Mostra processos, CPU, partições, Stream Farm e armazenamento. Inclui **Trim RAM now** e **Clear all caches**.
 

@@ -1,6 +1,6 @@
 # Esploratore percorsi
 
-![Esploratore percorsi completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-route-scout.png)
+![Esploratore percorsi completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-route-scout-it.png)
 
 Route Scout è uno strumento passivo che valuta i percorsi usando lo stato reale dell'account selezionato.
 

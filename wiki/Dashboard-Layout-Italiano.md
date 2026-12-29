@@ -12,7 +12,7 @@ Se accanto a **Farm Dirette** compare un punto esclamativo, apri la pagina per i
 
 ## Layout
 
-![Layout 2×2 completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-grid.png)
+![Layout 2×2 completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-grid-it.png)
 
 Nella barra della **Griglia** scegli **2×2** per vedere tutti e quattro gli account, **Focus** per ingrandirne uno e tenere gli altri in una striscia oppure **1×2** per affiancarne due. Verifica il nome dell'account nei comandi rapidi prima di usarli.
 

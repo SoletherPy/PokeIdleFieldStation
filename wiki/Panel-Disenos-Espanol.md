@@ -12,7 +12,7 @@ Si aparece un signo de exclamación junto a **Farmeo de Directos**, abre la pág
 
 ## Diseños
 
-![Diseño 2×2 completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-grid.png)
+![Diseño 2×2 completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-grid-es.png)
 
 En la barra de **Cuadrícula**, elige **2×2** para ver las cuatro cuentas, **Enfoque** para ampliar una y mantener las demás en una tira, o **1×2** para comparar dos cuentas. Comprueba el nombre de la cuenta en los controles rápidos antes de usarlos.
 

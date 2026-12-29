@@ -12,7 +12,7 @@ Hibernar descarga el renderer y conserva el login. Puedes hibernar granjas desde
 
 ## Monitor de recursos
 
-![Monitor de recursos completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-resource-monitor.png)
+![Monitor de recursos completo](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-resource-monitor-es.png)
 
 Muestra procesos, CPU, particiones, Stream Farm y almacenamiento. Incluye **Trim RAM now** y **Clear all caches**.
 
