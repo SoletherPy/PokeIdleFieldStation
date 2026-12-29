@@ -277,8 +277,8 @@ async function checkControls() {
   await until(() => find('#quick-hibernate').textContent.includes('Farm 2'), 'Grid focus failed');
   click('#quick-hibernate');
   await until(() => find('[data-stage-slot="farm-2"].preview-stage'), 'Could not start the focused farm');
-  // Chromium queues the previous close event. Reopen immediately with motion
-  // off and hold the next capture until that event reaches every listener.
+  // Replay the previous close while capture is pending. On a slow display
+  // Chromium can deliver the real event after the 150 ms fallback has fired.
   await preview.saveConfig({ motionMode: 'off' });
   const { captureStageFrame, setOverlayOpen, hibernateFarmSlots } = preview;
   const issues = [];
@@ -304,15 +304,25 @@ async function checkControls() {
       captures.push(request);
       return request.promise;
     };
-    const closed = new Promise(resolve => palette.addEventListener('close', resolve, { once: true }));
+    const closed = new Promise(resolve => {
+      function onClose(event) {
+        if (!event.isTrusted) return;
+        palette.removeEventListener('close', onClose);
+        resolve();
+      }
+      palette.addEventListener('close', onClose);
+    });
     shortcut('Escape');
     overlay.length = 0;
     click('#open-command-palette');
     click('#open-command-palette');
-    await closed;
+    await Promise.resolve();
+    expect(captures.length === 1, 'Expected one pending Grid capture');
+    palette.dispatchEvent(new Event('close'));
     if (overlay.includes(true)) issues.push('detached Grid before capture');
     captures[0].resolve(frame(25));
     await until(() => palette.open, 'Palette reopen after capture');
+    await closed;
     if (search.getAttribute('aria-expanded') !== 'true' || !search.getAttribute('aria-activedescendant') ||
         document.activeElement !== search) issues.push('queued close cleared reopened selection');
     shortcut('Escape');
