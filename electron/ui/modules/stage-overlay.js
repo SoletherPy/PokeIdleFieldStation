@@ -32,16 +32,22 @@
       ? stageEl.getBoundingClientRect()
       : null;
     if (rect && rect.width > 0 && rect.height > 0) {
-      canvas.style.left = `${Math.round(rect.left)}px`;
-      canvas.style.top = `${Math.round(rect.top)}px`;
-      canvas.style.width = `${Math.round(rect.width)}px`;
-      canvas.style.height = `${Math.round(rect.height)}px`;
+      syncBounds({ x: rect.left, y: rect.top, width: rect.width, height: rect.height });
     } else {
       canvas.style.left = '0px';
       canvas.style.top = '0px';
       canvas.style.width = '100%';
       canvas.style.height = '100%';
     }
+  }
+
+  function syncBounds({ x, y, width, height }) {
+    const canvas = state.canvas;
+    if (!state.visible || !canvas?.style) return;
+    canvas.style.left = `${Math.round(x)}px`;
+    canvas.style.top = `${Math.round(y)}px`;
+    canvas.style.width = `${Math.round(width)}px`;
+    canvas.style.height = `${Math.round(height)}px`;
   }
 
   function clearCanvasMemory(canvas) {
@@ -90,6 +96,11 @@
     const canvas = state.canvas;
     if (!canvas) return { drawn: false, fallback: false };
 
+    // During a dialog handoff the native panes are already detached.
+    if (state.visible && canvas.classList?.contains?.('has-frame') && resolveStageActive()) {
+      return { drawn: true, fallback: false };
+    }
+
     const callToken = ++state.token;
     state.visible = true;
 
@@ -130,9 +141,13 @@
           try {
             const pixels = toClampedPixels(slot.buffer);
             const imageData = new ImageData(pixels, slot.bitmapWidth, slot.bitmapHeight);
+            if (slot.bitmapWidth === slot.width && slot.bitmapHeight === slot.height) {
+              ctx.putImageData(imageData, slot.x, slot.y);
+              drewAny = true;
+              continue;
+            }
             bmp = await createImageBitmap(imageData);
             if (callToken !== state.token || !state.visible || state.canvas !== canvas) {
-              bmp?.close?.();
               if (!state.visible || state.canvas !== canvas) {
                 clearCanvasMemory(canvas);
               }
@@ -198,6 +213,7 @@
     return {
       show,
       hide,
+      syncBounds,
       destroy,
     };
   }

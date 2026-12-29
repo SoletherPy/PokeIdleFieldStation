@@ -5,12 +5,26 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('pokeidleClient', {
   getState: () => ipcRenderer.invoke('client:get-state'),
   getLocales: () => ipcRenderer.invoke('client:get-locales'),
+  setLocale: (code) => ipcRenderer.invoke('client:set-locale', code),
   getPokemonList: (slotId) => ipcRenderer.invoke('client:get-pokemon-list', slotId),
   setViewMode: (mode) => ipcRenderer.invoke('client:set-view-mode', mode),
   setViewportBounds: (rect) => ipcRenderer.invoke('client:set-viewport-bounds', rect),
   setOverlayOpen: (open) => ipcRenderer.invoke('client:set-overlay-open', Boolean(open)),
   slotAction: (slotId, action) => ipcRenderer.invoke('client:slot-action', { slotId, action }),
   setAutoCapture: (slotId, enabled) => ipcRenderer.invoke('client:set-auto-capture', { slotId, enabled }),
+  setGameAutomation: (slotId, kind, options) => ipcRenderer.invoke(
+    'client:set-game-automation', { slotId, kind, options },
+  ),
+  getMarketItems: (slotId, welcomeRevision) => ipcRenderer.invoke('client:get-market-items', slotId, welcomeRevision),
+  watchMarket: (slotId, itemId, currency, force, summaryRevision, welcomeRevision) => ipcRenderer.invoke(
+    'client:watch-market', { slotId, itemId, currency, force, summaryRevision, welcomeRevision },
+  ),
+  onMarketChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, message) => callback(message);
+    ipcRenderer.on('client:market-changed', listener);
+    return () => ipcRenderer.removeListener('client:market-changed', listener);
+  },
   setAutoSwitchXp: (slotId, enabled) => ipcRenderer.invoke(
     'client:set-auto-switch-xp',
     { slotId, enabled },

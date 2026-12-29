@@ -3,6 +3,7 @@
 // Each glyph uses the same 24-unit drawing grid. Only keys from this table supply SVG data.
 const stationGlyph = (() => {
   const strokes = {
+    market: 'M3 3v18h18M6 15l5-6 4 3 6-8m-5 0h5v5',
     dashboard: 'M3 11 12 4l9 7M5.5 10v10H10v-6h4v6h4.5V10',
     grid: 'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
     automation: 'M13 2 5 13h6l-1 9 9-13h-7z',

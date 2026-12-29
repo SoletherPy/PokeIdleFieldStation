@@ -17,11 +17,14 @@ function createSessionSummary() {
   const pendingBallSpends = new Map();
 
   function isNumericPrice(value) {
-    return value !== undefined &&
-      value !== null &&
-      value !== '' &&
-      typeof value !== 'boolean' &&
-      Number.isFinite(Number(value));
+    return (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) &&
+      Number.isFinite(Number(value)) && Number(value) >= 0;
+  }
+
+  function ballCost(ball) {
+    if (isNumericPrice(ball?.priceGold)) return Number(ball.priceGold);
+    // A partial catalog can name a ball before its replacement cost arrives.
+    return (ball?.purchasable ?? ball?.compravel) === false ? 0 : null;
   }
 
   function start(timestamp = Date.now()) {
@@ -57,8 +60,8 @@ function createSessionSummary() {
     let changed = false;
     for (const [ballId, count] of pendingBallSpends) {
       const ball = ballCatalog.find((entry) => Number(entry?.id) === ballId);
-      if (!ball) continue;
-      const cost = isNumericPrice(ball.priceGold) ? Math.max(0, Number(ball.priceGold)) : 0;
+      const cost = ballCost(ball);
+      if (cost === null) continue;
       totals.spent += cost * count;
       totals.unpricedSpends -= count;
       pendingBallSpends.delete(ballId);
@@ -94,8 +97,9 @@ function createSessionSummary() {
         const ball = Array.isArray(ballCatalog)
           ? ballCatalog.find((entry) => Number(entry?.id) === ballId)
           : null;
-        if (ball) {
-          totals.spent += isNumericPrice(ball.priceGold) ? Math.max(0, Number(ball.priceGold)) : 0;
+        const cost = ballCost(ball);
+        if (cost !== null) {
+          totals.spent += cost;
         } else {
           totals.unpricedSpends += 1;
           if (Number.isSafeInteger(ballId) && ballId > 0) {
@@ -146,7 +150,7 @@ function createSessionSummary() {
     };
   }
 
-  return { start, reset, recordEvents, reconcileItemPrices, snapshot };
+  return { start, reset, recordEvents, reconcileItemPrices, reconcileBallPrices, snapshot };
 }
 
 module.exports = { MIN_RATE_DURATION_MS, createSessionSummary };

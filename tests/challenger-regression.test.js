@@ -293,8 +293,8 @@ test('Probe 1: config-store handles malformed nested objects, unfocusedFpsCap bo
   store.update({ ramGuard: null, watchdog: null, notifications: null });
   const reset = store.reset();
   assert.deepEqual(reset.windowBounds, { width: 1600, height: 950, x: 24, y: 36 });
-  assert.equal(reset.streamFarm.accounts.main.twitch.mode, 'browser');
-  assert.equal(reset.streamFarm.accounts['farm-1'].kick.mode, 'browser');
+  assert.equal(reset.streamFarm.accounts.main.twitch.mode, 'lite');
+  assert.equal(reset.streamFarm.accounts['farm-1'].kick.mode, 'lite');
   assert.equal(reset.theme, 'lookout');
 });
 

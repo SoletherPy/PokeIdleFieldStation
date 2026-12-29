@@ -219,6 +219,28 @@ test('Scout worker thread returns the same results as the main-process evaluatio
   }
 });
 
+test('Scout evaluates routes using only files unpacked by the desktop build', async t => {
+  const root = path.join(__dirname, '..');
+  const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'station-worker-'));
+  t.after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5 }));
+  for (const pattern of require('../package.json').build.asarUnpack) {
+    if (!pattern.startsWith('electron/')) continue;
+    const relative = pattern.replace(/\/\*\*$/, '');
+    fs.cpSync(path.join(root, relative), path.join(temp, 'app.asar.unpacked', relative), { recursive: true });
+  }
+  const workerPath = resolveScoutWorkerPath(path.join(temp, 'app.asar', 'electron'));
+  const client = createScoutWorkerClient({ workerPath });
+  try {
+    const job = createWorkerJob(createScoutFixture(), {
+      runSync: () => assert.fail('The packaged worker fell back to the main process'),
+    });
+    assert.equal((await client.evaluate(job)).ready, true);
+    assert.equal(client.usingWorker, true);
+  } finally {
+    client.dispose();
+  }
+});
+
 test('Scout worker coalesces queued UI requests so only the latest one runs', async () => {
   const fixture = createScoutFixture();
   const client = createScoutWorkerClient({ logger: { warn() {} } });
@@ -745,6 +767,19 @@ test('Auto Switch XP recovers when an accepted hunt switch never changes the rou
   timers[1].run();
   assert.equal(arrived.autoSwitchXp.pendingRequestId, null);
   assert.equal(applied.length, 1);
+
+  // A different destination may be waiting on an inherited Chase trip.
+  // Its deadline must wake XP even if no state packet follows the handoff.
+  const changed = {
+    player: { huntSlug: 'old-route' },
+    autoSwitchXp: { bestSlug: 'new-route', pendingSlug: 'in-transit', pendingRequestId: 10 },
+  };
+  scheduleAccepted('main', changed, 10, 1250);
+  assert.equal(timers[2].delay, 1250);
+  timers[2].run();
+  assert.equal(changed.autoSwitchXp.pendingRequestId, null);
+  assert.deepEqual(applied.at(-1), ['main', changed]);
+  assert.equal(warnings.length, 1);
 });
 
 test('Auto Redeem Pass waits minutes for an accepted claim and retries only a lost result', () => {
@@ -972,7 +1007,7 @@ function loadSocketBridge() {
   return context.module.exports;
 }
 
-test('game socket bridge moves packets to a private MessageChannel once the preload acknowledges it', async () => {
+test('game socket bridge moves packets to a private MessageChannel once the preload acknowledges it', { timeout: 5000 }, async () => {
   const buildScript = loadSocketBridge();
   const windowMessages = [];
   const transferred = [];
@@ -1008,41 +1043,33 @@ test('game socket bridge moves packets to a private MessageChannel once the prel
   assert.equal(windowMessages[0].transport, 'port');
   const preloadPort = transferred[0];
   const portMessages = [];
-  let acknowledgeBridge;
-  let acknowledgementTimeout;
-  const bridgeAcknowledged = new Promise((resolve) => {
-    acknowledgeBridge = () => {
-      clearTimeout(acknowledgementTimeout);
-      resolve();
-    };
-  });
+  const ack = Promise.withResolvers();
+  const welcome = Promise.withResolvers();
+  const sent = Promise.withResolvers();
   preloadPort.onmessage = (event) => {
     portMessages.push(event.data);
-    if (event.data?.kind === 'bridge-acknowledged') acknowledgeBridge();
+    if (event.data?.kind === 'bridge-acknowledged') ack.resolve();
+    if (event.data?.packetType === 'welcome') welcome.resolve(event.data.socketRevision);
+    if (event.data?.kind === 'game-send-result') sent.resolve();
   };
   try {
     preloadPort.postMessage({ __pifmSecret: 'port-secret', kind: 'bridge-ack' });
-    await Promise.race([
-      bridgeAcknowledged,
-      new Promise((_, reject) => {
-        acknowledgementTimeout = setTimeout(
-          () => reject(new Error('MessageChannel bridge acknowledgement timed out')),
-          2_000,
-        );
-      }),
-    ]);
+    await ack.promise;
 
     const socket = new window.WebSocket('wss://pokeidle.io/game');
     for (const listener of socket.listeners.get('message') || []) {
+      listener({ data: JSON.stringify({ t: 'welcome', estado: {} }) });
       listener({ data: JSON.stringify({ t: 'campo', mobs: [] }) });
     }
+    const socketRevision = await welcome.promise;
     preloadPort.postMessage({
       __pifmSecret: 'port-secret',
       kind: 'send-game-packet',
+      socketRevision,
       requestId: 5,
       packet: { t: 'hunt.select', slug: 'kanto-route-1' },
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await sent.promise;
 
     assert.equal(windowMessages.length, 1, 'packets no longer go through window.postMessage');
     assert.ok(portMessages.some((message) => message.kind === 'ws-packet' && message.packetType === 'campo'));

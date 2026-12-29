@@ -143,7 +143,10 @@ function sendPerformancePolicy(runtime, slotId, webContents, config = {}, option
     ? config.lowRamMode
     : defaults.lowRamMode;
   const fpsCap = resolveEffectiveFpsCap(slotId, config, windowFocused, opts.viewMode);
-  const ultraSaver = !runtime.attached || windowHidden;
+  // A dialog covers the selected Grid without changing the user's selection.
+  // Switching the game itself to Ultra and back can leave a black frame.
+  const covered = opts.viewMode === 'grid' && runtime.lastLayout?.visible;
+  const ultraSaver = (!runtime.attached && !covered) || windowHidden;
   const policyKey = `${fpsCap}:${lowRamMode}:${ultraSaver}`;
 
   if (
@@ -180,6 +183,12 @@ function sendPerformancePolicy(runtime, slotId, webContents, config = {}, option
   }
 }
 
+function setSlotBackgroundThrottling(runtime, enabled) {
+  if (runtime.appliedBackgroundThrottling === enabled) return;
+  runtime.view.webContents.setBackgroundThrottling?.(enabled);
+  runtime.appliedBackgroundThrottling = enabled;
+}
+
 function applyFpsAndThrottlePolicy(slotsOrOptions, maybeConfig, maybeOptions) {
   let slots;
   let config;
@@ -204,11 +213,14 @@ function applyFpsAndThrottlePolicy(slotsOrOptions, maybeConfig, maybeOptions) {
 
   for (const [slotId, runtime] of slots.entries()) {
     if (!runtime?.view || runtime.view.webContents?.isDestroyed?.()) continue;
+    // Electron retains the WebContents after a crash. Its frame can only
+    // receive policies again once recovery starts loading a new document.
+    if (runtime.status === 'crashed' || runtime.status === 'failed') continue;
     const wc = runtime.view.webContents;
-    if (runtime.appliedBackgroundThrottling !== backgroundThrottling) {
-      wc.setBackgroundThrottling?.(backgroundThrottling);
-      runtime.appliedBackgroundThrottling = backgroundThrottling;
-    }
+    // Keep only transiently hidden panes awake. Repeated visibility changes
+    // can stall delivery of their next compositor frame for several seconds.
+    const keepActive = runtime.gridHideTimer && !options.windowHidden;
+    setSlotBackgroundThrottling(runtime, backgroundThrottling && !keepActive);
     sendPerformancePolicy(runtime, slotId, wc, config, options);
   }
 }
@@ -220,5 +232,6 @@ module.exports = {
   resolveEffectiveFpsCap,
   farmFrameRateCap,
   sendPerformancePolicy,
+  setSlotBackgroundThrottling,
   applyFpsAndThrottlePolicy,
 };

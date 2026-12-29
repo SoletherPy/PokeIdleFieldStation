@@ -314,6 +314,7 @@ function simulateZonePerformance(zone, partner, partnerMoves, matchupLookup, con
   }
 
   const zoneLevel = readZoneLevel(zone);
+  const region = resolveZoneRegion(zone);
   const baseTiming = resolveZoneLayoutTiming(zone, context.layoutCatalog, context.getZoneLayout);
   const layoutTiming = applyBikeToLayoutTiming(baseTiming, activeModifiers.bike?.speedBonus);
 
@@ -349,6 +350,7 @@ function simulateZonePerformance(zone, partner, partnerMoves, matchupLookup, con
 
   const speciesEncounters = [];
   const defenderSummaries = [];
+  const countedSpawns = activeBounties.length ? new Set() : null;
 
   for (const { species, weightPoints } of weightedSpawns) {
     const share = weightPoints / totalSpawnWeight;
@@ -362,7 +364,10 @@ function simulateZonePerformance(zone, partner, partnerMoves, matchupLookup, con
     if (!matchingBounty) {
       matchingBounty = activeBounties.find((entry) => entry.pokeId === species.pokeId) ?? null;
     }
-    extraSpawns += bountyExtraSpawnCount(activeBounties, species.pokeId);
+    if (countedSpawns && !countedSpawns.has(species.pokeId)) {
+      countedSpawns.add(species.pokeId);
+      extraSpawns += bountyExtraSpawnCount(activeBounties, species.pokeId);
+    }
 
     const outgoingScale = partnerBaseScale
       * computeDailyElementFactor(activeModifiers.dailyElement, partner.types, wildElementFilter(defenderTypes))
@@ -473,7 +478,7 @@ function simulateZonePerformance(zone, partner, partnerMoves, matchupLookup, con
       );
       captureProbability += share * effectiveCatch;
 
-      if (speciesHasShinyVariant(species.pokeId, captureConfig.shinySprites)) {
+      if (region !== 'outland' && speciesHasShinyVariant(species.pokeId, captureConfig.shinySprites)) {
         shinyProbability += (
           share *
           effectiveCatch *
@@ -507,7 +512,7 @@ function simulateZonePerformance(zone, partner, partnerMoves, matchupLookup, con
     iconPokeId,
     looktype: iconSpecies?.looktype ?? null,
     level: zoneLevel,
-    region: resolveZoneRegion(zone),
+    region,
     accessible: (Number.isFinite(Number(context.player?.level)) ? Number(context.player.level) : 0) >= zoneLevel,
     cadenceOrigin: layoutTiming.cadenceOrigin,
     layoutName: layoutTiming.layoutName,

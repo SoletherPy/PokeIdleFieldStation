@@ -236,9 +236,7 @@ function createFieldTelemetry(initialSnapshot = null) {
     }
   }
 
-  function enterZone(packet, timestamp = Date.now()) {
-    finalizeVisit(0, timestamp);
-
+  function enterZone(packet, timestamp = Date.now(), { refresh = false, extraSpawns = 0 } = {}) {
     const isNonCombatArea = Boolean(
       packet?.center ||
       packet?.centro ||
@@ -246,6 +244,8 @@ function createFieldTelemetry(initialSnapshot = null) {
       packet?.house != null ||
       packet?.casa != null,
     );
+    const sameVisit = refresh && activeVisit && !isNonCombatArea && activeVisit.slug === packet?.slug;
+    if (!sameVisit) finalizeVisit(extraSpawns, timestamp);
     if (!packet?.slug || isNonCombatArea) {
       return;
     }
@@ -257,6 +257,19 @@ function createFieldTelemetry(initialSnapshot = null) {
       record.layoutAt = timestamp;
     }
 
+    // Full snapshots replace slot membership. A refresh keeps the visit's
+    // pace window and counts only newly observed clears.
+    const slotStates = new Map();
+    for (const entity of (packet.mobs ?? [])) {
+      if (isAmbientFieldNpc(entity)) continue;
+      if (sameVisit && entity.x && activeVisit.slotStates.get(entity.s)) activeVisit.clears += 1;
+      slotStates.set(entity.s, !entity.x);
+    }
+    if (sameVisit) {
+      if (layoutName) activeVisit.layout = layoutName;
+      activeVisit.slotStates = slotStates;
+      return;
+    }
     activeVisit = {
       slug: packet.slug,
       layout: layoutName,
@@ -264,17 +277,11 @@ function createFieldTelemetry(initialSnapshot = null) {
       enteredAt: timestamp,
       waveWindowStartedAt: timestamp,
       clears: 0,
-      slotStates: new Map(),
+      slotStates,
       burstHistory: [],
       pendingBurst: 0,
       lastSpawnAt: null,
     };
-
-    for (const entity of (packet.mobs ?? [])) {
-      if (!isAmbientFieldNpc(entity)) {
-        activeVisit.slotStates.set(entity.s, !entity.x);
-      }
-    }
   }
 
   function recordFieldTick(packet, extraSpawns = 0, timestamp = Date.now()) {

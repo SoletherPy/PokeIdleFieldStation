@@ -4,7 +4,9 @@
 
 Field Station is the interface for PokeIdle Farm Manager. The Electron desktop client embeds four isolated sessions (**Main**, **Farm 1**, **Farm 2**, and **Farm 3**) inside one native window using separate persistent Chromium storage partitions, and includes the built-in passive **Route Scout** plus opt-in per-account automation and **Stream Farm**.
 
-Current release: **0.4.6**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+Current release: **0.5.0**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+Upgrading from 0.4.6 moves Stream Farm to Lite automatically. Your account sessions, point history, limits, reserves and reward choices stay in place. If a channel pauses, check the account and platform in Stream Farm, complete any verification in the viewer and choose **Retry**. Check pending rewards before trying another redemption.
 
 ## Highlights
 
@@ -13,7 +15,8 @@ Current release: **0.4.6**. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 - **Performance Profiles & RAM Guard**: selectable **`performance`**, **`balanced`** (default), and **`ultra-eco`** profiles with unfocused/minimized FPS caps, hidden-slot trim pipeline, configurable **RAM Guard**, and opt-in **Anti-OOM Watchdog**
 - **Themes, Motion & UX**: 4 built-in themes (`lookout`, `midnight`, `pine-contrast`, `amber-dusk`), GPU-composited **`motionMode`** (`full` / `subtle` / `off`) + living pixel-art hero (`heroCycle`), `Ctrl+K` / `Cmd+K` **Command Palette**, global + stage-forwarded shortcuts, **System Tray** (`minimizeToTray` / `closeToTray`), configurable OS notifications (including passive shiny catch), and in-app **Auto-Update** controls
 - Built-in passive **Route Scout** (route rewards, combat estimates, Shiny and Shard rates, and Bounty Board comparisons) plus optional per-account **Auto Switch XP**, **Auto Capture**, **Auto Restock**, and **Auto Redeem Pass** controls
-- **Stream Farm**: **Lite mode is now the default** (~22 MB per platform worker instead of one browser renderer per stream, with automatic fallback to Browser mode and manual per-platform toggle), tracks per-channel point rates (`pts/h`) and **Counted** status, collects Twitch bonus chests and redeems channel points for the in-game XP, Capture and Shiny bonuses you choose
+- [**Market**](wiki/Automation.md#market-sniping) sidebar desk with searchable Gold/Gems item pairs, per-pair Price and ASK Depth trading charts, read-only ASK order book (including held units and 7-day average), and opt-in per-account autobuy rules with target quantity limits and deduplication; plus [**Pokédex Chase**](wiki/Automation.md#pokédex-chase) in Automation to catch species missing from Weekly Top Catch once each using Route Scout ordering and return to your starting route. Both start off.
+- **Stream Farm** uses one Lite worker per active Twitch or Kick account and platform. Check earning status, sign in, track channel points, collect Twitch chests and redeem the XP, Capture and Shiny bonuses you choose.
 - Active account sessions automatically maintain at least one basic Revive, buying one when the stock is empty
 - Shared Chromium process for all four account sessions
 - Windows, macOS, and Linux support
@@ -65,7 +68,7 @@ Running `npm start` opens Field Station with your existing Farm Manager logins, 
 
 With the desktop client open, you can use the following controls.
 
-- Switch instantly between **Dashboard**, **Main**, **Farm 1–3**, **Grid** (`2×2`, `Focus`, `1×2`), **Automation**, **Stream Farm**, and **Settings**—or press **`Ctrl+K`** (**`Cmd+K`** on macOS) to open the **Command Palette**.
+- Switch instantly between **Dashboard**, **Main**, **Farm 1–3**, **Grid** (`2×2`, `Focus`, `1×2`), **Automation**, **Market**, **Stream Farm**, and **Settings**—or press **`Ctrl+K`** (**`Cmd+K`** on macOS) to open the **Command Palette**.
 - Click **Hibernate** on any idle slot (or **Hibernate Farms**) to unload its renderer and free RAM while preserving its saved login on disk, or open **Resource Monitor** for per-process RAM, partition storage usage, and **Trim RAM now** / **Clear all caches**.
 - Click **Route Scout** to open its dockable route rankings and Bounty Board for any active account.
 
@@ -74,15 +77,13 @@ With the desktop client open, you can use the following controls.
 PokeIdle rewards viewers of its official Twitch and Kick channels: channel points can be redeemed on those channels for hours of +XP, Capture and Shiny bonus. The **Stream Farm** page does this for every account:
 
 1. Link the account's Twitch or Kick account in the game (Twitch/Kick Bonus panel). Linking inside Field Station also signs that account's partition in to Twitch/Kick.
-2. Turn on the platform for the account on the Stream Farm page (or in Automation). The farm opens a hidden, muted player on a live official channel with the PokeIdle rewards enabled.
-3. If a player shows **Signed out**, click **Show stream**, sign in, then go back; the farm reloads the player.
-4. Choose the redemption options: bonus priority, keep active or stack hours, a reserve, and how many channels to watch at once (all live partner channels by default).
+2. Turn on the platform for that account in **Stream Farm** or **Automation**. Each account and platform shares one Lite worker across its active channels. Existing Browser preferences migrate to Lite and keep the saved limits and bonus settings.
+3. For **Signed out** or a verification prompt, choose **Sign in**, complete the check and return to Stream Farm. **Check account** opens the same isolated viewer when you want to inspect a session. Returning closes it and refreshes that account and platform.
+4. Open **Channels and rewards** to see balances, points per hour, **Counted** status, redemption controls and bonus priorities. Choose whether to keep bonuses active or stack hours, set a reserve and adjust the channel limits.
 
-The farm follows the game's list of live partner channels: a player opens for every channel that goes live with the PokeIdle rewards, and closes or moves to another channel when one goes offline (also detected from the stream page itself). New players open three at a time. The **Farm stream limit** (default 12, across all accounts and platforms) caps memory use and is shared fairly between accounts; Twitch is reported to credit watch points for only two channels at a time per account.
+The farm follows live partner channels, shares the farm-wide limit (default 12) across accounts and applies the lower of the two per-platform limits (Lite cap defaults to 2). A zero limit removes that cap. Only claims and redemptions that need a channel page open a temporary window, with at most one per account. Resource Monitor separates these pages from workers and account viewers.
 
-The players are forced to the smallest rendition (160p) by rewriting the stream's master playlist, run in a compact `960x540` viewport with idle frame throttling and blocked third-party ad/tracker requests, and reuse disk/media cache caps. Each full browser stream typically uses about 180–380 MB of memory; the dashboard and Stream Farm views show the total, per-channel earn rate (`pts/h`), and whether a watched channel is currently **Counted** by the platform.
-
-**Lite mode is now the default** for both Twitch and Kick (with automatic fallback to Browser mode and a manual **Browser / Lite** mode toggle per platform): instead of keeping one full browser player open per stream, Field Station runs a single lightweight same-origin worker (`~22 MB` private RAM, `<1 MB` per extra channel, with automatic post-load CDP detach) inside the account's isolated session partition to verify live status, send watch-time heartbeats, and track balances, opening a temporary full channel page (`≤ 45 s`, at most one per account at a time) only when claiming an integrity-gated chest or redeeming a PokeIdle bonus. Lite mode enforces a configurable per-account concurrent-channel cap (default 2) and automatically falls back to Browser mode for the session if an anti-bot challenge occurs or no points accrue across live watched channels for 25 minutes. Credentials never leave the account's own browser origin context. If needed, you can switch any platform back to Browser mode in one click. Both Browser mode and Lite mode are automation that Twitch or Kick may detect, stop counting, or restrict under their terms of service, and are used at your own risk.
+Verification pauses require your attention. A watcher also pauses after repeated worker crashes or 25 minutes without points on qualifying live channels. Use **Retry** after checking the cause. Outstanding redemptions and cooldowns remain in effect. Twitch and Kick may stop counting or restrict automation under their terms. Use Stream Farm at your own risk. [Stream Farm guide](wiki/Stream-Farm.md)
 
 ## Automatic updates
 

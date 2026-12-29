@@ -8,7 +8,9 @@ Hay cuatro temas: Field Lookout, Midnight OLED, Pine High Contrast y Amber Dusk.
 
 ## Bandeja y notificaciones
 
-Puedes minimizar a la bandeja, seguir ejecutando la aplicación al cerrar y configurar notificaciones de escritorio por categoría: fallos de ranura, ventanas emergentes o desafíos de seguridad no recuperables que bloquean Farmeo de Directos (los banners de cookies, avisos de contenido para adultos y modales de bienvenida se cierran automáticamente, mientras que los bloqueos de seguridad alertan y aplican espera progresiva entre reintentos), cierre de sesión en directos, fondos bajos para reposición, actualizaciones listas y capturas Shiny.
+Puedes minimizar la aplicación en la bandeja o mantenerla activa al cerrar la ventana. Activa las notificaciones de escritorio y elige las categorías. Hay avisos de fallos repetidos, bloqueos de la plataforma, cierres de sesión, fondos insuficientes para la reposición, actualizaciones listas y capturas Shiny.
+
+Los avisos usan el idioma elegido en Field Station. Si se suspende la recuperación automática, el aviso te lleva a **Recargar Sesión** en la cuenta afectada. Un aviso de reposición selecciona la cuenta en **Automatización**. En **Farmeo de Directos**, el aviso te lleva a la cuenta y la plataforma que necesitan atención. Si se solicita una verificación, complétala allí.
 
 ## Actualizaciones
 

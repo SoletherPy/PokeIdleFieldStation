@@ -7,7 +7,6 @@
 const PLATFORMS = Object.freeze(['twitch', 'kick']);
 const BONUS_TYPES = Object.freeze(['xp', 'captura', 'shiny']);
 const REDEEM_MODES = Object.freeze(['keep-active', 'stack']);
-const FARM_MODES = Object.freeze(['browser', 'lite']);
 const DEFAULT_LITE_CONCURRENCY = Object.freeze({ twitch: 2, kick: 2 });
 const BALANCE_RANK_MAX_AGE_MS = 60 * 60_000;
 const DEFAULT_REDEMPTION_MINUTES = 60;
@@ -148,7 +147,8 @@ function normalizePlatformPreferences(raw, platform = null) {
     : [];
   return {
     enabled: typeof source.enabled === 'boolean' ? source.enabled : defaults.enabled,
-    mode: FARM_MODES.includes(source.mode) ? source.mode : defaults.mode,
+    // Older profiles and clients may still request a persistent Browser player.
+    mode: 'lite',
     concurrencyCap: clamp(source.concurrencyCap, 0, MAX_STREAMS_PER_PLATFORM, defaults.concurrencyCap),
     autoRedeem: typeof source.autoRedeem === 'boolean' ? source.autoRedeem : defaults.autoRedeem,
     bonuses,
@@ -175,8 +175,7 @@ function normalizeStreamFarmConfig(raw, accountIds) {
   }
   return {
     accounts,
-    hideChat: typeof source.hideChat === 'boolean' ? source.hideChat : true,
-    // Farm-wide cap on open players across all accounts and platforms (0 = no limit).
+    // Farm-wide cap on channels across all accounts and platforms (0 = no limit).
     maxTotalStreams: (() => {
       const number = Math.round(Number(source.maxTotalStreams));
       return Number.isFinite(number) ? Math.min(MAX_TOTAL_STREAMS, Math.max(0, number)) : DEFAULT_MAX_TOTAL_STREAMS;
@@ -191,7 +190,7 @@ function normalizeStreamFarmConfig(raw, accountIds) {
 function effectiveChannelBudget(prefs, platform = 'twitch') {
   const manualCap = prefs?.maxStreams > 0 ? prefs.maxStreams : Infinity;
   const concurrencyCap = prefs?.concurrencyCap ?? DEFAULT_LITE_CONCURRENCY[platform] ?? 0;
-  const liteCap = prefs?.mode === 'lite' && concurrencyCap > 0 ? concurrencyCap : Infinity;
+  const liteCap = concurrencyCap > 0 ? concurrencyCap : Infinity;
   return Math.min(manualCap, liteCap);
 }
 
@@ -479,7 +478,6 @@ module.exports = {
   PLATFORMS,
   BONUS_TYPES,
   REDEEM_MODES,
-  FARM_MODES,
   DEFAULT_LITE_CONCURRENCY,
   BALANCE_RANK_MAX_AGE_MS,
   BONUS_KEYWORDS,

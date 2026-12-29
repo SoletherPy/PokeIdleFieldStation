@@ -1,6 +1,6 @@
 # PokeIdle Field Station Wiki
 
-> **Client version:** 0.4.6
+> **Client version:** 0.5.0
 >
 > Field Station is a local desktop client for PokeIdle with four isolated game sessions and optional automation tools.
 
@@ -9,6 +9,8 @@
 **One window. Four isolated accounts. Route planning, performance controls, and stream rewards.**
 
 </div>
+
+Upgrading moves [Stream Farm](Stream-Farm) to Lite and keeps your sessions, balances, limits and reward preferences. If watching pauses, open the affected account, complete any requested verification and select **Retry**.
 
 ## Wiki languages
 
@@ -30,7 +32,7 @@
 3. [Dashboard and Layouts](Dashboard-and-Layouts) — learn the dashboard, account tabs, grid modes, and shortcuts.
 4. [Automation](Automation) — configure per-account gameplay and restocking.
 5. [Route Scout](Route-Scout) — evaluate XP, Gold, Shiny, Shard, and bounty routes.
-6. [Stream Farm](Stream-Farm) — understand Twitch and Kick Browser/Lite modes.
+6. [Stream Farm](Stream-Farm) — manage Twitch and Kick sessions, points and rewards.
 7. [Performance and Memory](Performance-and-Memory) — tune profiles, hibernation, RAM Guard, and the watchdog.
 8. [Settings and Updates](Settings-and-Updates) — customize appearance, tray behavior, notifications, storage, and updates.
 9. [Troubleshooting](Troubleshooting) — solve login, rendering, memory, update, and crash problems.
@@ -47,7 +49,7 @@
 | Dashboard | Active-session count, memory summary, session telemetry, account actions, hibernation |
 | Automation | Auto Capture, best-XP route switching, potion/Poké Ball/Revive restocking, pass redemption |
 | Route Scout | Combat and reward estimates, route rankings, partner Pokémon selection, Bounty Board |
-| Stream Farm | Twitch and Kick watching, Lite/Browser modes, channel balances, chests, redemptions, live counts |
+| Stream Farm | Twitch and Kick watching, channel balances, chests, redemptions, live counts |
 | Performance | Performance/Balanced/Ultra Eco profiles, FPS caps, hibernation, RAM trim, cache cleanup |
 | Safety controls | RAM Guard, opt-in watchdog, isolated storage, crash reload limits, notifications |
 | UX | Four themes, three motion modes, living hero artwork, system tray, global shortcuts, 4 locales |

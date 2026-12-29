@@ -77,4 +77,4 @@ Hardware acceleration is enabled by default and requires a restart after changin
 
 ## Stream Farm memory
 
-Lite mode is recommended for normal use because it replaces one full renderer per stream with one lightweight worker per account/platform and an on-demand redemption broker. Browser mode is useful for manual sign-in or fallback but can consume significantly more memory.
+Stream Farm runs a Lite worker per active account and platform. Resource Monitor lists workers, interactive viewers and temporary reward pages separately. Lower the channel limits or hibernate an account to reduce resource use.

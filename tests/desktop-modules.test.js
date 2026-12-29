@@ -192,6 +192,29 @@ test('tray controller selects platform-appropriate icon, builds localized menu, 
   emptyTray.destroy();
 });
 
+test('tray reuses its native menu across layouts, telemetry and memory-only changes', () => {
+  const menus = [];
+  const tips = [];
+  const controller = createTrayController({
+    Tray: class {
+      setContextMenu(menu) { menus.push(menu); }
+      setToolTip(text) { tips.push(text); }
+    },
+    Menu: { buildFromTemplate: template => template },
+  });
+  const labels = { grid: 'Grid' };
+  for (let i = 0; i < 10; i++) controller.update({ activeCount: 1, totalMB: 720, labels });
+  controller.update({ activeCount: 1, totalMB: 750, labels });
+  assert.equal(menus.length, 1);
+  assert.equal(tips.length, 3); // Startup, first sample and the changed RAM reading.
+  labels.grid = 'Cuadrícula';
+  controller.update({ activeCount: 1, totalMB: 750, labels });
+  assert.equal(menus.length, 2);
+  assert.equal(menus[1][3].label, labels.grid);
+  assert.equal(tips.length, 3);
+  controller.destroy();
+});
+
 test('quit lifecycle allows closeToTray hiding normally but never traps before-quit', () => {
   const lifecycle = createQuitLifecycle();
   assert.equal(lifecycle.isQuitting(), false);
@@ -270,6 +293,16 @@ test('notification manager enforces support guard, category toggles, 60s per-(ca
   // Click routes through onActivate({ viewMode, slotId })
   shown[2].emit('click');
   assert.deepEqual(activated, [{ viewMode: 'main', slotId: 'main' }]);
+
+  // A Twitch error must not suppress a different Kick alert on the same account.
+  config.notifications.streamAlert = true;
+  for (const platform of ['twitch', 'kick']) {
+    const alert = { category: 'streamAlert', slotId: 'main', platform, title: 'Signed out', viewMode: 'streams' };
+    assert.equal(mgr.notify(alert), true);
+    assert.equal(mgr.notify(alert), false);
+    shown.at(-1).emit('click');
+    assert.deepEqual(activated.at(-1), { viewMode: 'streams', slotId: 'main', platform });
+  }
 
   // Master toggle off blocks all
   config.notifications.enabled = false;
@@ -505,6 +538,55 @@ test('attachShortcutForwarder intercepts registered commands, prevents default o
   macWc.emit('before-input-event', { preventDefault: () => { macPrevented = false; } }, { type: 'keyDown', control: true, key: 'r' });
   assert.equal(macPrevented, true);
   assert.deepEqual(macCommands, ['reload-slot']);
+});
+
+test('Grid capture retries an empty first paint and sends at most one pixel per canvas pixel', async () => {
+  let calls = 0;
+  const image = (width, height) => ({
+    getSize: () => ({ width, height }),
+    toBitmap: () => Buffer.alloc(width * height * 4),
+    resize: ({ width: next }) => image(next, Math.round(next * height / width)),
+  });
+  const frame = await captureStageFrame({}, [{
+    slotId: 'main', bounds: { x: 0, y: 0, width: 400, height: 300 },
+    webContents: {
+      async capturePage() {
+        calls++;
+        if (calls === 1) throw new Error('UnknownVizError');
+        return calls === 2 ? { isEmpty: () => true } : image(500, 375);
+      },
+    },
+  }]);
+  assert.equal(calls, 3);
+  assert.equal(frame.slots[0].buffer.byteLength, 400 * 300 * 4);
+  assert.equal(frame.slots[0].bitmapWidth, 400);
+  assert.equal(frame.slots[0].bitmapHeight, 300);
+});
+
+test('Grid retries a missing surface in just the affected pane and never publishes a partial backdrop', async () => {
+  const calls = new Map(ACCOUNT_IDS.map(id => [id, 0]));
+  const entries = ACCOUNT_IDS.map((slotId, i) => ({
+    slotId,
+    bounds: { x: i % 2, y: Math.floor(i / 2), width: 1, height: 1 },
+    webContents: {
+      async capturePage() {
+        calls.set(slotId, calls.get(slotId) + 1);
+        if (slotId === 'farm-3' && calls.get(slotId) === 1) {
+          throw new Error('Current display surface not available for capture');
+        }
+        return { toBitmap: () => Buffer.from([170, 102, 34, 255]) };
+      },
+    },
+  }));
+  const frame = await captureStageFrame({}, entries);
+  assert.deepEqual(frame?.slots.map(slot => slot.slotId), ACCOUNT_IDS);
+  assert.deepEqual([...calls.values()], [1, 1, 1, 2]);
+  assert.deepEqual([...frame.slots[3].buffer], [34, 102, 170, 255]);
+
+  entries[3].webContents.capturePage = () => new Promise(() => {});
+  assert.equal(await captureStageFrame({}, entries, { timeoutMs: 25 }), null);
+  const pair = await captureStageFrame({}, entries.slice(0, 2));
+  assert.deepEqual(pair.slots.map(slot => slot.slotId), ACCOUNT_IDS.slice(0, 2));
 });
 
 test('bgraToRgba swaps B and R channels and captureStageFrame preserves stage rect vs downscaled bitmap', async () => {
@@ -766,7 +848,7 @@ test('UI settings render and save treat notifications.popupBlocker as default-tr
   const appJs = fs.readFileSync(path.join(__dirname, '..', 'electron', 'ui', 'app.js'), 'utf8');
   const renderStart = appJs.indexOf('  function renderSettings() {');
   const renderEnd = appJs.indexOf('\n  function buildStagePlaceholderHtml(', renderStart);
-  const saveStart = appJs.indexOf('  async function saveSettingsForm(event) {');
+  const saveStart = appJs.indexOf('  function setSettingsSaving(saving) {');
   const saveEnd = appJs.indexOf('\n  async function confirmResetSettings()', saveStart);
   assert.notEqual(renderStart, -1);
   assert.notEqual(renderEnd, -1);
@@ -823,6 +905,8 @@ test('UI settings render and save treat notifications.popupBlocker as default-tr
     appState: { config: { gameUrl: 'https://pokeidle.io/app', notifications: {} } },
     currentLocale: 'en',
     settingsDirty: false,
+    settingsSaving: false,
+    settingsEditRevision: 0,
     lastSettingsSignature: '',
     lastSettingsLocale: '',
     isBrowserPreview: false,
@@ -975,7 +1059,7 @@ test('Stream Farm popup alert, Activity Log, failure reason, and desktop notific
       code: 'popup-action-required',
       params: { channel: 'PartnerTV', popupType: 'security-challenge' },
     });
-    assert.ok(logFallback.includes(bundle['streams.fallbackReason.challenge']), `${code}: ${logFallback}`);
+    assert.ok(logFallback.includes(bundle['streams.pauseReason.challenge']), `${code}: ${logFallback}`);
     assert.doesNotMatch(logFallback, /security-challenge|popup-action-required|\{\w+\}/);
 
     // Telemetry renders streams.popupBlocked warning for object blockingPopup + localized backoff failure
@@ -1010,7 +1094,7 @@ test('Stream Farm popup alert, Activity Log, failure reason, and desktop notific
       lastFailure: null,
     });
     assert.ok(slugHtml.includes('data-stream-popup-blocked'));
-    assert.ok(slugHtml.includes(sandbox.escapeHtml(bundle['streams.fallbackReason.challenge'])));
+    assert.ok(slugHtml.includes(sandbox.escapeHtml(bundle['streams.pauseReason.challenge'])));
     assert.doesNotMatch(slugHtml, /security-challenge/);
 
     // Clear blockingPopup omits warning banner

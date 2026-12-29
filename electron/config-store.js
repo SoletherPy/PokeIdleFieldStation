@@ -4,6 +4,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { normalizeStreamFarmConfig } = require('./stream-farm/planner');
+const { normalizeMarket } = require('./market-sniping');
+const { normalizeChase } = require('./pokedex-chase');
 
 const APP_SLUG = 'PokeIdleFarmManager';
 const DEFAULT_GAME_URL = 'https://pokeidle.io/app';
@@ -23,6 +25,19 @@ const ACCOUNT_SLOTS = Object.freeze([
 ]);
 
 const ACCOUNT_IDS = Object.freeze(ACCOUNT_SLOTS.map((slot) => slot.id));
+
+function normalizeGameAutomation(raw) {
+  return Object.fromEntries(ACCOUNT_IDS.map(id => {
+    const account = raw?.[id];
+    return [id, {
+      market: normalizeMarket(account?.market),
+      chase: normalizeChase(account?.chase),
+      submitted: Array.isArray(account?.submitted)
+        ? account.submitted.filter(value => Number.isSafeInteger(value) && value > 0) : [],
+      lastBuy: Number.isSafeInteger(account?.lastBuy) ? account.lastBuy : 0,
+    }];
+  }));
+}
 
 function resolveAppDataDir(platform = process.platform, env = process.env, homeDir = os.homedir()) {
   if (env && typeof env.POKEIDLE_DATA_DIR === 'string' && env.POKEIDLE_DATA_DIR.trim()) {
@@ -109,6 +124,7 @@ function defaultClientConfig() {
     accounts: ACCOUNT_SLOTS.map((slot) => ({ ...slot })),
     windowBounds: { width: 1440, height: 900 },
     streamFarm: normalizeStreamFarmConfig({}, ACCOUNT_SLOTS.map((slot) => slot.id)),
+    gameAutomation: normalizeGameAutomation(),
   };
 }
 
@@ -284,6 +300,7 @@ function normalizeClientConfig(raw = {}, legacyRaw = null) {
     accounts,
     windowBounds,
     streamFarm: normalizeStreamFarmConfig(source.streamFarm, ACCOUNT_SLOTS.map((slot) => slot.id)),
+    gameAutomation: normalizeGameAutomation(source.gameAutomation),
   };
 }
 
@@ -386,8 +403,10 @@ function createConfigStore(dataDir = resolveAppDataDir()) {
       return save(normalizeClientConfig(merged));
     },
     reset() {
-      // Stream farm choices are account automation, not display settings; keep them.
-      return save(normalizeClientConfig({ windowBounds: current.windowBounds, streamFarm: current.streamFarm }));
+      // Preserve per-account automation and purchase history across display resets.
+      return save(normalizeClientConfig({
+        windowBounds: current.windowBounds, streamFarm: current.streamFarm, gameAutomation: current.gameAutomation,
+      }));
     },
   };
 }

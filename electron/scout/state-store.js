@@ -5,6 +5,7 @@ const {
   NATIONAL_DEX_GENERATIONS,
   RANKING_METRICS,
 } = require('./constants');
+const { dexKey } = require('../weekly-top-catch');
 
 function normalizeRankingMode(mode) {
   return typeof mode === 'string' && Object.hasOwn(RANKING_METRICS, mode) ? mode : 'xp';
@@ -69,10 +70,24 @@ function inferGenerationFromDexId(pokeId) {
   return null;
 }
 
+function isOutlandHunt(zone) {
+  const region = zone?.region ?? zone?.regiao;
+  if (zone?.area === 'outland' || region === 'outland') return true;
+  if (zone?.area || region) return false;
+  // For hunts missing map metadata, follow shared/outland.mjs after the
+  // legacy ID remap. A single variant on a mixed route is not sufficient.
+  const spawns = readZoneSpawns(zone).filter(spawn => readSpawnWeight(spawn) > 0);
+  return spawns.length > 0 && spawns.every(spawn => {
+    const key = dexKey(Number(spawn.pokeId));
+    return key >= 2001 && key < 2059;
+  });
+}
+
 function resolveZoneRegion(zone) {
   if (!zone || typeof zone !== 'object') {
     return null;
   }
+  if (isOutlandHunt(zone)) return 'outland';
   const explicit = zone.region ?? zone.regiao;
   if (explicit) {
     return explicit;
@@ -80,10 +95,12 @@ function resolveZoneRegion(zone) {
 
   const generationWeights = new Map();
   for (const spawn of readZoneSpawns(zone)) {
+    const weight = readSpawnWeight(spawn);
+    if (weight <= 0) continue;
     const gen = inferGenerationFromDexId(spawn?.pokeId);
     if (gen) {
       const current = generationWeights.get(gen) ?? 0;
-      generationWeights.set(gen, current + (readSpawnWeight(spawn) || 1));
+      generationWeights.set(gen, current + weight);
     }
   }
 
@@ -171,8 +188,11 @@ function createPlayerStateStore() {
     for (const updated of (updatedPokemons ?? pkMud ?? [])) {
       if (updated && updated.id !== undefined) {
         const id = String(updated.id);
-        if (partyById.get(id) !== updated) {
-          partyById.set(id, updated);
+        const previous = partyById.get(id);
+        if (previous !== updated) {
+          // A delta can carry just current HP or XP. Only a snapshot replaces
+          // the party. Explicit null and zero still overwrite prior readings.
+          partyById.set(id, previous ? { ...previous, ...updated } : updated);
           partyDirty = true;
         }
       }
@@ -217,6 +237,7 @@ module.exports = {
   lookupSpecies,
   extractSpeciesTypes,
   inferGenerationFromDexId,
+  isOutlandHunt,
   resolveZoneRegion,
   createPlayerStateStore,
 };

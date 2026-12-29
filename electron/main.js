@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { isDeepStrictEqual } = require('node:util');
 const {
   app,
   BrowserWindow,
@@ -28,10 +29,10 @@ const { runSmokeVerification } = require('./smoke-test');
 const AUTO_SWITCH_XP_RETRY_MS = 1000;
 const AUTO_SWITCH_XP_CONFIRM_TIMEOUT_MS = 5000;
 const AUTO_SWITCH_XP_ACCEPTED_TIMEOUT_MS = 15_000;
-const AUTO_CAPTURE_CONFIRM_TIMEOUT_MS = 2500;
-// Throws at different bodies can be in flight together; a short gap keeps bursts gentle.
-const AUTO_CAPTURE_MAX_IN_FLIGHT = 3;
-const AUTO_CAPTURE_SEND_GAP_MS = 150;
+const AUTO_CAPTURE_CONFIRM_TIMEOUT_MS = 1500;
+// Keep enough throws in flight to clear full AoE waves without flooding the game socket.
+const AUTO_CAPTURE_MAX_IN_FLIGHT = 8;
+const AUTO_CAPTURE_SEND_GAP_MS = 60;
 const AUTO_CAPTURE_STATS_LOG_MS = 5 * 60_000;
 const AUTO_BATTLE_PASS_CONFIRM_TIMEOUT_MS = 5 * 60_000;
 const AUTO_BATTLE_PASS_POLL_MS = 60_000;
@@ -49,6 +50,7 @@ const AUTO_SWITCH_XP_MAX_ATTEMPTS = 3;
 const AUTO_SWITCH_XP_RETRY_COOLDOWN_MS = 60_000;
 const AUTO_RESTOCK_REPLAN_MS = 30_000;
 const STATE_BROADCAST_MIN_INTERVAL_MS = 250;
+const GRID_HIDE_DELAY_MS = 250;
 const SESSION_SUMMARY_BROADCAST_DELAY_MS = 750;
 // Automatic recovery of crashed renderers and failed page loads (network outages).
 const SLOT_RECOVERY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000];
@@ -71,6 +73,7 @@ const { createAutoUpdater } = require('./auto-update');
 const { applyChromiumFlags } = require('./chromium-flags');
 const {
   sendPerformancePolicy,
+  setSlotBackgroundThrottling,
   applyFpsAndThrottlePolicy,
   getProfileDefaults,
   resolveProfileName,
@@ -108,7 +111,7 @@ const {
   updateAutoCaptureBattle,
   collectAutoCaptureThrows,
   nextAutoCaptureRecheckDelay,
-  isAutoCaptureThrowCurrent,
+  filterAutoCaptureQueue,
   findAutoCaptureThrowBySlot,
   markAutoCaptureThrowSent,
   reportAutoCaptureSendResult,
@@ -127,11 +130,15 @@ const {
 } = require('./auto-switch-xp');
 const {
   createAutoBattlePassState,
+  getDailyPassState,
   chooseAutoBattlePassRedeemAction,
   reportAutoBattlePassSendResult,
   reportAutoBattlePassCompletion,
 } = require('./auto-battle-pass');
 const { planAutoRestock } = require('./auto-restock');
+const { MarketSniper, normalizeMarket } = require('./market-sniping');
+const { MarketPublisher } = require('./market-publisher');
+const { PokedexChase, normalizeChase } = require('./pokedex-chase');
 const {
   ACCOUNT_IDS,
   resolveAppDataDir,
@@ -217,10 +224,13 @@ let updateController = null;
 let memoryMonitor = null;
 let memoryTickTimer = null;
 let configRevision = 1;
+let stateRevision = 0;
 let lastSentConfigRevision = 0;
 const lastStreamAlerts = new Map();
 
 let mainWindow = null;
+let openingNavigation = null;
+let shellHasRequestedState = false;
 let viewMode = 'dashboard';
 let activeSlot = 'main';
 let stageBounds = null;
@@ -254,8 +264,8 @@ let attachedStreamViewerBoundsKey = null;
 const slots = new Map();
 const EMPTY_POKEMON_LIST = Object.freeze([]);
 let memorySnapshot = {
-  totalMB: 0,
-  sharedMB: 0,
+  totalMB: null,
+  sharedMB: null,
   slotsMB: 0,
   streamsMB: 0,
   bySlot: Object.fromEntries(ACCOUNT_IDS.map((id) => [id, 0])),
@@ -283,10 +293,14 @@ function resetConfigWithRevision() {
 function slotDisplayLabel(slotId) {
   const cfg = configStore.peek ? configStore.peek() : configStore.get();
   const found = cfg?.accounts?.find((acc) => acc.id === slotId);
-  if (found?.name) return found.name;
-  if (slotId === 'main') return 'Main';
+  if (slotId === 'main' && (!found?.name || found.name === 'Main')) {
+    return formatMainLocale('account.defaultMain', {}, 'Main');
+  }
   const m = String(slotId || '').match(/^farm-(\d+)$/);
-  return m ? `Farm ${m[1]}` : String(slotId || '');
+  if (m && (!found?.name || found.name === `Farm ${m[1]}`)) {
+    return formatMainLocale('account.defaultFarm', { number: m[1] }, `Farm ${m[1]}`);
+  }
+  return found?.name || String(slotId || '');
 }
 
 function loadStoredTelemetrySnapshots() {
@@ -426,6 +440,7 @@ function createInitialSlotRuntime(slotId, config, initialTelemetry = null) {
     id: slotId,
     view: null,
     attached: false,
+    gridHideTimer: null,
     authPopupCount: 0,
     authPopupOpen: false,
     sessionEpoch: 0,
@@ -481,6 +496,7 @@ function createInitialSlotRuntime(slotId, config, initialTelemetry = null) {
       pending: null,
       retryTimer: null,
       followUpTimer: null,
+      awaitingStock: [],
       lastAttemptSignature: null,
       scoutRoute: null,
       scoutRouteCacheKey: null,
@@ -501,6 +517,8 @@ function createInitialSlotRuntime(slotId, config, initialTelemetry = null) {
       scoutSignature: null,
       pendingSlug: null,
       pendingRequestId: null,
+      pendingUntil: 0,
+      awaitingAck: false,
       retryTimer: null,
       retryCount: 0,
       retryAfter: 0,
@@ -517,12 +535,216 @@ function createInitialSlotRuntime(slotId, config, initialTelemetry = null) {
   };
 }
 
+function saveGameAutomation(slotId, patch) {
+  const accounts = configStore.peek().gameAutomation;
+  updateConfigWithRevision({
+    gameAutomation: { ...accounts, [slotId]: { ...accounts[slotId], ...patch } },
+  });
+}
+
+function initGameAutomation(runtime, settings) {
+  const slotId = runtime.id;
+  runtime.captureAll = false;
+  runtime.marketActivity = [];
+  runtime.marketPublisher = new MarketPublisher();
+  runtime.chase = new PokedexChase(structuredClone(settings.chase));
+  runtime.market = new MarketSniper({
+    submitted: settings.submitted,
+    lastBuy: settings.lastBuy,
+    send: packet => sendAutomationPacket(slotId, runtime, packet, { owner: 'market' }),
+    forget: requestId => runtime.automationRequests.delete(requestId),
+    remember: (id, now) => saveGameAutomation(slotId, {
+      submitted: [...runtime.market.submitted, id], lastBuy: now,
+    }),
+    onRulesChanged(nextMarket) {
+      try {
+        saveGameAutomation(slotId, { market: normalizeMarket(nextMarket) });
+      } catch (error) {
+        console.error('[Market] Failed to persist updated rules', slotId, error);
+      }
+      scheduleStateBroadcast(80);
+    },
+    activity(code, rule, listing, qty) {
+      const latest = runtime.marketActivity[0];
+      if (latest?.code === code && latest.itemId === rule.itemId && latest.currency === rule.currency &&
+          latest.id === listing?.id && Date.now() - latest.at < 60_000) return;
+      const entry = {
+        at: Date.now(), code, itemId: rule.itemId, currency: rule.currency,
+        id: listing?.id, price: listing?.preco, qty,
+      };
+      runtime.marketActivity.unshift(entry);
+      runtime.marketActivity.length = Math.min(runtime.marketActivity.length, 8);
+      if (!['empty', 'duplicate', 'price', 'held'].includes(code)) {
+        console.info('[Market]', slotId, code, rule.itemId, rule.currency, listing?.id, listing?.preco, qty);
+      }
+      scheduleStateBroadcast(100);
+    },
+  });
+  runtime.market.configure(settings.market);
+}
+
+function gameAutomationReady(runtime) {
+  const wc = runtime.view?.webContents;
+  return runtime.status === 'running' && runtime.player && runtime.welcome &&
+    wc && !wc.isDestroyed() && isOfficialPokeIdleUrl(wc.getURL());
+}
+
+async function rankChaseRoutes(runtime, hardKey) {
+  const chase = runtime.chase;
+  const epoch = chase.scoutEpoch;
+  const slotId = runtime.id;
+  chase.scouting = true;
+  chase.refreshAt = Date.now() + 5000;
+  try {
+    const { request } = prepareSlotScout({ slotId, accessibleOnly: true, includeBountyBoard: false });
+    if (!request) return;
+    const result = await evaluateAutoScoutAsync({
+      scoutWorker, coalesceKey: 'chase:' + slotId, slotId, runtime, sharedCatalog,
+      request: {
+        slotId, catalogVersion: request.catalogVersion, trainerLevel: request.trainerLevel,
+        partner: request.partner, player: runtime.player, telemetry: runtime.telemetry.peekZones(),
+        preferences: request.preferences, includeBountyBoard: false, slimForUi: false,
+      },
+      runSync: () => evaluatePreparedSlotScout(request),
+    });
+    if (result.stale || !result.result?.ready || chase.scoutEpoch !== epoch ||
+        chase.hardRankKey !== hardKey || !chase.options.enabled) return;
+    chase.setRoutes(result.result.report.routes);
+    chase.refreshAt = Date.now() + 60_000;
+    updateChase(runtime);
+    dispatchAutoCaptureThrows(slotId, runtime);
+  } catch (error) {
+    console.warn('[Pokédex Chase] Route evaluation failed', slotId, error);
+  } finally {
+    if (chase.scoutEpoch === epoch) chase.scouting = false;
+  }
+}
+
+function updateChase(runtime) {
+  const chase = runtime.chase;
+  if (!chase.options.enabled || !gameAutomationReady(runtime)) return;
+  const previous = chase.status;
+  const previousBoosts = chase.boosts;
+  const previousTier = chase.active?.tier;
+  const previousProgress = chase.progress;
+  const previousRun = chase.options.run;
+  const now = Date.now();
+  const hardRankKey = [runtime.player.activeId, sharedCatalog.revision].join('/');
+  const rankKey = [hardRankKey, runtime.player.level].join('/');
+  if (hardRankKey !== chase.hardRankKey) {
+    chase.hardRankKey = hardRankKey;
+    chase.rankKey = rankKey;
+    chase.rates = null;
+    chase.refreshAt = 0;
+  } else if (rankKey !== chase.rankKey) {
+    // Keep existing route rates active on trainer level-up so throwing never pauses while re-scouting.
+    chase.rankKey = rankKey;
+    chase.refreshAt = 0;
+  }
+  chase.update(runtime, now, slotServerNow(runtime, now), slug => {
+    const requestId = ++runtime.nextGameRequestId;
+    try {
+      runtime.view.webContents.send('game:hunt-select', { requestId, slug, socketRevision: runtime.socketRevision });
+      return requestId;
+    } catch (error) {
+      console.warn('[Pokédex Chase] Hunt request failed', runtime.id, error);
+      return null;
+    }
+  }, sharedCatalog);
+  if (chase.status === 'syncing' && chase.weekly.needsRead(now)) {
+    sendAutomationPacket(runtime.id, runtime, { t: 'topcatch.pedir' }, { owner: 'chase' });
+  }
+  if (chase.done) {
+    chase.options = normalizeChase({ ...chase.options, enabled: false });
+    runtime.autoCapture.enabled = runtime.captureAll;
+    runtime.autoCapture.shouldThrow = null;
+    runtime.autoCapture.getThrowKey = null;
+    runtime.autoCapture.getMaxDistinctKeys = null;
+    cancelAutoCaptureDispatch(runtime, { keepSent: true });
+    if (runtime.autoSwitchXp.enabled) ensureAutoSwitchXpReevaluation(runtime.id, runtime);
+  } else if (chase.options.run && !chase.scouting && !chase.manual && now >= chase.refreshAt &&
+             chase.progress < chase.options.target) {
+    void rankChaseRoutes(runtime, hardRankKey);
+  }
+  if (chase.done || previousRun !== chase.options.run) {
+    try {
+      saveGameAutomation(runtime.id, { chase: chase.options });
+    } catch (error) {
+      console.error('[Pokédex Chase] Failed to save run', runtime.id, error);
+    }
+  }
+  if (chase.done || previous !== chase.status || previousBoosts !== chase.boosts ||
+      previousTier !== chase.active?.tier || previousProgress !== chase.progress) scheduleStateBroadcast(100);
+}
+
+function scheduleMarketUpdate(runtime) {
+  if (!runtime.market.watch || viewMode !== 'market') return;
+  runtime.marketPublisher.schedule(() => {
+    if (viewMode !== 'market' || !isMainWindowPresentable()) return;
+    const message = runtime.marketPublisher.message(runtime);
+    if (message) mainWindow.webContents.send('client:market-changed', message);
+  });
+}
+
+function stopMarketPreviews(except = null) {
+  for (const runtime of slots.values()) {
+    if (runtime === except || !runtime.market.watch) continue;
+    runtime.market.watchPair(null);
+    runtime.marketPublisher.reset();
+    syncGameAutomation(runtime);
+  }
+}
+
+function syncGameAutomation(runtime) {
+  clearInterval(runtime.gameAutomationTimer);
+  runtime.gameAutomationTimer = null;
+  runtime.autoCapture.enabled = runtime.captureAll || runtime.chase.options.enabled;
+  runtime.autoCapture.shouldThrow = runtime.chase.options.enabled
+    ? mob => runtime.chase.canThrow(mob, sharedCatalog.speciesMap, Date.now())
+    : null;
+  runtime.autoCapture.getThrowKey = runtime.chase.options.enabled
+    ? mob => runtime.chase.throwKey(mob, sharedCatalog.speciesMap, Date.now())
+    : null;
+  runtime.autoCapture.getMaxDistinctKeys = runtime.chase.options.enabled
+    ? () => runtime.chase.remainingSpecies(Date.now())
+    : null;
+  const needed = () => runtime.chase.options.enabled || runtime.market.options.enabled ||
+    runtime.market.watch || runtime.market.pending;
+  if (!runtime.welcome || !needed()) return;
+  const tick = () => {
+    if (!needed()) {
+      clearInterval(runtime.gameAutomationTimer);
+      runtime.gameAutomationTimer = null;
+      return;
+    }
+    if (!gameAutomationReady(runtime)) return;
+    const prevReadFailed = runtime.market.readFailed;
+    runtime.market.poll(Date.now(), !runtime.market.watch || isMainWindowPresentable());
+    if (runtime.market.readFailed !== prevReadFailed) scheduleMarketUpdate(runtime);
+    if (runtime.chase.options.enabled) {
+      updateChase(runtime);
+      if (runtime.chase.active) dispatchAutoCaptureThrows(runtime.id, runtime);
+    }
+  };
+  tick();
+  runtime.gameAutomationTimer = setInterval(tick, 1000);
+  runtime.gameAutomationTimer.unref?.();
+}
+
 function initSlots() {
   const cfg = configStore.get();
   const telemetrySnapshots = loadStoredTelemetrySnapshots();
   for (const slotId of ACCOUNT_IDS) {
-    slots.set(slotId, createInitialSlotRuntime(slotId, cfg, telemetrySnapshots[slotId] || null));
+    const runtime = createInitialSlotRuntime(slotId, cfg, telemetrySnapshots[slotId] || null);
+    slots.set(slotId, runtime);
+    initGameAutomation(runtime, cfg.gameAutomation[slotId]);
   }
+}
+
+function telemetryNumber(value) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function summarizePokemon(pk, activeId) {
@@ -534,8 +756,9 @@ function summarizePokemon(pk, activeId) {
     id: pk.id,
     name: pk.name || pk.nome || `#${pk.speciesId || '?'}`,
     level: Number(pk.level) || 1,
-    xp: Number.isFinite(Number(pk.xp)) ? Number(pk.xp) : null,
-    xpToNextLevel: Number.isFinite(Number(pk.xpProximo)) ? Number(pk.xpProximo) : null,
+    xp: telemetryNumber(pk.xp),
+    xpAtLevelStart: telemetryNumber(pk.xpNivel),
+    xpToNextLevel: telemetryNumber(pk.xpProximo),
     speciesId: pk.speciesId,
     powerTier: pk.powerTier ?? pk.potencia ?? 1,
     quality: Number.isFinite(Number(pk.quality ?? pk.qualidade)) ? Number(pk.quality ?? pk.qualidade) : null,
@@ -593,6 +816,32 @@ function getMemorySnapshot(now = Date.now()) {
   return memorySnapshot;
 }
 
+function automationActivity(runtime) {
+  if (!gameAutomationReady(runtime)) return null;
+  const { player, autoCapture, autoSwitchXp: xp, autoBattlePass: pass, autoRestock: shop } = runtime;
+  const activity = {};
+  if (runtime.captureAll) {
+    activity.capture = autoCapture.pending.size ? 'pending'
+      : !autoCapture.ballCatalog.length ? 'waiting'
+      : autoCapture.ballCatalog.some(ball => Number(player.balls?.[ball.id]) > 0) ? 'ready' : 'noBalls';
+  }
+  if (xp.enabled) {
+    activity.xp = xp.pendingSlug ? 'switching' : xp.retryTimer ? 'cooldown'
+      : !runtime.activePokemonSummary ? 'noPartner' : xp.lastScoutError ? 'error'
+      : !xp.scoutSignature ? 'scouting' : !xp.bestSlug ? 'noRoute'
+      : player.huntSlug === xp.bestSlug && (!runtime.currentZone || runtime.currentZone === xp.bestSlug)
+        ? 'onRoute' : 'waiting';
+    activity.route = xp.pendingSlug || xp.bestSlug;
+  }
+  if (pass.enabled) {
+    const daily = getDailyPassState(player, slotServerNow(runtime));
+    activity.pass = pass.pending ? 'pending' : !daily.eligible ? 'level'
+      : daily.freeClaimedToday && (!daily.premiumActive || daily.premiumClaimedToday) ? 'claimed' : 'waiting';
+  }
+  activity.restock = shop.pending || shop.awaitingStock.length ? 'pending' : shop.lastWarning || 'ready';
+  return activity;
+}
+
 function buildPublicState(options = {}) {
   const includeConfig = options?.includeConfig !== false;
   const config = configStore.peek ? configStore.peek() : configStore.get();
@@ -616,9 +865,10 @@ function buildPublicState(options = {}) {
       muted: runtime.muted,
       url: runtime.url,
       connected: Boolean(runtime.welcome && runtime.player),
-      trainerLevel: Number.isFinite(Number(player?.level)) ? Number(player.level) : null,
-      trainerXp: Number.isFinite(Number(player?.xp)) ? Number(player.xp) : null,
-      trainerXpToNextLevel: Number.isFinite(Number(player?.xpProximo)) ? Number(player.xpProximo) : null,
+      trainerLevel: telemetryNumber(player?.level),
+      trainerXp: telemetryNumber(player?.xp),
+      trainerXpAtLevelStart: telemetryNumber(player?.xpNivel),
+      trainerXpToNextLevel: telemetryNumber(player?.xpProximo),
       sessionSummary: runtime.sessionSummary.snapshot(),
       activePokemon: runtime.activePokemonSummary,
       pokemonListRevision: runtime.pokemonListRevision,
@@ -626,8 +876,12 @@ function buildPublicState(options = {}) {
       recovering: Boolean(runtime.recovery?.timer),
       effectiveAutoPotion: resolveEffectiveAutoPotion(runtime),
       autoCapture: runtime.autoCapture.enabled ? autoCaptureStatsSnapshot(runtime.autoCapture) : null,
+      welcomeRevision: runtime.welcomeRevision,
+      chase: runtime.chase?.snapshot(),
+      ...(viewMode === 'automation' && { automationActivity: automationActivity(runtime) }),
+      marketActivity: runtime.marketActivity,
       automations: {
-        autoCapture: Boolean(runtime.autoCapture?.enabled),
+        autoCapture: Boolean(runtime.captureAll),
         autoSwitchXp: Boolean(runtime.autoSwitchXp?.enabled),
         autoRedeemPass: Boolean(runtime.autoBattlePass?.enabled),
         autoRestock: restockEnabled,
@@ -644,6 +898,7 @@ function buildPublicState(options = {}) {
     version: pkg.version,
     dataDirectory: APP_DATA_DIR,
     platform: process.platform,
+    stateRevision: ++stateRevision,
     configRevision,
     viewMode,
     activeSlot,
@@ -668,7 +923,14 @@ function buildPublicState(options = {}) {
     streamFarm: streamFarm && streamMode === 'full' ? streamFarm.getPublicState() : null,
   };
   if (includeConfig) {
-    state.config = config;
+    // Keep the durable listing history in the main process. The renderer only edits rules.
+    state.config = {
+      ...config,
+      gameAutomation: Object.fromEntries(ACCOUNT_IDS.map(id => {
+        const { market, chase } = config.gameAutomation[id];
+        return [id, { market, chase }];
+      })),
+    };
   }
   return state;
 }
@@ -743,8 +1005,24 @@ function syncPerformancePolicies(cfg = (configStore.peek ? configStore.peek() : 
   });
 }
 
+function canHideToTray() {
+  const tray = trayController?.getTray();
+  return Boolean(tray && !tray.isDestroyed?.());
+}
+
+let trayLabels = null;
 function updateTrayStatus() {
   if (!trayController) return;
+  if (!trayLabels) {
+    const bundle = getMainLocaleBundles()[resolveMainLocaleCode()];
+    trayLabels = {
+      title: bundle['app.title'], active: bundle['tray.active'],
+      showHide: bundle['tray.showHide'], quit: bundle['tray.quit'],
+      dashboard: bundle['nav.dashboard'], grid: bundle['nav.grid'],
+      startAll: bundle['dashboard.startAll'], hibernateFarms: bundle['dashboard.hibernateFarms'],
+      trimRam: bundle['diagnostics.trimBtn'],
+    };
+  }
   let activeCount = 0;
   for (const runtime of slots.values()) {
     if (
@@ -758,13 +1036,15 @@ function updateTrayStatus() {
     }
   }
   trayController.update({
+    labels: trayLabels,
     activeCount,
     totalSlots: ACCOUNT_IDS.length,
-    totalMB: memorySnapshot.totalMB || 0,
+    totalMB: memorySnapshot.totalMB,
   });
 }
 
 let mainLocaleBundles = null;
+let shellLocale = null;
 
 function getMainLocaleBundles() {
   if (!mainLocaleBundles) {
@@ -777,6 +1057,7 @@ function getMainLocaleBundles() {
 }
 
 function resolveMainLocaleCode() {
+  if (shellLocale) return shellLocale;
   const bundles = getMainLocaleBundles();
   const supported = Object.keys(bundles);
   const raw = String(
@@ -817,7 +1098,7 @@ function formatPopupActionDescription(popupType, description) {
   const code = (rawType || lowerDesc).toLowerCase();
   if (code === 'security-challenge') {
     return formatMainLocale(
-      'streams.fallbackReason.challenge',
+      'streams.pauseReason.challenge',
       {},
       'platform verification challenge detected',
     );
@@ -841,9 +1122,10 @@ function checkStreamAlertNotifications() {
         lastStreamAlerts.set(key, alertState);
         notificationManager.notify({
           category: 'streamAlert',
-          slotId,
-          title: `Stream Farm alert (${slotDisplayLabel(slotId)})`,
-          body: `${platform} watcher status: ${alertState}.`,
+          slotId, platform,
+          title: formatMainLocale('streams.notif.popupTitle', { account: slotDisplayLabel(slotId) }),
+          body: formatMainLocale(platform === 'kick' ? 'streams.platformKick' : 'streams.platformTwitch') +
+            ' · ' + formatMainLocale('streams.status.' + alertState, {}, formatMainLocale('streams.status.error')),
           viewMode: 'streams',
           icon: STATION_ICON,
         });
@@ -854,18 +1136,30 @@ function checkStreamAlertNotifications() {
   }
 }
 
+function activateDesktopTarget({ viewMode: targetView, slotId = null, platform, fromTray = false }) {
+  const nextMode = targetView || slotId || 'dashboard';
+  if (quitLifecycle.isQuitting() ||
+      !['dashboard', 'grid', 'automation', 'market', 'streams', 'settings', ...ACCOUNT_IDS].includes(nextMode)) return;
+  const reopening = !mainWindow || mainWindow.isDestroyed();
+  if (reopening) createMainWindow();
+  else showDashboardWindow();
+  setViewModeInternal(nextMode);
+  const action = fromTray
+    ? { trayNavigation: true }
+    : { notificationTarget: platform ? { slotId, platform } : { slotId } };
+  // A new shell subscribes before its first state request. Only the most recent
+  // click belongs to that request. Ordinary broadcasts must never steal focus.
+  if (!shellHasRequestedState) {
+    openingNavigation = { viewMode: nextMode, action };
+    return;
+  }
+  mainWindow.webContents.send('client:state-changed', { ...buildPublicState(), ...action });
+}
+
 const notificationManager = createNotificationManager({
   Notification,
   configGetter: () => (configStore.peek ? configStore.peek() : configStore.get()),
-  onActivate: ({ viewMode: targetView, slotId }) => {
-    showDashboardWindow();
-    const nextMode = targetView || slotId || 'dashboard';
-    const allowed = new Set(['dashboard', 'grid', 'automation', 'streams', 'settings', ...ACCOUNT_IDS]);
-    if (allowed.has(nextMode)) {
-      setViewModeInternal(nextMode);
-      scheduleStateBroadcast(20);
-    }
-  },
+  onActivate: activateDesktopTarget,
 });
 
 const staggeredStarter = createStaggeredSlotStarter({
@@ -908,7 +1202,7 @@ memoryMonitor = createMemoryMonitor({
       for (const id of ACCOUNT_IDS) {
         if (id !== 'main' && slots.get(id)?.view) hibernateSlot(id);
       }
-      if (!['dashboard', 'automation', 'streams', 'stream', 'settings', 'grid'].includes(viewMode)) {
+      if (!['dashboard', 'automation', 'market', 'streams', 'stream', 'settings', 'grid'].includes(viewMode)) {
         viewMode = 'main';
         activeSlot = 'main';
       }
@@ -917,16 +1211,13 @@ memoryMonitor = createMemoryMonitor({
     } else if (action === 'notify') {
       if (typeof Notification === 'function' && Notification?.isSupported?.()) {
         try {
-          const n = new Notification({
-            title: 'Field Station RAM Guard',
-            body: `Client memory reached ${Math.round(totalMB)} MB (threshold ${Math.round(thresholdMB)} MB).`,
+          const n = notificationManager.createNotice({
+            title: formatMainLocale('notification.memoryTitle'),
+            body: formatMainLocale('notification.memoryBody', {
+              total: Math.round(totalMB), threshold: Math.round(thresholdMB),
+            }),
             icon: STATION_ICON,
-          });
-          n.on?.('click', () => {
-            showDashboardWindow();
-            setViewModeInternal('dashboard');
-            scheduleStateBroadcast(20);
-          });
+          }, { viewMode: 'dashboard', slotId: null });
           n.show?.();
         } catch {}
       }
@@ -941,11 +1232,14 @@ memoryMonitor = createMemoryMonitor({
 });
 
 function setViewModeInternal(mode) {
-  const allowed = new Set(['dashboard', 'grid', 'automation', 'streams', 'settings', ...ACCOUNT_IDS]);
+  const allowed = new Set(['dashboard', 'grid', 'automation', 'market', 'streams', 'settings', ...ACCOUNT_IDS]);
   if (!allowed.has(mode)) {
     throw new Error(`Unsupported view mode: ${mode}`);
   }
-  // Leaving the stream viewer closes it (and reloads signed-out players).
+  if (viewMode === 'market' && mode !== 'market') {
+    stopMarketPreviews();
+  }
+  // Leaving the account viewer refreshes only the corresponding Lite watcher.
   if (viewMode === 'stream') {
     if (attachedStreamViewer && mainWindow && !mainWindow.isDestroyed()) {
       try { mainWindow.contentView.removeChildView(attachedStreamViewer); } catch {}
@@ -968,6 +1262,25 @@ function setViewModeInternal(mode) {
     }
   }
   syncViewsLayout();
+}
+
+function cancelGridHide(runtime) {
+  if (!runtime.gridHideTimer) return;
+  clearTimeout(runtime.gridHideTimer);
+  runtime.gridHideTimer = null;
+}
+
+function detachNativeView(runtime) {
+  if (!runtime.attached) return;
+  mainWindow.contentView.removeChildView(runtime.view);
+  runtime.attached = false;
+}
+
+function finishGridHide(runtime, cfg) {
+  cancelGridHide(runtime);
+  detachNativeView(runtime);
+  // The detached view retains its bounds until the next layout or resize.
+  scheduleHiddenTrim(runtime, { config: cfg });
 }
 
 function syncViewsLayout() {
@@ -999,6 +1312,7 @@ function syncViewsLayout() {
     gridPairSlots: cfg.gridPairSlots,
   });
 
+  const transientGrid = viewMode === 'grid' && (cfg.gridLayout === '1x2' || overlayOpen) && normalizeRect(stageBounds) !== null;
   for (const slotId of ACCOUNT_IDS) {
     const runtime = slots.get(slotId);
     if (!runtime.view || runtime.view.webContents.isDestroyed()) continue;
@@ -1007,13 +1321,8 @@ function syncViewsLayout() {
       runtime.lastLayout = plan.visible && plan.bounds ? plan : null;
     }
     if (plan.visible && plan.bounds) {
-      if (!runtime.attached) {
-        mainWindow.contentView.addChildView(runtime.view);
-        runtime.attached = true;
-        runtime.view.setVisible(true);
-        runtime.appliedBoundsKey = null;
-        restoreVisibleSlot(runtime);
-      }
+      // Size hidden panes before attaching. A returning pane must never paint
+      // at its previous Focus or pair bounds, even for one compositor frame.
       // Window resizes fire this many times per second; skip unchanged native bounds.
       const { x, y, width, height } = plan.bounds;
       const boundsKey = `${x},${y},${width},${height}`;
@@ -1021,12 +1330,37 @@ function syncViewsLayout() {
         runtime.view.setBounds(plan.bounds);
         runtime.appliedBoundsKey = boundsKey;
       }
-    } else if (runtime.attached) {
-      runtime.view.setVisible(false);
-      mainWindow.contentView.removeChildView(runtime.view);
-      runtime.attached = false;
-      runtime.appliedBoundsKey = null;
-      scheduleHiddenTrim(runtime, { config: cfg });
+      if (runtime.gridHideTimer || !runtime.attached) {
+        const returning = Boolean(runtime.gridHideTimer);
+        cancelGridHide(runtime);
+        if (!runtime.attached) {
+          mainWindow.contentView.addChildView(runtime.view);
+          runtime.attached = true;
+        }
+        runtime.view.setVisible(true);
+        if (!returning) restoreVisibleSlot(runtime);
+      }
+    } else if (runtime.attached || runtime.gridHideTimer) {
+      // Dialogs require immediate native detachment. A briefly covered game
+      // can still keep its current power policy just like a quick pair switch.
+      if (!transientGrid || !runningSlots.includes(slotId) || (overlayOpen && !runtime.lastLayout)) {
+        if (!runtime.gridHideTimer) runtime.view.setVisible(false);
+        finishGridHide(runtime, cfg);
+      } else if (!runtime.gridHideTimer) {
+        const view = runtime.view;
+        if (isMainWindowPresentable()) setSlotBackgroundThrottling(runtime, false);
+        view.setVisible(false);
+        if (overlayOpen) detachNativeView(runtime);
+        const timer = setTimeout(() => {
+          if (runtime.gridHideTimer !== timer) return;
+          runtime.gridHideTimer = null;
+          if (!mainWindow || mainWindow.isDestroyed() || runtime.view !== view || view.webContents.isDestroyed()) return;
+          const current = configStore.peek();
+          finishGridHide(runtime, current);
+          syncPerformancePolicies(current);
+        }, GRID_HIDE_DELAY_MS);
+        runtime.gridHideTimer = timer;
+      }
     }
   }
 
@@ -1041,7 +1375,7 @@ function syncStreamViewerLayout() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const viewer = streamFarm?.getViewer() ?? null;
   const stage = normalizeRect(stageBounds);
-  const wanted = viewMode === 'stream' && !overlayOpen && stage && viewer ? viewer.view : null;
+  const wanted = viewMode === 'stream' && !overlayOpen && stage && viewer && viewer.status !== 'failed' ? viewer.view : null;
   if (attachedStreamViewer && attachedStreamViewer !== wanted) {
     try {
       mainWindow.contentView.removeChildView(attachedStreamViewer);
@@ -1094,11 +1428,7 @@ function dispatchAutoCaptureThrows(slotId, runtime, collectNew = true) {
   if (!state.enabled) return;
   const now = Date.now();
   if (runtime.autoCaptureQueue.length) {
-    runtime.autoCaptureQueue = runtime.autoCaptureQueue.filter(request => {
-      if (isAutoCaptureThrowCurrent(state, request, now)) return true;
-      resolveAutoCaptureThrow(state, request.requestId, false);
-      return false;
-    });
+    runtime.autoCaptureQueue = filterAutoCaptureQueue(state, runtime.autoCaptureQueue, now);
   }
   if (collectNew) runtime.autoCaptureQueue.push(...collectAutoCaptureThrows(state, now));
   scheduleAutoCaptureRecheck(slotId, runtime, now);
@@ -1124,7 +1454,7 @@ function dispatchAutoCaptureThrows(slotId, runtime, collectNew = true) {
   }
 
   try {
-    webContents.send('game:ball-throw', request);
+    webContents.send('game:ball-throw', { ...request, socketRevision: runtime.socketRevision });
   } catch (error) {
     resolveAutoCaptureThrow(state, request.requestId, false);
     console.error(`[Auto Capture] Failed to queue throw for ${slotId}:`, error);
@@ -1132,6 +1462,9 @@ function dispatchAutoCaptureThrows(slotId, runtime, collectNew = true) {
     return;
   }
   markAutoCaptureThrowSent(state, request.requestId, now);
+  if (runtime.chase?.options.enabled && runtime.chase.active) {
+    runtime.chase.noteTargetAttempt(now);
+  }
 
   // A socket write is not proof that the game threw the ball. If nothing confirms this
   // throw in time, release the ball; the body is retried only if it is still on the ground.
@@ -1194,7 +1527,7 @@ function logAutoCaptureStats(slotId, runtime, now = Date.now()) {
   );
 }
 
-function cancelAutoCaptureDispatch(runtime) {
+function cancelAutoCaptureDispatch(runtime, { keepSent = false } = {}) {
   if (runtime.autoCaptureDispatchTimer) {
     clearTimeout(runtime.autoCaptureDispatchTimer);
     runtime.autoCaptureDispatchTimer = null;
@@ -1203,11 +1536,15 @@ function cancelAutoCaptureDispatch(runtime) {
     clearTimeout(runtime.autoCaptureRecheckTimer);
     runtime.autoCaptureRecheckTimer = null;
   }
-  for (const [requestId, timer] of runtime.autoCaptureInFlight) {
-    clearTimeout(timer);
-    resolveAutoCaptureThrow(runtime.autoCapture, requestId, false);
+  // Switching controllers can cancel queued throws, but a ball that already
+  // left the client still owns its encounter until confirmation or timeout.
+  if (!keepSent) {
+    for (const [requestId, timer] of runtime.autoCaptureInFlight) {
+      clearTimeout(timer);
+      resolveAutoCaptureThrow(runtime.autoCapture, requestId, false);
+    }
+    runtime.autoCaptureInFlight.clear();
   }
-  runtime.autoCaptureInFlight.clear();
   for (const request of runtime.autoCaptureQueue) {
     resolveAutoCaptureThrow(runtime.autoCapture, request.requestId, false);
   }
@@ -1222,6 +1559,8 @@ function clearAutoSwitchXpRequest(runtime) {
   }
   state.pendingSlug = null;
   state.pendingRequestId = null;
+  state.pendingUntil = 0;
+  state.awaitingAck = false;
   state.retryCount = 0;
   state.retryAfter = 0;
 }
@@ -1303,8 +1642,10 @@ function scheduleAutoSwitchXpRetry(slotId, runtime, delayMs) {
   state.retryTimer.unref?.();
 }
 
-function scheduleAutoSwitchXpConfirmationTimeout(slotId, runtime, requestId) {
+function scheduleAutoSwitchXpConfirmationTimeout(slotId, runtime, requestId, delay = AUTO_SWITCH_XP_CONFIRM_TIMEOUT_MS) {
   const state = runtime.autoSwitchXp;
+  state.pendingUntil = Date.now() + delay;
+  state.awaitingAck = true;
   if (state.retryTimer) clearTimeout(state.retryTimer);
   state.retryTimer = setTimeout(() => {
     state.retryTimer = null;
@@ -1314,20 +1655,23 @@ function scheduleAutoSwitchXpConfirmationTimeout(slotId, runtime, requestId) {
     state.pendingSlug = null;
     state.pendingRequestId = null;
     void applyAutoSwitchXp(slotId, runtime);
-  }, AUTO_SWITCH_XP_CONFIRM_TIMEOUT_MS);
+  }, delay);
   state.retryTimer.unref?.();
 }
 
-function scheduleAutoSwitchXpAcceptedTimeout(slotId, runtime, requestId) {
+function scheduleAutoSwitchXpAcceptedTimeout(slotId, runtime, requestId, delay = AUTO_SWITCH_XP_ACCEPTED_TIMEOUT_MS) {
   const state = runtime.autoSwitchXp;
+  state.pendingUntil = Date.now() + delay;
+  state.awaitingAck = false;
   if (state.retryTimer) clearTimeout(state.retryTimer);
   state.retryTimer = setTimeout(() => {
     state.retryTimer = null;
     if (state.pendingRequestId !== requestId) return;
     if (String(state.pendingSlug) !== String(state.bestSlug)) {
-      // A newer evaluation already picked another target; let the normal path handle it.
+      // Re-evaluate the newer destination even if no more game packets arrive.
       state.pendingSlug = null;
       state.pendingRequestId = null;
+      void applyAutoSwitchXp(slotId, runtime);
       return;
     }
     const targetSlug = String(state.pendingSlug ?? '');
@@ -1348,13 +1692,14 @@ function scheduleAutoSwitchXpAcceptedTimeout(slotId, runtime, requestId) {
       `[Auto Switch XP] The game accepted a hunt switch for ${slotId}, but the route did not change; retrying.`,
     );
     void applyAutoSwitchXp(slotId, runtime);
-  }, AUTO_SWITCH_XP_ACCEPTED_TIMEOUT_MS);
+  }, delay);
   state.retryTimer.unref?.();
 }
 
 function handleAutoSwitchXpHuntSelectResult(slotId, runtime, report) {
   const state = runtime.autoSwitchXp;
   if (state.pendingRequestId !== report.requestId) return false;
+  if (report.sent === true && state.awaitingAck === false) return true;
   if (state.retryTimer) {
     clearTimeout(state.retryTimer);
     state.retryTimer = null;
@@ -1397,6 +1742,7 @@ function slotServerNow(runtime, localNow = Date.now()) {
 async function applyAutoSwitchXp(slotId, runtime) {
   const state = runtime.autoSwitchXp;
   if (!state.enabled) return { status: 'disabled', enabled: false };
+  if (runtime.chase?.options.enabled) return { status: 'queued', enabled: true };
 
   const webContents = runtime.view?.webContents;
   if (!webContents || webContents.isDestroyed() || runtime.status !== 'running') {
@@ -1508,7 +1854,7 @@ async function applyAutoSwitchXp(slotId, runtime) {
 
     const bestRoute = resolveBestXpRoute(scout.report);
     const nextSlug = bestRoute?.slug ?? null;
-    if (nextSlug !== state.bestSlug) clearAutoSwitchXpRequest(runtime);
+    if (nextSlug !== state.bestSlug && !state.pendingSlug) clearAutoSwitchXpRequest(runtime);
     state.bestSlug = nextSlug;
     state.scoutSignature = major;
     state.minorSignature = minor;
@@ -1542,6 +1888,14 @@ async function applyAutoSwitchXp(slotId, runtime) {
   if (inProtectedArea) {
     clearAutoSwitchXpRequest(runtime);
     return { status: 'pending', enabled: true };
+  }
+  // Scout can pick a different destination during travel, including on return
+  // from Chase. Let that trip settle before requesting another hunt.
+  if (state.pendingSlug && state.pendingSlug !== state.bestSlug) {
+    if (atCenterOrPvp || huntSlug !== state.pendingSlug || (currentZone && currentZone !== huntSlug)) {
+      return { status: 'pending', enabled: true };
+    }
+    clearAutoSwitchXpRequest(runtime);
   }
   if (huntSlug === state.bestSlug) {
     if (!atCenterOrPvp && (currentZone === '' || currentZone === state.bestSlug)) {
@@ -1591,6 +1945,7 @@ async function applyAutoSwitchXp(slotId, runtime) {
     activeWc.send('game:hunt-select', {
       requestId,
       slug: state.bestSlug,
+      socketRevision: runtime.socketRevision,
     });
   } catch (error) {
     clearAutoSwitchXpRequest(runtime);
@@ -1624,15 +1979,29 @@ function cancelAutoRestockActions(runtime) {
   const state = runtime.autoRestock;
   clearAutoRestockTimer(state);
   state.pending = null;
+  state.awaitingStock = [];
   state.lastAttemptSignature = null;
   for (const [requestId, request] of runtime.automationRequests) {
     if (request.owner === 'auto-restock') runtime.automationRequests.delete(requestId);
   }
 }
 
+function changeRestockOptions(runtime) {
+  invalidateAutoRestockScoutCache(runtime);
+  const state = runtime.autoRestock;
+  state.scoutReqSeq = (state.scoutReqSeq || 0) + 1;
+  state.lastPlanInputs = null;
+  if (state.pending) {
+    // Drop the unsent tail. Keep the current request and its original deadline.
+    state.pending.packets.length = state.pending.index + 1;
+    state.pending.signature = null;
+  }
+}
+
 function clearAutomationActions(runtime) {
   clearAutoBattlePassTimer(runtime.autoBattlePass);
   runtime.autoBattlePass.pending = null;
+  runtime.autoBattlePass.timeouts = null;
   runtime.autoBattlePass.pendingExternalRequestId = null;
   cancelAutoRestockActions(runtime);
   for (const [requestId, request] of runtime.automationRequests) {
@@ -1642,13 +2011,49 @@ function clearAutomationActions(runtime) {
   }
 }
 
-function resetSlotGameSession(runtime) {
+function changeChaseOptions(runtime, next) {
+  const { chase, autoSwitchXp: xp } = runtime;
+  const wasEnabled = chase.options.enabled;
+  chase.options = next;
+  const trip = chase.pending;
+  if (!next.enabled || !wasEnabled) chase.reset();
+  if (next.enabled === wasEnabled) return;
+
+  // A mode change cannot recall a hunt already sent to the game. Transfer its
+  // request ID and original deadline so neither mode issues the same move twice.
+  const now = Date.now();
+  xp.scoutReqSeq = (xp.scoutReqSeq || 0) + 1;
+  if (next.enabled) {
+    if (xp.pendingSlug && xp.pendingUntil > now) {
+      chase.allowTransition(xp.pendingSlug, now);
+      chase.pending = { slug: xp.pendingSlug, requestId: xp.pendingRequestId, awaitingAck: xp.awaitingAck,
+        until: xp.pendingUntil, slugMatchedAt: null, priority: null };
+    }
+    clearAutoSwitchXpTimers(runtime);
+  } else if (xp.enabled) {
+    if (trip && trip.until > now) {
+      xp.pendingSlug = trip.slug;
+      xp.pendingRequestId = trip.requestId;
+      const schedule = trip.awaitingAck ? scheduleAutoSwitchXpConfirmationTimeout : scheduleAutoSwitchXpAcceptedTimeout;
+      schedule(runtime.id, runtime, trip.requestId, trip.until - now);
+    }
+    void applyAutoSwitchXp(runtime.id, runtime);
+  }
+}
+
+function resetSlotGameSession(runtime, { reconnect = false } = {}) {
+  if (runtime.gameAutomationTimer) clearInterval(runtime.gameAutomationTimer);
+  runtime.gameAutomationTimer = null;
+  runtime.marketPublisher?.reset();
+  runtime.market?.disconnect();
+  runtime.chase?.reset();
   runtime.sessionEpoch = (runtime.sessionEpoch || 0) + 1;
   if (runtime.currentZone) {
     runtime.telemetry.finalizeVisit(computeSlotExtraSpawns(runtime));
     scheduleTelemetrySave();
   }
   runtime.stateStore.reset();
+  runtime.socketRevision = null;
   runtime.welcome = null;
   runtime.player = null;
   runtime.currentZone = null;
@@ -1669,10 +2074,13 @@ function resetSlotGameSession(runtime) {
   runtime.activePokemonSource = null;
   runtime.extraSpawnCache = null;
   invalidateAutoRestockScoutCache(runtime);
-  runtime.sessionSummary.reset();
+  // A socket reconnect does not end this document's session. Keep its totals
+  // and the existing purchase confirmation deadlines. Discard old dispatches
+  // so a late acknowledgement cannot advance a queue on the new connection.
+  if (!reconnect) runtime.sessionSummary.reset();
   cancelAutoCaptureDispatch(runtime);
-  resetAutoCaptureGameState(runtime.autoCapture);
-  clearAutomationActions(runtime);
+  resetAutoCaptureGameState(runtime.autoCapture, { keepStats: reconnect });
+  if (!reconnect) clearAutomationActions(runtime);
   clearAutoSwitchXpTimers(runtime);
   resetAutoSwitchXpEvaluation(runtime.autoSwitchXp);
   runtime.autoSwitchXp.combatFreeAt = 0;
@@ -1699,7 +2107,7 @@ function sendAutomationPacket(slotId, runtime, packet, request) {
     packetType: packet.t,
   });
   try {
-    webContents.send('game:automation-packet', { requestId, packet });
+    webContents.send('game:automation-packet', { requestId, packet, socketRevision: runtime.socketRevision });
   } catch (error) {
     runtime.automationRequests.delete(requestId);
     console.error(`[Automation] Failed to queue ${packet.t} for ${slotId}:`, error);
@@ -1730,11 +2138,15 @@ function scheduleAutoBattlePassConfirmationTimeout(slotId, runtime, requestId) {
     }
     state.pendingExternalRequestId = null;
     reportAutoBattlePassSendResult(state, requestId, false);
+    const previous = state.timeouts;
+    const count = previous?.day === pending.day && previous.track === pending.track ? previous.count + 1 : 1;
+    state.timeouts = { day: pending.day, track: pending.track, count };
+    if (!state.enabled) return;
     console.warn(
-      `[Auto Redeem Pass] No confirmation for day ${pending.day} ${pending.track} claim; ` +
-      'the previous send may still be in flight, so it will be retried once.',
+      `[Auto Redeem Pass] No confirmation for day ${pending.day} ${pending.track} claim. ` +
+      (count === 1 ? 'Retrying once.' : 'Waiting for updated pass data.'),
     );
-    scheduleAutoBattlePassRetry(slotId, runtime, 2000);
+    scheduleAutoBattlePassRetry(slotId, runtime, count === 1 ? 2000 : AUTO_BATTLE_PASS_POLL_MS);
   }, AUTO_BATTLE_PASS_CONFIRM_TIMEOUT_MS);
   state.retryTimer.unref?.();
 }
@@ -1845,6 +2257,20 @@ function dispatchNextAutoRestockPacket(slotId, runtime) {
   const state = runtime.autoRestock;
   const pending = state.pending;
   if (!pending) return;
+  // Stock, funds or in-game preferences can change between socket replies.
+  // Discard only the unsent tail and retain every dispatched purchase guard.
+  if (pending.index > 0 && pending.index < pending.packets.length) {
+    const { player } = runtime;
+    if (!player || pending.gold !== (player.gold ?? player.coins ?? player.ouro) ||
+        !isDeepStrictEqual(pending.items, player.items) || !isDeepStrictEqual(pending.balls, player.balls) ||
+        !isDeepStrictEqual(pending.automation, player.automation)) {
+      state.pending = null;
+      state.lastPlanInputs = null;
+      state.lastAttemptSignature = null;
+      scheduleAutoRestockRetry(slotId, runtime, 300);
+      return;
+    }
+  }
   if (pending.index >= pending.packets.length) {
     clearAutoRestockTimer(state);
     state.pending = null;
@@ -1870,7 +2296,32 @@ function dispatchNextAutoRestockPacket(slotId, runtime) {
   }
 
   pending.requestId = requestId;
+  if (packet.t === 'shop.buy') {
+    const inventory = packet.kind === 'ball' ? 'balls' : 'items';
+    const stock = Number(runtime.player[inventory]?.[packet.id]) || 0;
+    state.awaitingStock.push({
+      cost: pending.orderCosts[pending.index], batch: pending.batch,
+      requestId, inventory, id: packet.id, stock, until: Date.now() + AUTO_RESTOCK_RETRY_MS,
+    });
+  }
   scheduleAutoRestockRetry(slotId, runtime, AUTO_RESTOCK_RETRY_MS);
+}
+
+function reconcileRestockOrders(runtime, now = Date.now()) {
+  // A socket write can precede the inventory delta. A settings change or a
+  // different plan signature must not spend that same balance again.
+  const { player, autoRestock: state, market } = runtime;
+  state.awaitingStock = state.awaitingStock.filter(order => {
+    if (Number(player[order.inventory]?.[order.id]) > order.stock) {
+      // Inventory can arrive in a different order than the socket writes.
+      // Deduct each delivery once from the same starting balance.
+      order.batch.expectedGold -= order.cost;
+      market.reserveDeliveredShopOrder(Number(player.gold ?? player.coins ?? player.ouro), order.batch.expectedGold, order.cost);
+      state.lastAttemptSignature = null;
+      return false;
+    }
+    return now < order.until;
+  });
 }
 
 function invalidateAutoRestockScoutCache(runtime) {
@@ -1943,6 +2394,7 @@ function autoRestockNeedsPlanning(runtime, now = Date.now()) {
   const state = runtime.autoRestock;
   const player = runtime.player;
   if (!player) return false;
+  if (state.awaitingStock?.length) reconcileRestockOrders(runtime, now);
   if (state.pending) return false;
   const inputs = state.lastPlanInputs;
   const enabledChanged = !inputs ||
@@ -1954,6 +2406,7 @@ function autoRestockNeedsPlanning(runtime, now = Date.now()) {
     inputs.items !== player.items ||
     inputs.balls !== player.balls ||
     inputs.gold !== (player.gold ?? player.coins ?? player.ouro) ||
+    inputs.marketReserve !== runtime.market?.unreflectedCost?.gold ||
     inputs.pokemons !== player.pokemons ||
     inputs.automation !== player.automation ||
     inputs.worldRules !== runtime.welcome?.worldRules ||
@@ -1965,6 +2418,7 @@ function autoRestockNeedsPlanning(runtime, now = Date.now()) {
     items: player.items,
     balls: player.balls,
     gold: player.gold ?? player.coins ?? player.ouro,
+    marketReserve: runtime.market?.unreflectedCost?.gold,
     pokemons: player.pokemons,
     automation: player.automation,
     worldRules: runtime.welcome?.worldRules,
@@ -1989,7 +2443,8 @@ function autoBattlePassNeedsUpdate(runtime) {
 async function applyAutoRestock(slotId, runtime) {
   const state = runtime.autoRestock;
   if (!runtime.player || !runtime.welcome) return { status: 'queued', enabled: true };
-  if (state.pending) return { status: 'restocking', enabled: true };
+  if (state.awaitingStock?.length) reconcileRestockOrders(runtime);
+  if (state.pending || state.awaitingStock?.length) return { status: 'restocking', enabled: true };
 
   const webContents = runtime.view?.webContents;
   if (!webContents || webContents.isDestroyed() || runtime.status !== 'running') {
@@ -2026,7 +2481,7 @@ async function applyAutoRestock(slotId, runtime) {
       runtime.status !== 'running' ||
       !runtime.player ||
       !runtime.welcome ||
-      state.pending ||
+      state.pending || state.awaitingStock?.length ||
       !state.enabled.refillPokeballs
     ) {
       return {
@@ -2047,8 +2502,17 @@ async function applyAutoRestock(slotId, runtime) {
     }
     route = routeResult;
   }
+  // Market can commit gold while the route calculation is in flight.
+  // Wait for that purchase to resolve so a shop debit cannot confirm it.
+  if (runtime.market?.pending?.listing?.moeda === 'gold') {
+    scheduleAutoRestockRetry(slotId, runtime, 1000);
+    return { status: 'queued', enabled: true };
+  }
+  const { player } = runtime;
+  const gold = player.gold ?? player.coins ?? player.ouro;
+  const marketReserve = runtime.market?.unreflectedCost?.gold || 0;
   const plan = planAutoRestock({
-    player: runtime.player,
+    player: marketReserve ? { ...player, gold: Math.max(0, gold - marketReserve) } : player,
     itemCatalog: runtime.welcome.worldRules.itemCatalog,
     ballCatalog: runtime.welcome.worldRules.ballCatalog,
     defeatsPerHour: summary?.defeats > 0 ? summary.rates.defeats : undefined,
@@ -2087,8 +2551,8 @@ async function applyAutoRestock(slotId, runtime) {
           notificationManager.notify({
             category: 'restockWarning',
             slotId,
-            title: `Auto Restock warning (${label})`,
-            body: 'Could not buy a basic Revive; insufficient gold.',
+            title: formatMainLocale('automation.restockWarning', { account: label }),
+            body: formatMainLocale('automation.restockInsufficient'),
             viewMode: 'automation',
             icon: typeof STATION_ICON !== 'undefined' ? STATION_ICON : undefined,
           });
@@ -2111,8 +2575,8 @@ async function applyAutoRestock(slotId, runtime) {
           notificationManager.notify({
             category: 'restockWarning',
             slotId,
-            title: `Auto Restock warning (${label})`,
-            body: 'Basic Revive is missing from the item catalog.',
+            title: formatMainLocale('automation.restockWarning', { account: label }),
+            body: formatMainLocale('automation.restockMissing'),
             viewMode: 'automation',
             icon: typeof STATION_ICON !== 'undefined' ? STATION_ICON : undefined,
           });
@@ -2128,7 +2592,12 @@ async function applyAutoRestock(slotId, runtime) {
   }
   state.lastWarning = null;
   clearAutoRestockTimer(state);
-  state.pending = { packets, index: 0, requestId: null, signature };
+  state.pending = {
+    packets, index: 0, requestId: null, signature,
+    gold, batch: { expectedGold: gold - marketReserve }, orderCosts: plan.orderCosts,
+    items: player.items, balls: player.balls,
+    automation: player.automation,
+  };
   dispatchNextAutoRestockPacket(slotId, runtime);
   return { status: 'restocking', enabled: true, plan };
 }
@@ -2138,6 +2607,16 @@ function handleAutomationPacketResult(slotId, runtime, report) {
   if (!request) return;
   if (report.packetType !== request.packetType && report.packetType !== null) return;
   runtime.automationRequests.delete(report.requestId);
+  if (request.owner === 'chase') {
+    if (!report.sent) console.warn('[Pokédex Chase] Weekly Top Catch request failed', slotId);
+    return;
+  }
+  if (request.owner === 'market') {
+    const prevReadFailed = runtime.market.readFailed;
+    runtime.market.report(report);
+    if (runtime.market.readFailed !== prevReadFailed) scheduleMarketUpdate(runtime);
+    return;
+  }
 
   if (request.owner === 'auto-battle-pass') {
     if (runtime.autoBattlePass.pendingExternalRequestId !== report.requestId) return;
@@ -2150,7 +2629,7 @@ function handleAutomationPacketResult(slotId, runtime, report) {
       clearAutoBattlePassTimer(runtime.autoBattlePass);
       runtime.autoBattlePass.pendingExternalRequestId = null;
       console.warn(`[Auto Redeem Pass] The game socket rejected a claim for ${slotId}.`);
-      scheduleAutoBattlePassRetry(slotId, runtime, 2000);
+      if (runtime.autoBattlePass.enabled) scheduleAutoBattlePassRetry(slotId, runtime, 2000);
     }
     return;
   }
@@ -2159,6 +2638,7 @@ function handleAutomationPacketResult(slotId, runtime, report) {
     const state = runtime.autoRestock;
     if (state.pending?.requestId !== report.requestId) return;
     if (report.sent !== true) {
+      state.awaitingStock = state.awaitingStock.filter(order => order.requestId !== report.requestId);
       clearAutoRestockTimer(state);
       state.pending = null;
       state.lastAttemptSignature = null;
@@ -2173,7 +2653,7 @@ function handleAutomationPacketResult(slotId, runtime, report) {
   }
 }
 
-function applyAutoCapturePacket(slotId, packetType, payload) {
+function applyAutoCapturePacket(slotId, packetType, payload, refresh = false) {
   const runtime = slots.get(slotId);
   if (!runtime || !payload || typeof payload !== 'object') return;
 
@@ -2189,6 +2669,8 @@ function applyAutoCapturePacket(slotId, packetType, payload) {
       if (rawSlot === null || rawSlot === undefined || rawSlot === '') continue;
       const eventSlot = Number(rawSlot);
       if (!Number.isSafeInteger(eventSlot)) continue;
+      const body = runtime.autoCapture.mobs.get(eventSlot);
+      if (body?.dead) body.finished = true;
       const requestId = findAutoCaptureThrowBySlot(runtime.autoCapture, eventSlot);
       if (requestId != null) {
         if (confirmAutoCaptureThrow(runtime.autoCapture, requestId)) {
@@ -2218,10 +2700,9 @@ function applyAutoCapturePacket(slotId, packetType, payload) {
   }
 
   if (packetType === 'campo.init' || packetType === 'campo') {
-    if (packetType === 'campo.init') cancelAutoCaptureDispatch(runtime);
-    const endedSlots = updateAutoCaptureField(runtime.autoCapture, payload, {
-      reset: packetType === 'campo.init',
-    });
+    const reset = packetType === 'campo.init' && !refresh;
+    if (reset) cancelAutoCaptureDispatch(runtime);
+    const endedSlots = updateAutoCaptureField(runtime.autoCapture, payload, { reset, refresh });
     // A body that leaves the ground right after a throw was hit (caught or fled).
     if (Array.isArray(endedSlots) && endedSlots.length) {
       settleAutoCaptureInFlight(runtime, settleThrowsForEndedSlots(runtime.autoCapture, endedSlots));
@@ -2319,8 +2800,8 @@ function scheduleSlotRecovery(slotId, runtime, reason) {
       notificationManager.notify({
         category: 'slotCrash',
         slotId,
-        title: `${slotDisplayLabel(slotId)} crashed repeatedly`,
-        body: 'Automatic recovery paused after repeated crashes. Click to inspect.',
+        title: formatMainLocale('notification.crashTitle', { account: slotDisplayLabel(slotId) }),
+        body: formatMainLocale('notification.crashBody', { reload: formatMainLocale('stage.restartBtn') }),
         viewMode: slotId,
         icon: STATION_ICON,
       });
@@ -2384,9 +2865,12 @@ function ensureSlotViewStarted(slotId, retryFailed = false) {
   attachWebContentsUserAgentPolicy(view.webContents, USER_AGENTS);
   attachShortcutForwarder(view.webContents, (command) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
+    // DOM focus alone cannot move keyboard input out of a WebContentsView.
+    if (command === 'toggle-scout' || command === 'open-palette') mainWindow.webContents.focus();
     mainWindow.webContents.send('client:shortcut', command);
   });
 
+  cancelGridHide(runtime);
   runtime.view = view;
   runtime.gameOrigin = gameOrigin;
   runtime.attached = false;
@@ -2460,7 +2944,7 @@ function ensureSlotViewStarted(slotId, retryFailed = false) {
       buildFrameRateThrottleScript,
       buildProfilePerformancePolicyScript,
     });
-    if (!runtime.attached) {
+    if (!runtime.attached && !runtime.gridHideTimer) {
       scheduleHiddenTrim(runtime, { config: currentCfg });
     }
     if (sharedCatalog.speciesMap.size === 0 || sharedItemCatalog.items.length === 0) {
@@ -2529,6 +3013,7 @@ function hibernateSlot(slotId) {
   staggeredStarter.cancel();
   const runtime = slots.get(slotId);
   if (!runtime) return;
+  cancelGridHide(runtime);
   cancelHiddenTrim(runtime);
   runtime.lastLayout = null;
   resetSlotGameSession(runtime);
@@ -2556,7 +3041,8 @@ function hibernateSlot(slotId) {
   if ([...slots.values()].every((slot) => slot.status === 'hibernated')) {
     clearCombatMemo();
   }
-  streamFarm?.scheduleSync(50);
+  streamFarm?.hibernateSlot(slotId);
+  if (viewMode === 'stream' && !streamFarm?.getViewer()) viewMode = 'streams';
   syncViewsLayout();
   scheduleStateBroadcast(40);
 }
@@ -2605,8 +3091,13 @@ function optionalArray(value) {
 
 function hasValidGameCollections(type, payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  if (type === 'topCatch') return payload.t === 'topCatch' && Array.isArray(payload.e);
+  if (type === 'market') return payload.t === 'market' && (payload.aba !== 'item' || Array.isArray(payload.linhas));
+  if (type === 'erro') return payload.t === 'erro';
   if (type === 'batalha') return optionalArray(payload.ev);
-  if (type === 'campo' || type === 'campo.init') return optionalArray(payload.mobs) && optionalArray(payload.fora);
+  if (type === 'campo' || type === 'campo.init') {
+    return optionalArray(payload.mobs) && optionalArray(payload.fora) && optionalArray(payload.removedSlots);
+  }
   if (type !== 'welcome' && type !== 'estado') return false;
   if (type === 'welcome' && !optionalArray(payload.ballCatalog ?? payload.catalogoBolas)) return false;
   const state = payload.state ?? payload.estado;
@@ -2617,9 +3108,32 @@ function hasValidGameCollections(type, payload) {
     optionalArray(state.removedPokedexKeys ?? state.dexFora) && optionalArray(state.automation?.ballIds);
 }
 
-function handleGamePacket({ slotId, packetType, payload }) {
+function handleGamePacket({ slotId, packetType, payload }, socketRevision) {
   const runtime = slots.get(slotId);
   if (!runtime || !payload || typeof payload !== 'object') return;
+  if (packetType === 'topCatch') {
+    if (!runtime.chase.options.enabled || !gameAutomationReady(runtime)) return;
+    const now = Date.now();
+    const weekly = runtime.chase.syncWeek(slotServerNow(runtime, now), now, runtime.player.topCatch);
+    if (weekly.receive(payload)) updateChase(runtime);
+    return;
+  }
+  if (packetType === 'market') {
+    if ((runtime.market.pending || runtime.market.watch || runtime.market.discardedReads.size) &&
+        gameAutomationReady(runtime)) {
+      const now = Date.now();
+      const shopBusy = runtime.autoRestock.awaitingStock.some(order => now < order.until);
+      runtime.market.receive(payload, runtime.player, slotServerNow(runtime, now), now, shopBusy);
+      scheduleMarketUpdate(runtime);
+    }
+    return;
+  }
+  if (packetType === 'erro') {
+    const prevReadFailed = runtime.market.readFailed;
+    runtime.market.onError(payload.chave);
+    if (runtime.market.readFailed !== prevReadFailed) scheduleMarketUpdate(runtime);
+    return;
+  }
 
   if (packetType === 'batalha') {
     streamFarm?.handleGameEvents(slotId, payload.ev);
@@ -2629,8 +3143,8 @@ function handleGamePacket({ slotId, packetType, payload }) {
       notificationManager.notify({
         category: 'shinyCatch',
         slotId,
-        title: `Shiny ${speciesText} captured!`,
-        body: `${slotDisplayLabel(slotId)} caught a Shiny ${speciesText}.`,
+        title: formatMainLocale('notification.captureTitle', { species: speciesText }),
+        body: formatMainLocale('notification.captureBody', { account: slotDisplayLabel(slotId), species: speciesText }),
         viewMode: slotId,
         icon: STATION_ICON,
       });
@@ -2639,9 +3153,15 @@ function handleGamePacket({ slotId, packetType, payload }) {
       ballCatalog: runtime.welcome?.worldRules?.ballCatalog,
       itemPrices: runtime.welcome?.worldRules?.itemPrices,
     });
-    if (Array.isArray(payload.ev) && runtime.autoSwitchXp) {
+    if (Array.isArray(payload.ev)) {
       const serverNow = slotServerNow(runtime);
+      const eventNow = Date.now();
       for (const event of payload.ev) {
+        runtime.market.onEvent(event);
+        if (runtime.chase.options.enabled) {
+          runtime.chase.onEvent(event, eventNow, serverNow, runtime.player?.topCatch);
+        }
+        if (!runtime.autoSwitchXp) continue;
         const kind = event?.k ?? event?.t;
         if (kind === 'ataque') {
           const zone = String(runtime.currentZone ?? '');
@@ -2653,6 +3173,10 @@ function handleGamePacket({ slotId, packetType, payload }) {
         }
       }
     }
+    // Apply the whole batch, including combat locks, before the next throw.
+    if (runtime.chase.options.enabled && payload.ev?.some(event => event?.k === 'topCatchNova')) {
+      updateChase(runtime);
+    }
     applyAutoCapturePacket(slotId, packetType, payload);
     if (summaryChanged) scheduleStateBroadcast(SESSION_SUMMARY_BROADCAST_DELAY_MS);
     return;
@@ -2660,6 +3184,14 @@ function handleGamePacket({ slotId, packetType, payload }) {
 
   if (packetType === 'welcome') {
     if (runtime.recovery) runtime.recovery.attempts = 0;
+    if (runtime.welcome) resetSlotGameSession(runtime, { reconnect: true });
+    runtime.socketRevision = socketRevision;
+    const items = payload.mercado?.catalogo;
+    for (const item of Array.isArray(items) ? items : []) {
+      if (Number.isSafeInteger(item?.id) && item.id > 0) {
+        runtime.market.catalog.set(item.id, String(item.nome ?? item.name ?? '').slice(0, 100));
+      }
+    }
     runtime.extraSpawnCache = null;
     runtime.sceneState = { tag: null, min: 0 };
     runtime.welcomeRevision += 1;
@@ -2689,6 +3221,9 @@ function handleGamePacket({ slotId, packetType, payload }) {
       payload.itemCatalog ?? payload.itensNossos ?? [],
     );
     refreshSlotItemCatalog(runtime);
+    // Same-page reconnects retain totals. Resolve earlier throws even if the
+    // player is now idle and no further battle events arrive.
+    runtime.sessionSummary.reconcileBallPrices(runtime.welcome.worldRules.ballCatalog);
     const rawState = payload.state ?? payload.estado;
     if (rawState) {
       if (Number.isFinite(Number(rawState.servidorAgora))) {
@@ -2701,6 +3236,7 @@ function handleGamePacket({ slotId, packetType, payload }) {
       runtime.telemetry.setActivePartner(runtime.player?.activeId, prevExtras);
     }
     if (runtime.player) runtime.status = 'running';
+    syncGameAutomation(runtime);
     streamFarm?.handleGameState(slotId);
     applyAutoBattlePass(slotId, runtime);
     void applyAutoRestock(slotId, runtime);
@@ -2724,6 +3260,9 @@ function handleGamePacket({ slotId, packetType, payload }) {
       const prevExtras = computeSlotExtraSpawns(runtime);
       runtime.player = runtime.stateStore(rawState);
       if (runtime.welcome) runtime.status = 'running';
+      runtime.market.onState(rawState, runtime.player);
+      const chaseWasEnabled = runtime.chase.options.enabled;
+      updateChase(runtime);
       streamFarm?.handleGameState(slotId);
       if (runtime.player?.activeId !== prevActive) {
         invalidateAutoRestockScoutCache(runtime);
@@ -2740,7 +3279,7 @@ function handleGamePacket({ slotId, packetType, payload }) {
       runtime.telemetry.setActivePartner(runtime.player?.activeId, prevExtras);
       if (autoBattlePassNeedsUpdate(runtime)) applyAutoBattlePass(slotId, runtime);
       if (autoRestockNeedsPlanning(runtime)) void applyAutoRestock(slotId, runtime);
-      if (runtime.autoSwitchXp.enabled) void applyAutoSwitchXp(slotId, runtime);
+      if (!chaseWasEnabled && runtime.autoSwitchXp.enabled) void applyAutoSwitchXp(slotId, runtime);
       if (runtime.player?.activeId !== prevActive) {
         scheduleTelemetrySave();
       }
@@ -2757,23 +3296,26 @@ function handleGamePacket({ slotId, packetType, payload }) {
   if (packetType === 'campo.init') {
     const sceneTag = Number.isInteger(payload.sl) ? payload.sl : null;
     if (sceneTag !== null && sceneTag < (runtime.sceneState?.min || 0)) return;
-    if (runtime.sceneState) {
-      runtime.sceneState.tag = sceneTag;
-      if (sceneTag !== null) runtime.sceneState.min = sceneTag;
-    }
-    invalidateAutoRestockScoutCache(runtime);
-    runtime.telemetry.finalizeVisit(computeSlotExtraSpawns(runtime));
-    runtime.currentZone = (payload.center || payload.centro)
+    const nextZone = (payload.center || payload.centro)
       ? 'Pokemon Center'
       : payload.pvp
         ? 'PvP'
         : (payload.casa != null || payload.house != null)
           ? 'House'
           : (payload.slug || null);
-    runtime.telemetry.enterZone(payload);
+    const refresh = sceneTag !== null && sceneTag === runtime.sceneState?.tag && nextZone === runtime.currentZone;
+    if (runtime.sceneState) {
+      runtime.sceneState.tag = sceneTag;
+      if (sceneTag !== null) runtime.sceneState.min = sceneTag;
+    }
+    invalidateAutoRestockScoutCache(runtime);
+    runtime.telemetry.enterZone(payload, Date.now(), { refresh, extraSpawns: computeSlotExtraSpawns(runtime) });
+    runtime.currentZone = nextZone;
+    const chaseWasEnabled = runtime.chase.options.enabled;
+    updateChase(runtime);
     scheduleTelemetrySave();
-    if (runtime.autoSwitchXp.enabled) void applyAutoSwitchXp(slotId, runtime);
-    applyAutoCapturePacket(slotId, packetType, payload);
+    if (!chaseWasEnabled && runtime.autoSwitchXp.enabled) void applyAutoSwitchXp(slotId, runtime);
+    applyAutoCapturePacket(slotId, packetType, payload, refresh);
     scheduleStateBroadcast(150);
     return;
   }
@@ -2935,10 +3477,12 @@ function restartSlotViewsForGameUrl(gameUrl) {
   for (const slotId of ACCOUNT_IDS) {
     const runtime = slots.get(slotId);
     if (!isOfficial) {
+      runtime.captureAll = false;
       runtime.autoCapture.enabled = false;
       cancelAutoCaptureDispatch(runtime);
     }
     if (runtime.view && !runtime.view.webContents.isDestroyed()) {
+      cancelGridHide(runtime);
       cancelHiddenTrim(runtime);
       runtime.lastLayout = null;
       resetSlotGameSession(runtime);
@@ -3081,8 +3625,25 @@ function registerIpcHandlers() {
     // still queued when a slot was hibernated, which would otherwise resurrect its state.
     const runtime = slots.get(packet?.slotId);
     if (!isSlotFrame(event, runtime)) return;
+    const welcome = packet.packetType === 'welcome';
+    if (!packet.socketRevision || (!welcome && packet.socketRevision !== runtime.socketRevision)) return;
     const decoded = decodeGamePacket(packet);
-    if (decoded) handleGamePacket(decoded);
+    if (decoded) {
+      handleGamePacket(decoded, packet.socketRevision);
+    } else if (welcome && runtime.welcome) {
+      // The observer already retired the old connection. Wait for a valid
+      // welcome before attributing any further state or actions to a player.
+      resetSlotGameSession(runtime, { reconnect: true });
+      scheduleStateBroadcast(80);
+    }
+  });
+
+  ipcMain.on('game:disconnected', (event, report) => {
+    const runtime = slots.get(report?.slotId);
+    if (!isSlotFrame(event, runtime) || !runtime.socketRevision ||
+        report.socketRevision !== runtime.socketRevision) return;
+    resetSlotGameSession(runtime, { reconnect: true });
+    scheduleStateBroadcast(80);
   });
 
   ipcMain.on('game:hunt-select-result', (event, report) => {
@@ -3091,6 +3652,15 @@ function registerIpcHandlers() {
     if (!isSlotFrame(event, runtime)) return;
     if (runtime.autoSwitchXp.pendingRequestId === report.requestId) {
       handleAutoSwitchXpHuntSelectResult(report.slotId, runtime, report);
+    } else if (runtime.chase.pending?.requestId === report.requestId) {
+      const trip = runtime.chase.pending;
+      if (report.sent !== true) {
+        runtime.chase.fail(Date.now(), { rejected: true });
+      } else if (trip.awaitingAck) {
+        // XP handed the move to Chase during its shorter socket acknowledgement window.
+        trip.awaitingAck = false;
+        trip.until = Date.now() + AUTO_SWITCH_XP_ACCEPTED_TIMEOUT_MS;
+      }
     }
   });
 
@@ -3139,10 +3709,95 @@ function registerIpcHandlers() {
 
   handleShellIpc('client:get-locales', () => {
     const names = require('./ui/locales/index.json');
-    const bundles = Object.fromEntries(Object.keys(names).map(code => [code, require(`./ui/locales/${code}.json`)]));
-    return { names, bundles };
+    return { names, bundles: getMainLocaleBundles() };
   });
-  handleShellIpc('client:get-state', () => buildPublicState());
+  handleShellIpc('client:set-locale', (_event, code) => {
+    if (typeof code !== 'string' || !Object.hasOwn(getMainLocaleBundles(), code)) throw new Error('Unsupported locale');
+    if (code === shellLocale) return;
+    shellLocale = code;
+    trayLabels = null;
+    updateTrayStatus();
+  });
+  handleShellIpc('client:get-state', () => {
+    const state = buildPublicState();
+    shellHasRequestedState = true;
+    if (openingNavigation?.viewMode === state.viewMode) Object.assign(state, openingNavigation.action);
+    openingNavigation = null;
+    return state;
+  });
+  handleShellIpc('client:get-market-items', (_event, slotId, welcomeRevision) => {
+    if (!ACCOUNT_IDS.includes(slotId)) throw new Error('Unknown account');
+    const runtime = slots.get(slotId);
+    if (welcomeRevision != null && welcomeRevision !== runtime.welcomeRevision) return [];
+    // End the previous account's preview even if this catalog takes time to load.
+    if (viewMode === 'market') stopMarketPreviews(runtime);
+    return [...runtime.market.catalog];
+  });
+  handleShellIpc('client:watch-market', (_event, {
+    slotId, itemId, currency, force, summaryRevision, welcomeRevision,
+  } = {}) => {
+    if (viewMode !== 'market' || !ACCOUNT_IDS.includes(slotId)) return;
+    const runtime = slots.get(slotId);
+    if (welcomeRevision != null && welcomeRevision !== runtime.welcomeRevision) return;
+    const valid = runtime.market.catalog.has(itemId) && ['gold', 'gems'].includes(currency);
+    stopMarketPreviews(valid ? runtime : null);
+    if (!valid) return null;
+    const pair = runtime.market.watch;
+    if (force === true || !pair || pair.itemId !== itemId || pair.currency !== currency) {
+      runtime.market.watchPair({ itemId, currency }, { force: force === true });
+      syncGameAutomation(runtime);
+    }
+    return runtime.marketPublisher.message(runtime, true, summaryRevision);
+  });
+  handleShellIpc('client:set-game-automation', (_event, { slotId, kind, options } = {}) => {
+    if (!ACCOUNT_IDS.includes(slotId) || !['market', 'chase'].includes(kind)) {
+      throw new Error('Invalid automation setting');
+    }
+    const runtime = slots.get(slotId);
+    let next;
+    if (kind === 'market') {
+      // Fills, verification pauses and other edits can race a renderer save.
+      // Stopping always applies to the latest rules, never the editor's copy.
+      const current = runtime.market.options;
+      if (options?.stop === true) {
+        next = { ...current, enabled: false };
+      } else {
+        if (options?.welcomeRevision !== runtime.welcomeRevision ||
+            options.connected !== Boolean(runtime.welcome && runtime.player) ||
+            !isDeepStrictEqual(options.expected, current)) {
+          return { ...buildPublicState(), marketConflict: true };
+        }
+        next = normalizeMarket(options);
+      }
+    } else {
+      const current = runtime.chase.options;
+      if (options?.stop === true) {
+        next = normalizeChase({ ...current, enabled: false });
+      } else {
+        // A delayed goal or Smart Mode edit must not restart a finished run.
+        if (options?.welcomeRevision !== runtime.welcomeRevision ||
+            options.connected !== Boolean(runtime.welcome && runtime.player) ||
+            !isDeepStrictEqual(options.expected, current)) {
+          return { ...buildPublicState(), chaseConflict: true };
+        }
+        next = normalizeChase({ ...options, run: current.run });
+      }
+    }
+    if (next.enabled && !isOfficialPokeIdleUrl(configStore.peek().gameUrl)) return null;
+    saveGameAutomation(slotId, { [kind]: next });
+    if (kind === 'market') {
+      runtime.market.configure(next);
+    } else {
+      changeChaseOptions(runtime, next);
+    }
+    syncGameAutomation(runtime);
+    if (kind === 'chase') {
+      if (runtime.autoCapture.enabled) dispatchAutoCaptureThrows(slotId, runtime);
+      else cancelAutoCaptureDispatch(runtime, { keepSent: true });
+    }
+    scheduleStateBroadcast(40);
+    return buildPublicState();
+  });
   handleShellIpc('client:get-pokemon-list', (_event, slotId) => {
     if (!ACCOUNT_IDS.includes(slotId)) {
       throw new Error(`Unknown account slot: ${slotId}`);
@@ -3165,9 +3820,10 @@ function registerIpcHandlers() {
       return { status: 'wrong-game', enabled: false };
     }
 
-    runtime.autoCapture.enabled = enabled;
+    runtime.captureAll = enabled;
+    runtime.autoCapture.enabled = enabled || runtime.chase.options.enabled;
     if (!enabled) {
-      cancelAutoCaptureDispatch(runtime);
+      if (!runtime.autoCapture.enabled) cancelAutoCaptureDispatch(runtime, { keepSent: true });
       return { status: 'disabled', enabled: false };
     }
 
@@ -3223,12 +3879,8 @@ function registerIpcHandlers() {
     const state = runtime.autoBattlePass;
     state.enabled = enabled;
     if (!enabled) {
-      clearAutoBattlePassTimer(state);
-      state.pending = null;
-      if (state.pendingExternalRequestId != null) {
-        runtime.automationRequests.delete(state.pendingExternalRequestId);
-      }
-      state.pendingExternalRequestId = null;
+      // Stop polling, but keep a dispatched claim until confirmed or expired.
+      if (!state.pending) clearAutoBattlePassTimer(state);
       return { status: 'disabled', enabled: false };
     }
     return applyAutoBattlePass(slotId, runtime);
@@ -3251,8 +3903,7 @@ function registerIpcHandlers() {
 
     const state = runtime.autoRestock;
     state.enabled[kind] = enabled;
-    invalidateAutoRestockScoutCache(runtime);
-    cancelAutoRestockActions(runtime);
+    changeRestockOptions(runtime);
     const result = await applyAutoRestock(slotId, runtime);
     return { ...result, enabled: state.enabled[kind] };
   });
@@ -3278,8 +3929,7 @@ function registerIpcHandlers() {
     runtime.autoRestock.enabled = Object.fromEntries(
       kinds.map((kind) => [kind, options[kind]]),
     );
-    invalidateAutoRestockScoutCache(runtime);
-    cancelAutoRestockActions(runtime);
+    changeRestockOptions(runtime);
     const result = await applyAutoRestock(slotId, runtime);
     return { ...result, enabled };
   });
@@ -3354,7 +4004,7 @@ function registerIpcHandlers() {
         hibernateSlot(slotId);
       }
     }
-    if (viewMode !== 'dashboard' && viewMode !== 'automation' && viewMode !== 'streams' && viewMode !== 'stream' && viewMode !== 'settings' && viewMode !== 'grid') {
+    if (viewMode !== 'dashboard' && viewMode !== 'automation' && viewMode !== 'market' && viewMode !== 'streams' && viewMode !== 'stream' && viewMode !== 'settings' && viewMode !== 'grid') {
       viewMode = 'main';
       activeSlot = 'main';
     }
@@ -3364,7 +4014,7 @@ function registerIpcHandlers() {
 
   handleShellIpc('client:save-config', (_event, partialConfig) => {
     const previous = configStore.get();
-    const updated = updateConfigWithRevision(partialConfig);
+    const updated = updateConfigWithRevision({ ...partialConfig, gameAutomation: previous.gameAutomation });
     if (updated.gameUrl !== previous.gameUrl) restartSlotViewsForGameUrl(updated.gameUrl);
     if (updated.theme !== previous.theme) {
       applyThemeToChrome(mainWindow, getAllActiveViews(), updated.theme);
@@ -3437,6 +4087,7 @@ function registerIpcHandlers() {
       attachedStreamViewerBoundsKey = null;
     }
     requireStreamFarm().openViewer(slotId, platform);
+    if (viewMode === 'market') stopMarketPreviews();
     viewMode = 'stream';
     syncViewsLayout();
     return buildPublicState();
@@ -3481,7 +4132,7 @@ function registerIpcHandlers() {
           status: rt?.status || 'hibernated',
           connected: Boolean(rt?.welcome && rt?.player),
           pid: rt?.pid || null,
-          memoryMB: diag.bySlot?.[id] ?? 0,
+          memoryMB: diag.bySlot?.[id] ?? null,
         }];
       })),
     };
@@ -3543,7 +4194,8 @@ function registerIpcHandlers() {
       if (nextFocusSlot !== undefined) patch.gridFocusSlot = nextFocusSlot;
       if (nextPairSlots !== undefined) patch.gridPairSlots = nextPairSlots;
     }
-    if (Object.keys(patch).length > 0) {
+    const current = configStore.peek();
+    if (Object.keys(patch).some(key => !isDeepStrictEqual(patch[key], current[key]))) {
       updateConfigWithRevision(patch);
       syncViewsLayout();
       scheduleStateBroadcast(40);
@@ -3577,12 +4229,14 @@ function registerIpcHandlers() {
       return { ok: false, reason: 'not-ready' };
     }
     quitLifecycle.markQuitting();
-    const ok = updateController.installNow();
-    if (!ok) {
-      quitLifecycle.reset();
-      return { ok: false, reason: 'not-ready' };
+    let started = false;
+    try {
+      started = updateController.installNow();
+      return started ? { ok: true } : { ok: false, reason: 'not-ready' };
+    } finally {
+      // A rejected restart leaves the current window and its tray policy live.
+      if (!started) quitLifecycle.reset();
     }
-    return { ok: true };
   });
 }
 
@@ -3631,6 +4285,7 @@ function createMainWindow() {
     title: pkg.productName,
   });
   mainWindow = new BrowserWindow(chromeOptions);
+  shellHasRequestedState = false;
   // Shell keyboard shortcuts (including Mod+R blocking and editable-input guards) are
   // handled directly by modules/shortcuts.js; only slot WebContentsViews forward via IPC.
 
@@ -3650,6 +4305,9 @@ function createMainWindow() {
     syncPerformancePolicies();
     memoryMonitor.syncBackgroundPoll();
     flushDeferredStateBroadcast();
+    if (viewMode === 'market') {
+      for (const runtime of slots.values()) scheduleMarketUpdate(runtime);
+    }
   };
   const onVisibilityHide = () => {
     syncPerformancePolicies();
@@ -3662,7 +4320,7 @@ function createMainWindow() {
   mainWindow.on('minimize', () => {
     onVisibilityHide();
     const cfgNow = configStore.peek ? configStore.peek() : configStore.get();
-    if (cfgNow.minimizeToTray && !IS_SMOKE_TEST && mainWindow && !mainWindow.isDestroyed()) {
+    if (cfgNow.minimizeToTray && !IS_SMOKE_TEST && canHideToTray() && mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.hide();
     }
   });
@@ -3671,7 +4329,7 @@ function createMainWindow() {
   mainWindow.on('show', onPresentabilityChange);
   mainWindow.on('close', (event) => {
     const cfgNow = configStore.peek ? configStore.peek() : configStore.get();
-    if (quitLifecycle.shouldHideOnClose({ closeToTray: cfgNow.closeToTray, isSmokeTest: IS_SMOKE_TEST })) {
+    if (canHideToTray() && quitLifecycle.shouldHideOnClose({ closeToTray: cfgNow.closeToTray, isSmokeTest: IS_SMOKE_TEST })) {
       event.preventDefault();
       mainWindow.hide();
       onVisibilityHide();
@@ -3688,6 +4346,7 @@ function createMainWindow() {
   });
   mainWindow.on('closed', () => {
     mainWindow = null;
+    openingNavigation = null;
     attachedStreamViewer = null;
     attachedStreamViewerBoundsKey = null;
     overlayOpen = false;
@@ -3697,8 +4356,7 @@ function createMainWindow() {
     statePushTimer = null;
     staggeredStarter.cancel();
     memoryMonitor.stopBackgroundPoll();
-    // The stream farm's hidden players are windows too: stop them so the app can quit (and
-    // so a window re-created on macOS 'activate' starts cleanly).
+    // Close Lite workers and temporary reward windows so the app can quit or reopen cleanly.
     if (process.platform === 'darwin') streamFarm?.pause();
     else streamFarm?.dispose();
     // Fully tear the slots down (timers, automation, scout cache) so a window re-created on
@@ -3808,6 +4466,10 @@ if (!gotSingleInstanceLock) {
       updateConfig: (streamFarmConfig) => updateConfigWithRevision({ streamFarm: streamFarmConfig }),
       isAllowed: () => isOfficialPokeIdleUrl((configStore.peek ? configStore.peek() : configStore.get()).gameUrl),
       isSlotHibernated: (slotId) => slots.get(slotId)?.status === 'hibernated',
+      onViewerChange: () => {
+        syncStreamViewerLayout();
+        scheduleStateBroadcast(40);
+      },
       onPopupActionRequired: ({ slotId, platform, channel, popupType, description }) => {
         const account = slotDisplayLabel(slotId);
         const platformName = formatMainLocale(
@@ -3819,7 +4481,7 @@ if (!gotSingleInstanceLock) {
         const channelLabel = channel || platformName;
         notificationManager.notify({
           category: 'popupBlocker',
-          slotId,
+          slotId, platform,
           title: formatMainLocale(
             'streams.notif.popupTitle',
             { account },
@@ -3864,14 +4526,7 @@ if (!gotSingleInstanceLock) {
             showDashboardWindow();
           }
         },
-        onNavigate: (targetView) => {
-          if (!mainWindow || mainWindow.isDestroyed()) {
-            createMainWindow();
-          }
-          showDashboardWindow();
-          setViewModeInternal(targetView);
-          scheduleStateBroadcast(20);
-        },
+        onNavigate: (viewMode) => activateDesktopTarget({ viewMode, fromTray: true }),
         onStartAll: () => {
           staggeredStarter.startAll(activeSlot);
           syncViewsLayout();
@@ -3882,7 +4537,7 @@ if (!gotSingleInstanceLock) {
           for (const slotId of ACCOUNT_IDS) {
             if (slotId !== 'main') hibernateSlot(slotId);
           }
-          if (!['dashboard', 'automation', 'streams', 'stream', 'settings', 'grid'].includes(viewMode)) {
+          if (!['dashboard', 'automation', 'market', 'streams', 'stream', 'settings', 'grid'].includes(viewMode)) {
             viewMode = 'main';
             activeSlot = 'main';
           }
@@ -3902,6 +4557,10 @@ if (!gotSingleInstanceLock) {
       updateTrayStatus();
     }
     createMainWindow();
+    if (!IS_SMOKE_TEST && process.platform === 'win32' && app.isPackaged) {
+      // A pending activation may be delivered synchronously during registration.
+      notificationManager.registerWindowsActivation(ACCOUNT_IDS);
+    }
     if (!IS_SMOKE_TEST) {
       updateController = createAutoUpdater({
         app,
@@ -3917,8 +4576,9 @@ if (!gotSingleInstanceLock) {
           if (status.status === 'downloaded') {
             notificationManager.notify({
               category: 'updateReady',
-              title: 'Update ready to install',
-              body: status.version ? `Version ${status.version} has been downloaded.` : 'Restart to apply the update.',
+              title: formatMainLocale('settings.notifUpdateReady'),
+              body: status.version ? formatMainLocale('update.ready', { version: status.version })
+                : formatMainLocale('notification.restart'),
               viewMode: 'settings',
               icon: STATION_ICON,
             });

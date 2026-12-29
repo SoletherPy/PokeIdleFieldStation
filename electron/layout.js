@@ -72,7 +72,8 @@ function computeViewLayout({
       const rightWidth = Math.max(1, stage.width - safeGap - leftWidth);
       const rightX = stage.x + leftWidth + safeGap;
       const otherSlots = ACCOUNT_IDS.filter((id) => id !== focusSlot);
-      const rowHeight = Math.max(1, Math.floor((stage.height - safeGap * 2) / 3));
+      // Round the shared edges so fractional rows don't accumulate error at the bottom.
+      const rowEdge = i => Math.round(Math.max(3, stage.height - safeGap * 2) * i / 3);
 
       const cells = {
         [focusSlot]: {
@@ -83,10 +84,8 @@ function computeViewLayout({
         },
       };
       otherSlots.forEach((slotId, index) => {
-        const y = stage.y + (rowHeight + safeGap) * index;
-        const height = index === otherSlots.length - 1
-          ? Math.max(1, stage.height - (rowHeight + safeGap) * index)
-          : rowHeight;
+        const y = stage.y + rowEdge(index) + safeGap * index;
+        const height = rowEdge(index + 1) - rowEdge(index);
         cells[slotId] = {
           x: rightX,
           y,

@@ -61,11 +61,13 @@ class Canvas:
 def save_app_icons(canvas):
     icons = Path(__file__).resolve().parent / "icons"
     icons.mkdir(exist_ok=True)
-    sizes = (16, 24, 32, 48, 64, 128, 256, 512, 1024)
+    # Windows requests a 20 px small icon on a 125% display. Supplying it
+    # directly keeps the same hard pixel edges as the 16 and 32 px versions.
+    win_sizes = (16, 20, 24, 32, 48, 64, 128, 256)
+    sizes = win_sizes + (512, 1024)
     images = {size: canvas.png(size, size) for size in sizes}
     (ASSETS / "station.png").write_bytes(images[1024])
 
-    win_sizes = sizes[:7]
     directory = bytearray(struct.pack("<HHH", 0, 1, len(win_sizes)))
     offset = 6 + 16 * len(win_sizes)
     for size in win_sizes:

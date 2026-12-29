@@ -147,7 +147,12 @@ async function runSmokeVerification({
 
       // Open Route Scout drawer and verify live route cards + Bounty Board tab render
       document.getElementById('toggle-scout-drawer')?.click();
-      await waitFor(() => Boolean(document.querySelector('.scout-featured-card')), 1500, 50);
+      // The previous run leaves the Bounties tab selected in this profile.
+      document.querySelector('[data-scout-mode="xp"]')?.click();
+      // The catalog and rankings arrive from the Scout worker on a cold launch.
+      if (!await waitFor(() => document.querySelector('.scout-featured-card .scout-featured-route-title')?.textContent?.trim())) {
+        throw new Error('Scout did not render the fixture route within 4 seconds');
+      }
       const scoutDrawerOpen = !document.getElementById('scout-drawer')?.hidden;
       const featuredRouteTitle = document.querySelector('.scout-featured-card .scout-featured-route-title')?.textContent?.trim() || '';
       const routeCards = document.querySelectorAll('.scout-route-list .scout-route-card').length;
@@ -183,11 +188,13 @@ async function runSmokeVerification({
       ));
       const automationVisible = !document.getElementById('automation-panel')?.hidden;
       const automationActive = document.querySelector('[data-view="automation"]')?.getAttribute('aria-current') === 'page';
-      const automationOptionCount = document.querySelectorAll('#automation-panel [data-automation-option]').length;
+      const automationOptions = Array.from(document.querySelectorAll('#automation-panel [data-automation-option]'),
+        input => input.dataset.automationOption);
+      const automationOptionCount = automationOptions.length;
       const automationAccountCount = document.querySelectorAll('#automation-account option').length;
       const autoSwitchOption = document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]');
       const automationAccountSelect = document.getElementById('automation-account');
-      autoSwitchOption?.click();
+      if (autoSwitchOption && !autoSwitchOption.checked) autoSwitchOption.click();
       await waitFor(() => document.querySelector('#automation-panel [data-automation-option="autoSwitchXp"]')?.checked === true);
       if (automationAccountSelect) {
         automationAccountSelect.value = 'farm-1';
@@ -305,11 +312,14 @@ async function runSmokeVerification({
           itLangActive &&
           automationVisible &&
           automationActive &&
-          automationOptionCount === 9 &&
+          automationOptionCount === 8 &&
+          ['autoCapture', 'autoSwitchXp', 'refillPotions', 'refillPokeballs', 'refillRevives',
+            'autoRedeemPass', 'streamTwitch', 'streamKick'].every(key => automationOptions.includes(key)) &&
           automationAccountCount === 4 &&
           accountPreferencesIsolated &&
           settingsVisible &&
           streamsVisible && streamCards === 4 && streamPlatforms === 8 &&
+          !document.querySelector('#streams-hide-chat, [data-stream-option="liteMode"]') &&
           diagnosticsOk &&
           storageOk &&
           trimOk &&

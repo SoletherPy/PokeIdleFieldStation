@@ -1,10 +1,12 @@
 # PokeIdle Field Station — Wiki italiana
 
-> **Versione:** 0.4.6
+> **Versione:** 0.5.0
 
 PokeIdle Field Station è un client desktop Electron locale con quattro sessioni PokeIdle isolate: **Main**, **Farm 1**, **Farm 2** e **Farm 3**. Include Dashboard, Route Scout, automazioni per account, Stream Farm, layout a griglia e controlli avanzati di memoria.
 
 ![Dashboard italiana](https://raw.githubusercontent.com/SoletherPy/PokeIdleFieldStation/main/docs/images/full-dashboard-it.png)
+
+L’aggiornamento passa a Lite per le [Farm dirette](Stream-Farm-Italiano) e conserva accessi, saldi, limiti e preferenze dei bonus. Se la visione si interrompe, apri l’account interessato, completa l’eventuale verifica e seleziona **Riprova**.
 
 ## Lingue
 
@@ -37,7 +39,7 @@ PokeIdle Field Station è un client desktop Electron locale con quattro sessioni
 | Dashboard | Sessioni attive, RAM, memoria per processo, stato dei farm |
 | Automazione | Auto Capture, XP, pozioni, Poké Ball, Revive e Pass battaglia |
 | Route Scout | Stima di combattimenti, premi, percorsi e Bounty Board |
-| Stream Farm | Twitch/Kick, Lite, Browser, punti e bonus                  |
+| Stream Farm | Twitch/Kick, Lite, punti e bonus                  |
 | Prestazioni | Performance, Balanced, Ultra Eco, trim RAM, RAM Guard |
 | Interfaccia | Quattro temi, animazioni ridotte, area di notifica e notifiche |
 

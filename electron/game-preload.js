@@ -37,7 +37,11 @@ function buildGameSocketObserverScript(secret) {
     const SECRET = ${JSON.stringify(secret)};
     const OriginalWebSocket = window.WebSocket;
     if (typeof OriginalWebSocket !== 'function') return;
-    const gameSockets = new Set();
+    let opened = 0;
+    let welcomed = 0;
+    let revisionNumber = 0;
+    let activeSocket = null;
+    let socketRevision = null;
     // Packets go through a private MessageChannel once the preload acknowledges it, so the
     // page's own window 'message' listeners are not woken for every game packet. Until
     // then (or if ports are unavailable) window.postMessage is used, as before.
@@ -56,10 +60,12 @@ function buildGameSocketObserverScript(secret) {
       window.postMessage(envelope, window.location.origin);
     }
 
-    function sendPacketRequest(requestId, packet, fallbackType = null) {
+    function sendPacketRequest(requestId, packet, fallbackType, revision) {
       let sent = false;
-      const socket = [...gameSockets].reverse().find((candidate) => candidate.readyState === 1);
-      if (packet && socket) {
+      // Do not redirect a queued command to a replacement connection or fall
+      // back to a retired socket when the active one closes.
+      const socket = activeSocket;
+      if (packet && socket?.readyState === 1 && revision === socketRevision) {
         try {
           socket.send(JSON.stringify(packet));
           sent = true;
@@ -81,15 +87,26 @@ function buildGameSocketObserverScript(secret) {
       if (head.includes('"t":"welcome"')) return 'welcome';
       if (head.includes('"t":"estado"')) return 'estado';
       if (head.includes('"t":"batalha"')) return 'batalha';
+      if (head.includes('"t":"topCatch"')) return 'topCatch';
+      if (head.includes('"t":"market"')) return 'market';
+      if (head.includes('"t":"erro"')) return 'erro';
       if (head.includes('"t":"campo.init"')) return 'campo.init';
       if (head.includes('"t":"campo"')) return 'campo';
       return null;
     }
 
-    function onSocketMessage(event) {
+    function onSocketMessage(ws, order, event) {
+      if (order < welcomed) return;
       const packetType = detectPacketType(event.data);
       if (!packetType) return;
-      emit({ kind: 'ws-packet', packetType, rawPayload: event.data });
+      if (packetType === 'welcome') {
+        welcomed = order;
+        activeSocket = ws;
+        socketRevision = globalThis.crypto?.randomUUID?.() || String(++revisionNumber);
+      } else if (ws !== activeSocket) {
+        return;
+      }
+      emit({ kind: 'ws-packet', packetType, rawPayload: event.data, socketRevision });
     }
 
     function handleSendRequest(data) {
@@ -106,6 +123,24 @@ function buildGameSocketObserverScript(secret) {
         /^[a-zA-Z0-9._-]+$/.test(packet.slug);
       const validPassRedeem = packet?.t === 'passe.resgatar' &&
         Object.keys(packet).length === 1;
+      const marketCurrency = packet?.moeda === 'gold' || packet?.moeda === 'orb';
+      const isPlainObj = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+      const validTopCatchRead = isPlainObj(packet) && packet.t === 'topcatch.pedir' &&
+        Object.keys(packet).length === 1;
+      const isItemRequest = p => isPlainObj(p) && p.t === 'market.item' &&
+        (p.moeda === 'gold' || p.moeda === 'orb') &&
+        Number.isSafeInteger(p.itemId) && p.itemId > 0 && Object.keys(p).length === 3;
+      const validMarketRead = isItemRequest(packet) || (
+        isPlainObj(packet) && packet.t === 'market.atualizar' && Object.keys(packet).length === 2 &&
+        Array.isArray(packet.pedidos) && packet.pedidos.length === 2 &&
+        isPlainObj(packet.pedidos[0]) && packet.pedidos[0].t === 'market.itens' &&
+        Object.keys(packet.pedidos[0]).length === 1 && isItemRequest(packet.pedidos[1])
+      );
+      const validMarketBuy = isPlainObj(packet) && packet.t === 'market.comprar' && marketCurrency &&
+        Number.isSafeInteger(packet.id) && packet.id > 0 &&
+        Number.isSafeInteger(packet.qtd) && packet.qtd > 0 && packet.qtd <= 9999 &&
+        Number.isSafeInteger(packet.preco) && packet.preco > 0 &&
+        packet.sorteioUi === 1 && Object.keys(packet).length === 6;
       const validShopBuy = packet?.t === 'shop.buy' &&
         ['item', 'ball'].includes(packet.kind) &&
         Number.isSafeInteger(packet.id) && packet.id > 0 &&
@@ -134,9 +169,10 @@ function buildGameSocketObserverScript(secret) {
       })();
       sendPacketRequest(
         data.requestId,
-        validBallThrow || validHuntSelect ||
-        validPassRedeem || validShopBuy || validAutoSet ? packet : null,
+        validBallThrow || validHuntSelect || validTopCatchRead ||
+        validPassRedeem || validShopBuy || validAutoSet || validMarketRead || validMarketBuy ? packet : null,
         typeof packet?.t === 'string' ? packet.t : null,
+        data.socketRevision,
       );
     }
 
@@ -152,9 +188,13 @@ function buildGameSocketObserverScript(secret) {
         try {
           const targetUrl = new URL(String(args[0]), window.location.href);
           if (targetUrl.host === window.location.host) {
-            gameSockets.add(ws);
-            ws.addEventListener('message', onSocketMessage);
-            ws.addEventListener('close', () => gameSockets.delete(ws));
+            const order = ++opened;
+            ws.addEventListener('message', event => onSocketMessage(ws, order, event));
+            ws.addEventListener('close', () => {
+              if (ws !== activeSocket) return;
+              activeSocket = null;
+              emit({ kind: 'game-disconnected', socketRevision });
+            });
           }
         } catch {
           // Ignore malformed or non-standard URLs.
@@ -466,7 +506,11 @@ const RESULT_CHANNEL_BY_PACKET_TYPE = Object.freeze({
   'ball.throw': 'game:ball-throw-result',
   'hunt.select': 'game:hunt-select-result',
   'passe.resgatar': 'game:automation-packet-result',
+  'topcatch.pedir': 'game:automation-packet-result',
   'shop.buy': 'game:automation-packet-result',
+  'market.item': 'game:automation-packet-result',
+  'market.atualizar': 'game:automation-packet-result',
+  'market.comprar': 'game:automation-packet-result',
   'auto.set': 'game:automation-packet-result',
 });
 
@@ -474,6 +518,10 @@ let bridgePort = null;
 
 function handleBridgeMessage(data) {
   if (!data || data.__pifmSecret !== channelSecret) return;
+  if (data.kind === 'game-disconnected') {
+    ipcRenderer.send('game:disconnected', { slotId, socketRevision: data.socketRevision });
+    return;
+  }
   if (data.kind === 'game-send-result') {
     const resultChannel = RESULT_CHANNEL_BY_PACKET_TYPE[data.packetType] ?? null;
     if (!resultChannel) return;
@@ -492,6 +540,7 @@ function handleBridgeMessage(data) {
     slotId,
     packetType: data.packetType,
     rawPayload: data.rawPayload,
+    socketRevision: data.socketRevision,
   });
   if (data.packetType === 'welcome') {
     catalogRetryCount = 0;
@@ -538,6 +587,7 @@ function registerGameCommand(channel, resultChannel, isValid, buildPacket) {
       __pifmSecret: channelSecret,
       kind: 'send-game-packet',
       requestId: request.requestId,
+      socketRevision: request.socketRevision,
       packet: buildPacket(request),
     }, reportFailure);
   });

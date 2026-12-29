@@ -4,100 +4,33 @@
 
 Stream Farm watches official PokeIdle Twitch and Kick partner channels and uses account channel points for the in-game XP, Capture, and Shiny bonuses you choose.
 
-> ⚠️ Twitch and Kick automation can be detected or restricted under platform terms. Browser mode and Lite mode are used at the user's own risk.
+> Twitch and Kick may detect, stop counting or restrict automation. Use Stream Farm at your own risk.
 
-## Before enabling
+## Start watching
 
-1. Use PokeIdle to link the account with Twitch or Kick.
-2. Opening the linked game view carries that account partition's session into Stream Farm.
-3. Enable Twitch or Kick in **Stream Farm** or in **Automation**.
-4. Use **Show stream** if the platform reports **Signed out** and complete sign-in.
-5. Return to Stream Farm and wait for live partner discovery.
+1. Link Twitch or Kick in PokeIdle for the intended account.
+2. Start the account and enable its platform in **Stream Farm** or **Automation**.
+3. For **Signed out** or a verification request, choose **Sign in** and complete the check. **Check account** opens the viewer for a routine inspection. Returning to Stream Farm closes the viewer and refreshes only that watcher.
+4. Check **Earning points** for confirmed accrual. **Watching** alone means the worker is following a channel. Open **Channels and rewards** for individual rates, balances and counted status.
 
-Credentials remain in the account's isolated browser partition.
+## Channel selection and memory
 
-## Live channel selection
+Lite uses one lightweight worker per active account and platform. Existing Browser preferences migrate automatically. Login partitions, points history, channel limits, reserves and bonus priorities stay in place.
 
-Stream Farm follows PokeIdle's official live partner-channel list.
+Field Station follows official live partners, skips the linked account's own channel, rotates offline channels and considers preferred channels and balances. The farm-wide limit defaults to 12, shared in rounds across accounts and platforms. The lower of **Channels at once** and **Lite concurrency cap** applies within each platform. The Lite cap defaults to two. Zero removes that individual limit.
 
-- A player opens when a listed channel goes live.
-- Offline channels are removed or replaced.
-- Preferred channels and larger balances are prioritized when the limit is reached.
-- New players open in batches of up to three.
-- A live HLS player or Live badge is required before it is counted as **Watching**.
-- A stale or offline channel is rested before replacement.
+Lite collects Twitch chests and tracks Twitch and Kick balances. When a claim or redemption needs a full channel page, a temporary page opens for up to 45 seconds. Each account has at most one such page at a time. Resource Monitor separates Lite workers, rewards pages and interactive viewers.
 
-The Twitch/Kick live page is never your own channel. Channel limits are enforced per account and platform.
+## Pauses and recovery
 
-## Browser mode
-
-Browser mode keeps a full muted hidden player open for each watched stream:
-
-- full Chromium renderer per stream;
-- typical memory: approximately 180–380 MB per stream;
-- smallest rendition/160p quality guard;
-- compact `960×540` viewport;
-- muted playback and frame throttling;
-- third-party ads and trackers blocked;
-- Twitch bonus chest collection where available;
-- safe dismissal of in-page cookie banners, mature-content gates, and onboarding modals.
-
-Use **Show stream** to temporarily bring a stream player into the main window for sign-in or inspection.
-
-## Lite mode
-
-Lite mode is the default for both Twitch and Kick.
-
-Instead of opening one browser renderer per stream, Lite mode uses one lightweight same-origin worker per active account and platform to:
-
-- verify live status;
-- send watch-time heartbeats;
-- track balances;
-- surface points-earned and bonus-chest availability;
-- open a temporary redemption page only when needed.
-
-Typical standalone worker private RAM is about 22 MB, with less than 1 MB per additional channel. One temporary full channel page is limited to approximately 45 seconds and at most one per account at a time.
-
-Lite mode:
-
-- defaults to a per-account/per-platform concurrent-channel cap of 2;
-- supports a configurable cap;
-- falls back to Browser mode for the session after anti-bot challenges or repeated worker crashes;
-- falls back after 25 minutes without point accrual across live channels;
-- never sends credentials outside the account browser origin context.
-
-Use the manual **Browser / Lite** mode control to switch a platform immediately.
-
-## Twitch
-
-Lite mode uses Twitch web GraphQL and minute-watched heartbeats. Browser mode rewrites the HLS master playlist and checks the Twitch player for live status.
-
-Supported behavior includes:
-
-- integrity-gated bonus-chest claims;
-- safe dismissal of cookie banners, mature-content gates, and onboarding modals;
-- unrecoverable security-challenge detection with retry backoff;
-- balance tracking;
-- reward redemption plans;
-- count and not-counted status;
-- signed-out detection.
-
-## Kick
-
-Lite mode verifies live status with Kick channel APIs and maintains dedicated viewer watch-time presence. Browser mode handles reward panels and safe in-page overlay dismissal.
-
-Kick's transient reward windows can open at a desktop-oriented viewport and are checked for foreground visibility so unrelated popups are not treated as reward controls.
-
-## Popup and overlay recovery
-
-Automated Stream Farm and transient redemption windows deny child browser popups (`window.open`) by design.
-
-- **Safe in-page overlays**: cookie consent banners, mature-content/age gates, and onboarding or welcome modals are dismissed automatically without aborting channel-points readiness or interfering with Twitch bonus-chest collection.
-- **Unrecoverable blockers**: genuine security challenges (such as Cloudflare Turnstile or CAPTCHA prompts), two-factor checks, and login gates are never auto-dismissed. Field Station reports them in Stream Farm status and the Activity Log, sends a desktop notification when enabled, and applies exponential retry backoff (from 5 minutes up to 1 hour) instead of repeatedly opening redemption windows. Use **Show stream** to complete the check manually; once resolved, the blocker state clears automatically.
+- For platform verification, use **Sign in** on the affected account. Complete security checks yourself and return to Stream Farm. Credentials stay in the account's partition.
+- After repeated worker crashes or 25 minutes with no accrual on qualifying live channels, the watcher pauses. Check the activity log and choose **Retry** when ready.
+- If a reward page reports a blocking prompt, review it in the account viewer. Existing cooldowns and submitted redemptions remain in effect. A retry cannot submit the same pending redemption again.
+- Hibernating the account stops its workers and cancels temporary reward jobs.
 
 ## Redemption settings
 
-For each account and platform, configure:
+Open **Channels and rewards** under the platform you want to configure.
 
 - **Auto Redeem** on/off;
 - **Bonus priority**: XP, Capture, or Shiny;
@@ -122,6 +55,5 @@ Stream Farm reports:
 - active bonus timers;
 - per-channel points and point rate;
 - `Counted` / `Not counted` status;
-- Lite or Browser mode;
 - farm-wide memory use;
 - an activity log.

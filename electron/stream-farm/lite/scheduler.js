@@ -2,10 +2,10 @@
 
 // LiteScheduler coordinates per-(account x platform) OriginHost workers, virtual stream
 // lifecycles, platform-authoritative live checks, bonus-chest routing (worker -> RedemptionBroker
-// fallback when Client-Integrity gated), and 25-minute rate-drop / anti-bot challenge fallback
-// back to Browser mode. Main-process code: never reads or handles cookies or tokens.
+// when a temporary page is required), and watcher pauses. No credentials leave the origin.
 
 const { cleanLogin } = require('../planner');
+const { MAX_STEP_GAIN } = require('./balance-history');
 const { createOriginHost } = require('./origin-host');
 const {
   buildTwitchWorkerBootstrapScript,
@@ -45,10 +45,11 @@ function createLiteScheduler({
     let id = 10_000;
     return () => id++;
   })(),
+  getStoredBalanceAt = () => 0,
   onBalance = () => {},
   onWatchTime = () => {},
   onChest = () => {},
-  onFallback = () => {},
+  onPause = () => {},
   onNotLive = () => {},
   onLog = () => {},
   onChange = () => {},
@@ -109,9 +110,6 @@ function createLiteScheduler({
       watchStartedAt: t,
       accruedAt: null,
       playing: false,
-      quality: null,
-      rendition: null,
-      qualityGuard: false,
       live: null,
       loggedIn: null,
       balance: null,
@@ -146,7 +144,7 @@ function createLiteScheduler({
       onCrash: ({ permanent }) => {
         if (disposed || !permanent) return;
         stopWatcher(entry.slotId, entry.platform);
-        onFallback(entry.slotId, entry.platform, 'worker-crashed');
+        onPause(entry.slotId, entry.platform, 'worker-crashed');
       },
     });
     entry.forcePollNext = true;
@@ -192,12 +190,14 @@ function createLiteScheduler({
 
   function applyBalanceUpdate(vStream, nextBalance, at) {
     if (!Number.isFinite(nextBalance) || vStream.loggedIn === false) return;
+    // A cached poll can predate a claim or the watcher that just hibernated.
+    if (at < vStream.balanceAt || at < getStoredBalanceAt(vStream.slotId, vStream.platform, vStream.login)) return;
     const rounded = Math.round(nextBalance);
     const prev = vStream.balance;
     let gained = 0;
     if (Number.isFinite(prev) && rounded > prev) {
       const delta = rounded - prev;
-      if (delta <= 600) {
+      if (delta <= MAX_STEP_GAIN) {
         gained = delta;
         vStream.earned += delta;
       }
@@ -260,13 +260,9 @@ function createLiteScheduler({
         const currentEntry = entryFor(entry.slotId, entry.platform);
         const currentStream = currentEntry?.streams.find((s) => s.login === targetLogin);
         if (brokerRes?.ok) {
-          const settledAt = now();
-          if (currentStream) {
-            currentStream.chests += 1;
-            if (Number.isFinite(brokerRes.balance)) {
-              applyBalanceUpdate(currentStream, brokerRes.balance, settledAt);
-            }
-          }
+          // The broker probe already applied the reading at observation time.
+          // Reapplying it on completion could overwrite a later worker poll.
+          if (currentStream === vStream) currentStream.chests += 1;
           onChest(entry.slotId, entry.platform, targetName);
           onChange();
         }
@@ -368,6 +364,7 @@ function createLiteScheduler({
           pollNow: shouldForcePoll,
         });
       } catch (error) {
+        if (disposed || entry.host !== host) return entry.streams;
         const errMsg = error?.message || String(error);
         for (const vStream of entry.streams) {
           accrueWatchTime(vStream, now());
@@ -385,7 +382,7 @@ function createLiteScheduler({
       const hasChallenge = envelope.challenged || envelope.events.some((ev) => ev.kind === 'challenge');
       if (hasChallenge) {
         stopWatcher(slotId, platform);
-        onFallback(slotId, platform, 'challenge');
+        onPause(slotId, platform, 'challenge');
         return [];
       }
 
@@ -401,7 +398,10 @@ function createLiteScheduler({
         if (ev.kind === 'claim-available' && ev.claimId) {
           claimEventsByChannel.set(ev.channel, ev.claimId);
         } else if (ev.kind === 'points-earned' && Number.isFinite(ev.balance)) {
-          balanceEventsByChannel.set(ev.channel, ev.balance);
+          const previous = balanceEventsByChannel.get(ev.channel);
+          if (!previous || (ev.at || syncAt) >= (previous.at || syncAt)) {
+            balanceEventsByChannel.set(ev.channel, ev);
+          }
         }
       }
 
@@ -428,11 +428,11 @@ function createLiteScheduler({
           continue;
         }
 
-        const latestBalance = Number.isFinite(ch?.balance)
-          ? ch.balance
-          : (balanceEventsByChannel.has(vStream.login) ? balanceEventsByChannel.get(vStream.login) : null);
-        if (Number.isFinite(latestBalance)) {
-          applyBalanceUpdate(vStream, latestBalance, ch?.balanceAt || syncAt);
+        const event = balanceEventsByChannel.get(vStream.login);
+        if (event && (!Number.isFinite(ch?.balance) || event.at > ch.balanceAt)) {
+          applyBalanceUpdate(vStream, event.balance, event.at || syncAt);
+        } else if (Number.isFinite(ch?.balance)) {
+          applyBalanceUpdate(vStream, ch.balance, ch.balanceAt || syncAt);
         }
         if (Array.isArray(ch?.rewards)) {
           vStream.rewards = ch.rewards;
@@ -473,6 +473,7 @@ function createLiteScheduler({
             const claimId = ch.availableClaimId || claimEventsByChannel.get(vStream.login) || null;
             if (claimId) {
               await handleAvailableChest(entry, host, vStream, ch, claimId, syncAt);
+              if (disposed || entry.host !== host) return entry.streams;
             }
           }
         } else if (ch?.live === true) {
@@ -501,7 +502,7 @@ function createLiteScheduler({
       if (
         history &&
         entry.streams.length > 0 &&
-        history.shouldTriggerRateDropFallback(
+        history.shouldPauseForRateDrop(
           slotId,
           platform,
           entry.streams.map((s) => ({
@@ -513,7 +514,7 @@ function createLiteScheduler({
         )
       ) {
         stopWatcher(slotId, platform);
-        onFallback(slotId, platform, 'rate-drop');
+        onPause(slotId, platform, 'rate-drop');
         return [];
       }
 
@@ -558,6 +559,7 @@ function createLiteScheduler({
 
   return {
     syncWatcher,
+    applyBalanceUpdate,
     stopWatcher,
     reloadWatcher,
     getStreams,

@@ -16,6 +16,9 @@
   <script defer src="modules/shortcuts.js"></script>
   <script defer src="modules/command-palette.js"></script>
   <script defer src="modules/resource-monitor.js"></script>
+  <script defer src="modules/market-chart.js"></script>
+  <script defer src="modules/market-feed.js"></script>
+  <script defer src="modules/game-automation.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -29,8 +32,9 @@
         <div class="nav-group">
           <h2 class="micro rail-heading" data-i18n="station.workspace">Workspace</h2>
           <button class="nav-tab active" type="button" data-view="dashboard" data-i18n-attr="title:nav.dashboard"><span data-glyph="dashboard" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.dashboard">Dashboard</span></button>
-          <button class="nav-tab" type="button" data-view="grid" data-i18n-attr="title:nav.grid"><span data-glyph="grid" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.grid">2×2 Grid</span></button>
+          <button class="nav-tab" type="button" data-view="grid" data-i18n-attr="title:nav.grid"><span data-glyph="grid" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.grid">Grid</span></button>
           <button class="nav-tab" type="button" data-view="automation" data-i18n-attr="title:nav.automation"><span data-glyph="automation" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.automation">Automation</span></button>
+          <button class="nav-tab" type="button" data-view="market" data-i18n-attr="title:nav.market"><span data-glyph="market" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.market">Market</span></button>
           <button class="nav-tab" type="button" data-view="streams" data-i18n-attr="title:nav.streams"><span data-glyph="broadcast" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.streams">Stream Farm</span><span class="status-dot" id="streams-nav-dot" aria-hidden="true"></span></button>
           <button class="nav-tab" type="button" data-view="settings" data-i18n-attr="title:nav.settings"><span data-glyph="settings" aria-hidden="true"></span><span class="nav-label" data-i18n="nav.settings">Settings</span></button>
         </div>
@@ -76,9 +80,7 @@
           <div class="panel-inner">
             <div class="hero">
               <div class="hero-copy">
-                <div class="hero-kicker micro"><span data-glyph="compass" aria-hidden="true"></span><span data-i18n="station.overview">Trainer dashboard</span></div>
                 <h1 id="dashboard-heading"><img src="assets/field-station.png" alt="Field Station"></h1>
-                <p data-i18n="dashboard.lead">Manage your account sessions and track your farm.</p>
                 <div class="hero-actions">
                   <button class="primary-btn" id="start-all-btn" type="button"><span data-glyph="play" aria-hidden="true"></span><span data-i18n="dashboard.startAll">Start all sessions</span></button>
                   <button class="hero-secondary" id="hibernate-farms-btn" type="button"><span data-glyph="moon" aria-hidden="true"></span><span data-i18n="dashboard.hibernateFarms">Hibernate farms</span></button>
@@ -96,9 +98,9 @@
                 <div>
                   <h2 class="micro" data-i18n="dashboard.summaryRam"></h2>
                   <strong id="summary-total-ram">—</strong>
-                  <small id="summary-ram-sub"></small>
-                  <svg id="dashboard-ram-sparkline" class="sparkline-svg" aria-hidden="true"></svg>
+                  <small id="summary-ram-sub" class="sr-only"></small>
                 </div>
+                <svg id="dashboard-ram-sparkline" class="sparkline-svg" aria-hidden="true"></svg>
                 <div class="card-tools">
                   <button class="icon-btn" id="dashboard-trim-ram" type="button" data-i18n-attr="aria-label:diagnostics.trimBtn;title:diagnostics.trimBtn"><span data-glyph="zap" aria-hidden="true"></span></button>
                   <button class="icon-btn" id="open-resource-monitor" type="button" data-i18n-attr="aria-label:diagnostics.openMonitor;title:diagnostics.openMonitor"><span data-glyph="activity" aria-hidden="true"></span></button>
@@ -111,7 +113,7 @@
             </div>
             <section class="accounts-section" aria-labelledby="dashboard-accounts-heading">
               <div class="roster-heading">
-                <div><h2 id="dashboard-accounts-heading" data-i18n="dashboard.accountsTitle">Account roster</h2><p data-i18n="station.rosterHint">Each account has its own saved login and session controls.</p></div>
+                <h2 id="dashboard-accounts-heading" data-i18n="dashboard.accountsTitle">Account roster</h2>
                 <button class="grid-link" type="button" data-view="grid"><span data-glyph="grid" aria-hidden="true"></span><span data-i18n="dashboard.openGrid">Open grid view</span></button>
               </div>
               <div class="account-grid" id="dashboard-accounts"></div>
@@ -158,10 +160,6 @@
                     <span class="option-copy"><strong><span data-i18n="automation.autoRedeemPass"></span></strong><small data-i18n="automation.autoRedeemPassHint"></small></span>
                     <input type="checkbox" class="switch" data-automation-option="autoRedeemPass">
                   </label>
-                  <label class="automation-option">
-                    <span class="option-copy"><strong><span data-i18n="automation.autoVote"></span> <em class="coming-soon" data-i18n="automation.comingSoon"></em></strong><small data-i18n="automation.autoVoteHint"></small></span>
-                    <input type="checkbox" class="switch" data-automation-option="autoVote" data-coming-soon disabled>
-                  </label>
                 </section>
                 <section class="automation-group">
                   <h2><span data-glyph="broadcast" aria-hidden="true"></span><span data-i18n="automation.groupStreams"></span></h2>
@@ -174,6 +172,138 @@
                     <input type="checkbox" class="switch" data-automation-option="streamKick">
                   </label>
                 </section>
+                <section class="automation-group" id="pokedex-chase">
+                  <h2><span data-glyph="route" aria-hidden="true"></span><span data-i18n="chase.title"></span></h2>
+                  <div class="chase-run">
+                    <label class="automation-option">
+                      <span class="option-copy"><strong id="chase-action"></strong><span class="account-owner" id="chase-owner"></span></span>
+                      <input type="checkbox" class="switch" id="chase-enabled" aria-describedby="chase-status chase-hint">
+                    </label>
+                    <p id="chase-status" class="field-hint" role="status"></p>
+                    <progress id="chase-progress" value="0" max="1" aria-labelledby="chase-status" hidden></progress>
+                    <small class="field-hint" id="chase-hint" data-i18n="chase.hint"></small>
+                  </div>
+                  <label class="automation-option">
+                    <span class="option-copy">
+                      <strong data-i18n="chase.smart"></strong>
+                      <small data-i18n="chase.smart.hint"></small>
+                      <small id="chase-smart-status" role="status" hidden></small>
+                    </span>
+                    <input type="checkbox" class="switch" id="chase-smart">
+                  </label>
+                  <form id="chase-form" class="automation-form">
+                    <label class="field-label"><span data-i18n="chase.target"></span><input id="chase-target" required type="number" min="1" max="9007199254740991" step="1" value="1"></label>
+                    <label class="field-label"><span data-i18n="chase.first"></span>
+                      <select id="chase-first">
+                        <option value="kills" data-i18n="chase.kills"></option>
+                        <option value="xp" data-i18n="chase.xp"></option>
+                        <option value="gold" data-i18n="chase.gold"></option>
+                      </select>
+                    </label>
+                    <small class="field-hint" data-i18n="chase.all"></small>
+                    <small class="field-hint" id="chase-draft" data-i18n="chase.draft" hidden></small>
+                    <button class="primary-btn" type="submit" data-i18n="chase.save"></button>
+                  </form>
+                </section>
+            </div>
+          </div>
+        </section>
+
+        <section class="scroll-panel" id="market-panel" aria-labelledby="market-heading" hidden>
+          <div class="panel-inner">
+            <div class="page-heading">
+              <div><h1 id="market-heading" data-i18n="market.title"></h1><p data-i18n="market.lead"></p></div>
+              <label class="field-label account-picker"><span data-i18n="automation.accountLabel"></span><select id="market-account"></select></label>
+            </div>
+            <div class="market-desk">
+              <section class="automation-group market-catalog">
+                <h2><span data-glyph="market" aria-hidden="true"></span><span data-i18n="market.pairs"></span></h2>
+                <div class="market-filters">
+                  <input id="market-search" type="text" autocomplete="off" data-i18n-attr="placeholder:market.search;aria-label:market.search">
+                  <select id="market-currency" data-i18n-attr="aria-label:market.currency">
+                    <option value="gold" data-i18n="market.gold"></option><option value="gems" data-i18n="market.gems"></option>
+                  </select>
+                </div>
+                <div class="market-labels micro"><span data-i18n="market.item"></span><span data-i18n="market.bestAsk"></span></div>
+                <div id="market-pairs" role="listbox" tabindex="0" data-i18n-attr="aria-label:market.pairs"></div>
+              </section>
+              <section class="automation-group market-book">
+                <header class="market-head">
+                  <div class="market-head-title">
+                    <h2 id="market-symbol"></h2>
+                    <p id="market-name"></p>
+                  </div>
+                  <div class="market-freshness">
+                    <span class="micro" id="market-asof"></span>
+                    <button type="button" class="compact-btn secondary" data-market-retry data-i18n="market.retryBtn" hidden></button>
+                  </div>
+                </header>
+                <div class="market-stats">
+                  <div class="market-stat">
+                    <span class="micro" data-i18n="market.bestAsk"></span>
+                    <div class="market-stat-value"><strong id="market-best"></strong><small id="market-change" class="market-delta"></small></div>
+                  </div>
+                  <div class="market-stat">
+                    <span class="micro" data-i18n="market.range"></span>
+                    <strong id="market-range">—</strong>
+                  </div>
+                  <div class="market-stat">
+                    <span class="micro" data-i18n="market.avg7d"></span>
+                    <strong id="market-avg">—</strong>
+                  </div>
+                  <div class="market-stat">
+                    <span class="micro" data-i18n="market.depth"></span>
+                    <strong id="market-total-depth">—</strong>
+                  </div>
+                </div>
+                <div class="market-chart-box">
+                  <div class="market-chart-head">
+                    <div class="market-chart-tabs" role="group" data-i18n-attr="aria-label:market.chartLabel">
+                      <button type="button" class="compact-btn active" data-chart-mode="price" aria-pressed="true" data-i18n="market.chartPrice"></button>
+                      <button type="button" class="compact-btn" data-chart-mode="depth" aria-pressed="false" data-i18n="market.chartDepth"></button>
+                    </div>
+                    <span class="market-chart-readout" id="market-chart-readout"></span>
+                  </div>
+                  <div class="market-chart-stage">
+                    <svg id="market-chart" class="market-chart-svg" viewBox="0 0 560 196" role="img" data-i18n-attr="aria-label:market.chartLabel"></svg>
+                    <p id="market-chart-empty" class="field-hint market-chart-empty" hidden></p>
+                  </div>
+                  <div class="market-chart-legend micro">
+                    <span class="mc-legend-ask" data-i18n="market.chartLegendAsk"></span>
+                    <span class="mc-legend-avg" data-i18n="market.chartLegendAvg"></span>
+                    <span class="mc-legend-depth" data-i18n="market.depth" hidden></span>
+                    <span class="mc-legend-held" data-i18n="market.chartLegendHeld" hidden></span>
+                    <span class="mc-legend-limit" data-i18n="market.chartLegendLimit"></span>
+                  </div>
+                </div>
+                <div class="market-columns micro"><span data-i18n="market.ask"></span><span data-i18n="market.units"></span><span data-i18n="market.depth"></span></div>
+                <div id="market-asks"></div>
+              </section>
+              <section class="automation-group" id="market-sniping">
+                <h2><span data-glyph="automation" aria-hidden="true"></span><span data-i18n="market.order"></span></h2>
+                <label class="automation-option">
+                  <span class="option-copy"><strong data-i18n="market.enable"></strong><span class="account-owner" id="market-owner"></span></span>
+                  <input type="checkbox" class="switch" id="market-enabled">
+                </label>
+                <p class="field-hint" data-i18n="market.hint"></p>
+                <form id="market-form" class="automation-form">
+                  <strong id="market-ticket"></strong>
+                  <small id="market-progress" class="micro" aria-live="polite"></small>
+                  <label class="field-label"><span data-i18n="market.price"></span><input id="market-price" required type="number" min="1" max="9007199254740991" step="1"></label>
+                  <label class="field-label"><span data-i18n="market.qty"></span><input id="market-qty" required type="number" min="1" max="9999" step="1" value="1"></label>
+                  <button class="primary-btn" type="submit" data-i18n="market.save"></button>
+                </form>
+              </section>
+            </div>
+            <div class="automation-options market-lower">
+              <section class="automation-group">
+                <h2><span data-glyph="pin" aria-hidden="true"></span><span data-i18n="market.rules"></span></h2>
+                <div id="market-rules"></div>
+              </section>
+              <section class="automation-group">
+                <h2><span data-glyph="activity" aria-hidden="true"></span><span data-i18n="market.activity"></span></h2>
+                <ul id="market-activity" class="field-hint" aria-live="polite"></ul>
+              </section>
             </div>
           </div>
         </section>
@@ -199,7 +329,6 @@
             </div>
             <div class="streams-toolbar">
               <p class="field-hint" data-i18n="streams.note"></p>
-              <label class="check-row streams-global"><span data-i18n="streams.hideChat"></span><input class="switch" id="streams-hide-chat" type="checkbox"></label>
               <label class="check-row streams-global"><span data-i18n="streams.maxTotalStreams"></span><select id="streams-max-total"><option value="4">4</option><option value="8">8</option><option value="12">12</option><option value="16">16</option><option value="24">24</option><option value="32">32</option><option value="48">48</option><option value="0">0</option></select></label>
             </div>
             <div class="stream-accounts" id="stream-accounts"></div>
@@ -215,7 +344,10 @@
             <form id="settings-form">
               <div class="page-heading">
                 <div><h1 id="settings-heading" data-i18n="nav.settings">Settings</h1><p data-i18n="station.settingsLead">Manage your accounts, storage and client performance.</p></div>
-                <button class="primary-btn" id="save-settings" type="submit" data-i18n="settings.save">Save settings</button>
+                <div class="settings-actions">
+                  <button type="button" id="discard-settings" data-i18n="settings.cancelBtn" hidden>Cancel</button>
+                  <button class="primary-btn" id="save-settings" type="submit" data-i18n="settings.save">Save settings</button>
+                </div>
               </div>
               <div class="settings-layout">
                 <section class="settings-block settings-block--inline">
@@ -313,7 +445,7 @@
                   </div>
                   <div class="settings-fields-stack settings-ram-guard-fields">
                     <label class="field-label"><span data-i18n="settings.ramGuardThreshold">Total RAM threshold (MB)</span>
-                      <input id="setting-ram-guard-threshold" type="number" inputmode="numeric" min="512" max="32768" step="1" value="2500">
+                      <input id="setting-ram-guard-threshold" type="number" required inputmode="numeric" min="512" max="32768" step="1" value="2500">
                     </label>
                     <label class="field-label"><span data-i18n="settings.ramGuardAction">Action when threshold exceeded</span>
                       <select id="setting-ram-guard-action">
@@ -342,7 +474,7 @@
                 <section class="settings-block settings-block--inline settings-block--action">
                   <div class="settings-block-head">
                     <h2><span data-glyph="download" aria-hidden="true"></span><span data-i18n="settings.updatesHeading">Client updates</span></h2>
-                    <p class="field-hint" id="settings-update-status">—</p>
+                    <p class="field-hint" id="settings-update-status" tabindex="-1">—</p>
                   </div>
                   <div class="settings-inline-actions">
                     <button class="compact-btn secondary" id="settings-check-updates" type="button"><span data-glyph="reload" aria-hidden="true"></span><span data-i18n="settings.checkUpdates">Check for updates</span></button>
@@ -391,6 +523,9 @@
             <div class="scout-region-pills" id="scout-region-pills" role="group" data-i18n-attr="aria-label:scout.regionAll"></div>
           </div>
         </div>
+        <button type="button" class="scout-context" id="scout-context" hidden>
+          <span></span><span></span><strong></strong><span aria-hidden="true">↑</span>
+        </button>
         <div class="scout-results-body" id="scout-results-body"></div>
       </aside>
     </div>
@@ -415,7 +550,8 @@
     <div class="dialog-heading">
       <div>
         <h2 id="rm-title" data-i18n="diagnostics.title">Resource Monitor</h2>
-        <p data-i18n="diagnostics.subtitle">Live memory, process, Stream Farm, and disk breakdown.</p>
+        <p id="rm-feedback" role="status" hidden></p>
+        <p class="error" id="rm-diagnostics-error" role="status" data-i18n="diagnostics.readFailed" hidden></p>
       </div>
       <div class="card-tools">
         <button class="icon-btn" id="rm-refresh-btn" type="button" data-i18n-attr="aria-label:diagnostics.refresh;title:diagnostics.refresh">
@@ -427,6 +563,7 @@
       </div>
     </div>
 
+    <p data-i18n="diagnostics.subtitle">Live memory, process, Stream Farm, and disk breakdown.</p>
     <section aria-labelledby="rm-ram-heading">
       <div class="roster-heading">
         <h3 id="rm-ram-heading" data-i18n="diagnostics.memoryHeading">Memory usage</h3>
@@ -435,57 +572,64 @@
       <div id="rm-ram-bar" class="ram-stacked-bar" role="img" data-i18n-attr="aria-label:diagnostics.memoryBarLabel"></div>
       <div id="rm-ram-legend" class="ram-legend"></div>
       <div class="sparkline-card">
-        <svg id="rm-ram-sparkline" class="sparkline-svg" aria-hidden="true"></svg>
+        <svg id="rm-ram-sparkline" class="sparkline-svg" preserveAspectRatio="none" aria-hidden="true"></svg>
       </div>
     </section>
 
     <section aria-labelledby="rm-proc-heading">
       <h3 id="rm-proc-heading" data-i18n="diagnostics.processesHeading">Processes</h3>
-      <table class="resource-table">
-        <thead>
-          <tr>
-            <th data-i18n="diagnostics.colProcess">Process</th>
-            <th data-i18n="diagnostics.colRole">Role</th>
-            <th class="num" data-i18n="diagnostics.colPid">PID</th>
-            <th class="num" data-i18n="diagnostics.colMemory">Memory</th>
-            <th class="num" data-i18n="diagnostics.colCpu">CPU</th>
-          </tr>
-        </thead>
-        <tbody id="rm-processes-body"></tbody>
-      </table>
+      <div class="rm-table-wrap">
+        <table class="resource-table">
+          <thead>
+            <tr>
+              <th data-i18n="diagnostics.colProcess">Process</th>
+              <th data-i18n="diagnostics.colRole">Role</th>
+              <th class="num" data-i18n="diagnostics.colPid">PID</th>
+              <th class="num" data-i18n="diagnostics.colMemory">Memory</th>
+              <th class="num" data-i18n="diagnostics.colCpu">CPU</th>
+            </tr>
+          </thead>
+          <tbody id="rm-processes-body"></tbody>
+        </table>
+      </div>
     </section>
 
     <section aria-labelledby="rm-streams-heading">
       <h3 id="rm-streams-heading" data-i18n="diagnostics.streamsHeading">Stream Farm processes</h3>
-      <table class="resource-table">
-        <thead>
-          <tr>
-            <th data-i18n="diagnostics.colPlatform">Platform</th>
-            <th data-i18n="diagnostics.colMode">Mode</th>
-            <th class="num" data-i18n="diagnostics.colWorkers">Active</th>
-            <th class="num" data-i18n="diagnostics.colMemory">Memory</th>
-            <th class="num" data-i18n="diagnostics.colCpu">CPU</th>
-          </tr>
-        </thead>
-        <tbody id="rm-streams-body"></tbody>
-      </table>
+      <div class="rm-table-wrap">
+        <table class="resource-table">
+          <thead>
+            <tr>
+              <th data-i18n="diagnostics.colPlatform">Platform</th>
+              <th data-i18n="diagnostics.colMode">Role</th>
+              <th class="num" data-i18n="diagnostics.colWorkers">Processes</th>
+              <th class="num" data-i18n="diagnostics.colMemory">Memory</th>
+              <th class="num" data-i18n="diagnostics.colCpu">CPU</th>
+            </tr>
+          </thead>
+          <tbody id="rm-streams-body"></tbody>
+        </table>
+      </div>
     </section>
 
     <section aria-labelledby="rm-storage-heading">
       <div class="roster-heading">
         <h3 id="rm-storage-heading" data-i18n="diagnostics.storageHeading">Partition storage</h3>
         <span id="rm-storage-total" class="micro"></span>
+        <span class="error" id="rm-storage-error" role="status" data-i18n="diagnostics.storageFailed" hidden></span>
       </div>
-      <table class="resource-table">
-        <thead>
-          <tr>
-            <th data-i18n="diagnostics.colPartition">Partition</th>
-            <th class="num" data-i18n="diagnostics.colDisk">Total</th>
-            <th class="num" data-i18n="diagnostics.colCache">Cache</th>
-          </tr>
-        </thead>
-        <tbody id="rm-storage-body"></tbody>
-      </table>
+      <div class="rm-table-wrap">
+        <table class="resource-table">
+          <thead>
+            <tr>
+              <th data-i18n="diagnostics.colPartition">Partition</th>
+              <th class="num" data-i18n="diagnostics.colDisk">Total</th>
+              <th class="num" data-i18n="diagnostics.colCache">Cache</th>
+            </tr>
+          </thead>
+          <tbody id="rm-storage-body"></tbody>
+        </table>
+      </div>
     </section>
 
     <div class="dialog-actions resource-actions">

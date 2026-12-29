@@ -22,6 +22,7 @@ const {
 const {
   readZoneLevel,
   readZoneSpawns,
+  isOutlandHunt,
   lookupSpecies,
   extractSpeciesTypes,
 } = require('./state-store');
@@ -55,7 +56,7 @@ function zoneCoinsPerDefeat(level) {
 }
 
 function eggShardChanceForZone(zone, lootMultiplier = 1) {
-  if (!zone || zone.area === 'outland') {
+  if (!zone || isOutlandHunt(zone)) {
     return 0;
   }
   const zoneLevel = readZoneLevel(zone);
@@ -481,6 +482,12 @@ function computeBestiaryDamageFactor(pointsByType, defenderTypes) {
   return totalBp > 0 ? 1 + totalBp / 10_000 : 1;
 }
 
+function shopBoostActive(shop, timestamp, key, wireKey = key) {
+  const until = Number(shop?.boosts?.[key] ?? shop?.boosts?.[wireKey]);
+  const paused = shop?.pausedBoosts ?? shop?.boostsPausados;
+  return Number.isFinite(until) && timestamp < until && !(Number(paused?.[key] ?? paused?.[wireKey]) > 0);
+}
+
 function resolveExperienceMultipliers(player, worldRules, timestamp = Date.now()) {
   const serverBreakdown = player?.xpBonus ?? player?.bonusXp;
   const rawComponents = serverBreakdown?.parts ?? serverBreakdown?.partes;
@@ -488,6 +495,8 @@ function resolveExperienceMultipliers(player, worldRules, timestamp = Date.now()
   if (serverBreakdown && Array.isArray(rawComponents)) {
     const readFactor = (entry, field) => Number(entry?.[field]) || 1;
     const computeResidual = (field) => {
+      // An omitted total cannot override the individual multipliers.
+      if (!(Number(serverBreakdown[field]) > 0)) return 1;
       const knownProduct = rawComponents.reduce((acc, part) => acc * readFactor(part, field), 1);
       const residual = readFactor(serverBreakdown, field) / knownProduct;
       return Math.abs(residual - 1) < 1e-4 ? 1 : residual;
@@ -536,8 +545,7 @@ function resolveExperienceMultipliers(player, worldRules, timestamp = Date.now()
   const boostDefinitions = worldRules?.boostTypes ?? worldRules?.tiposBoost ?? [];
   const shopState = player?.shop ?? player?.loja ?? {};
   const readShopBoost = (boostKey) => {
-    const activeUntil = Number(shopState.boosts?.[boostKey]) || 0;
-    if (timestamp >= activeUntil) {
+    if (!shopBoostActive(shopState, timestamp, boostKey)) {
       return 1;
     }
     const definition = boostDefinitions.find((item) => (item.key ?? item.chave) === boostKey);
@@ -644,10 +652,9 @@ function resolveCaptureConfiguration(player, worldRules, allZones, timestamp = D
     ?? catalogBalls[0];
 
   const boostDefinitions = worldRules?.boostTypes ?? worldRules?.tiposBoost ?? [];
-  const activeShopBoosts = player?.shop?.boosts ?? player?.loja?.boosts ?? {};
+  const shop = player?.shop ?? player?.loja;
   const readBoost = (englishKey, wireKey = englishKey) => {
-    const expiresAt = Number(activeShopBoosts[englishKey] ?? activeShopBoosts[wireKey]) || 0;
-    if (timestamp >= expiresAt) {
+    if (!shopBoostActive(shop, timestamp, englishKey, wireKey)) {
       return 1;
     }
     const found = boostDefinitions.find(
@@ -668,6 +675,7 @@ function resolveCaptureConfiguration(player, worldRules, allZones, timestamp = D
 
   const autoSettings = player?.automation ?? {};
   const rawFormula = worldRules?.captureRules ?? worldRules?.captura ?? {};
+  const shinyRate = worldRules?.shinyRate ?? worldRules?.chanceShiny;
 
   return {
     ball: chosenBall,
@@ -680,7 +688,7 @@ function resolveCaptureConfiguration(player, worldRules, allZones, timestamp = D
     captureMultiplier: readBoost('capture', 'captura'),
     shinyMultiplier: readBoost('shiny'),
     lootMultiplier: readBoost('loot'),
-    baseShinyChance: Number(worldRules?.shinyRate ?? worldRules?.chanceShiny) || 1 / 24000,
+    baseShinyChance: shinyRate === 0 || shinyRate === '0' ? 0 : Number(shinyRate) || 1 / 24000,
     formula: {
       baseRate: Number(rawFormula.base) || 0.0075,
       minChance: Number(rawFormula.floor ?? rawFormula.piso) || 0.003,

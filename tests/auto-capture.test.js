@@ -11,6 +11,7 @@ const {
   updateAutoCaptureField,
   updateAutoCaptureBattle,
   collectAutoCaptureThrows,
+  filterAutoCaptureQueue,
   findAutoCaptureThrowBySlot,
   markAutoCaptureThrowSent,
   reportAutoCaptureSendResult,
@@ -324,9 +325,19 @@ test('game socket bridge allows repeated supported commands and reports socket r
     String,
   });
   const socket = new window.WebSocket('wss://pokeidle.io/game');
+  const receive = (ws, data) => {
+    for (const listener of ws.listeners.get('message')) listener({ data: JSON.stringify(data) });
+  };
+  window.postMessage({
+    __pifmSecret: 'test-secret', kind: 'send-game-packet', requestId: 11,
+    packet: { t: 'passe.resgatar' },
+  }, window.location.origin);
+  assert.equal(socket.sent.length, 0, 'No commands before a welcome');
+  receive(socket, { t: 'welcome', estado: { xp: 1 } });
+  const socketRevision = messages.at(-1).socketRevision;
   window.postMessage({
     __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
+    kind: 'send-game-packet', socketRevision,
     requestId: 12,
     packet: { t: 'ball.throw', ballId: 3, slot: 44 },
   }, window.location.origin);
@@ -345,7 +356,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
 
   window.postMessage({
     __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
+    kind: 'send-game-packet', socketRevision,
     requestId: 13,
     packet: { t: 'hunt.select', slug: 'kanto-route-1' },
   }, window.location.origin);
@@ -362,7 +373,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
 
   window.postMessage({
     __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
+    kind: 'send-game-packet', socketRevision,
     requestId: 14,
     packet: { t: 'hunt.select', slug: 'kanto-route-1' },
   }, window.location.origin);
@@ -379,7 +390,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
 
   window.postMessage({
     __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
+    kind: 'send-game-packet', socketRevision,
     requestId: 16,
     packet: { t: 'hunt.select', slug: 'invalid/slug' },
   }, window.location.origin);
@@ -387,7 +398,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
 
   window.postMessage({
     __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
+    kind: 'send-game-packet', socketRevision,
     requestId: 18,
     packet: { t: 'passe.resgatar' },
   }, window.location.origin);
@@ -401,7 +412,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
 
   window.postMessage({
     __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
+    kind: 'send-game-packet', socketRevision,
     requestId: 19,
     packet: { t: 'shop.buy', kind: 'ball', id: 2, qty: 3 },
   }, window.location.origin);
@@ -420,7 +431,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
 
   window.postMessage({
     __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
+    kind: 'send-game-packet', socketRevision,
     requestId: 20,
     packet: { t: 'auto.set', autoPotion: true, potionIds: [11], hpLimiar: 0.2 },
   }, window.location.origin);
@@ -439,7 +450,7 @@ test('game socket bridge allows repeated supported commands and reports socket r
 
   window.postMessage({
     __pifmSecret: 'test-secret',
-    kind: 'send-game-packet',
+    kind: 'send-game-packet', socketRevision,
     requestId: 21,
     packet: { t: 'shop.buy', kind: 'item', id: 11, qty: 10000 },
   }, window.location.origin);
@@ -459,6 +470,99 @@ test('game socket bridge allows repeated supported commands and reports socket r
   assert.equal(messages.some((message) => (
     message.kind === 'ws-packet' && message.packetType === 'batalha'
   )), true);
+
+  const read = { t: 'market.item', itemId: 70000, moeda: 'orb' };
+  const refresh = { t: 'market.atualizar', pedidos: [{ t: 'market.itens' }, { t: 'market.item', itemId: 70000, moeda: 'gold' }] };
+  const buy = { t: 'market.comprar', id: 401, qtd: 1, preco: 20, moeda: 'orb', sorteioUi: 1 };
+  const buyMulti = { ...buy, qtd: 5 };
+  for (const packet of [
+    read,
+    refresh,
+    buy,
+    buyMulti,
+    { ...buy, qtd: 0 },
+    { ...buy, qtd: 10000 },
+    { ...buy, qtd: 1.5 },
+    { ...buy, preco: 0 },
+    { ...buy, extra: true },
+    { ...read, moeda: 'gems' },
+    { ...read, itemId: -1 },
+    { t: 'market.atualizar', pedidos: [{ t: 'market.itens' }] },
+    { t: 'market.atualizar', pedidos: [{ t: 'market.itens', extra: 1 }, read] },
+    { t: 'market.atualizar', pedidos: [{ t: 'market.itens' }, buy] },
+    { t: 'market.atualizar', pedidos: [{ t: 'market.itens' }, { ...read, moeda: 'gems' }] },
+    { t: 'market.atualizar', pedidos: [{ t: 'market.itens' }, read], extra: true },
+  ]) {
+    window.postMessage({
+      __pifmSecret: 'test-secret', kind: 'send-game-packet', socketRevision, requestId: 22, packet,
+    }, window.location.origin);
+  }
+  assert.deepEqual(socket.sent.slice(6).map(raw => JSON.parse(raw)), [read, refresh, buy, buyMulti]);
+  const rawPayload = JSON.stringify({ t: 'market', aba: 'item', itemId: 70000, moeda: 'orb', linhas: [] });
+  for (const listener of socket.listeners.get('message')) listener({ data: rawPayload });
+  assert.ok(messages.some(message => message.packetType === 'market' && message.rawPayload === rawPayload));
+  const summaryPayload = JSON.stringify({ t: 'market', aba: 'itens', resumo: { 70000: { minGold: 12000, minOrb: 40 } } });
+  for (const listener of socket.listeners.get('message')) listener({ data: summaryPayload });
+  assert.ok(messages.some(message => message.packetType === 'market' && message.rawPayload === summaryPayload));
+  const weekly = { t: 'topcatch.pedir' };
+  for (const packet of [weekly, { ...weekly, extra: true }, { t: 'topCatch' }]) {
+    window.postMessage({
+      __pifmSecret: 'test-secret', kind: 'send-game-packet', socketRevision, requestId: 23, packet,
+    }, window.location.origin);
+  }
+  assert.deepEqual(socket.sent.slice(10).map(raw => JSON.parse(raw)), [weekly]);
+  const list = JSON.stringify({ t: 'topCatch', s: '2026-12-27', n: 1, e: [['25', 0]] });
+  for (const listener of socket.listeners.get('message')) listener({ data: list });
+  assert.ok(messages.some(message => message.packetType === 'topCatch' && message.rawPayload === list));
+
+  // During a reconnect both sockets can still be open. Opening a socket
+  // alone must not divert commands, and its welcome retires the old one.
+  const command = socketRevision => window.postMessage({
+    __pifmSecret: 'test-secret', kind: 'send-game-packet', requestId: 24, packet: read, socketRevision,
+  });
+  assert.equal(messages.at(-1).socketRevision, socketRevision);
+  const oldRevision = socketRevision;
+  const next = new window.WebSocket('wss://pokeidle.io/game');
+  command(oldRevision);
+  assert.equal(next.sent.length, 0, 'Command diverted before welcome');
+  receive(next, { t: 'welcome', estado: { xp: 2 } });
+  const revision = messages.at(-1).socketRevision;
+  const count = messages.length;
+  receive(socket, { t: 'estado', estado: { xp: 900 } });
+  receive(socket, { t: 'welcome', estado: { xp: 1 } });
+  assert.equal(messages.length, count, 'Old socket overwrote a newer welcome');
+  command(oldRevision);
+  assert.equal(messages.at(-1).sent, false);
+  command(revision);
+  assert.equal(next.sent.length, 1);
+  next.readyState = 3;
+  for (const listener of next.listeners.get('close')) listener();
+  command(revision);
+  assert.equal(messages.at(-1).sent, false, 'Fell back to the retired socket');
+});
+
+test('Auto Capture throws concurrently normally and serializes when a filter hook is active', () => {
+  const state = createAutoCaptureState();
+  state.enabled = true;
+  updateAutoCapturePlayer(state, { balls: { 1: 5 }, automation: { ballIds: [1] } }, [{ id: 1, catchRate: 1 }]);
+  updateAutoCaptureField(state, {
+    mobs: [{ s: 1, n: 'A', x: true }, { s: 2, n: 'B', x: true }],
+  }, { now: 100 });
+  // Without shouldThrow (Chase off): both downed bodies are queued concurrently.
+  const concurrent = collectAutoCaptureThrows(state, 100);
+  assert.deepEqual(concurrent.map(r => r.slot), [1, 2]);
+
+  // With shouldThrow (Chase on): only one throw is queued while pending is non-empty.
+  const chaseState = createAutoCaptureState();
+  chaseState.enabled = true;
+  chaseState.shouldThrow = () => true;
+  updateAutoCapturePlayer(chaseState, { balls: { 1: 5 }, automation: { ballIds: [1] } }, [{ id: 1, catchRate: 1 }]);
+  updateAutoCaptureField(chaseState, {
+    mobs: [{ s: 1, n: 'A', x: true }, { s: 2, n: 'B', x: true }],
+  }, { now: 100 });
+  const serialized = collectAutoCaptureThrows(chaseState, 100);
+  assert.deepEqual(serialized.map(r => r.slot), [1]);
+  assert.deepEqual(collectAutoCaptureThrows(chaseState, 101), []);
 });
 
 // ---- Coverage: every body on the ground gets a ball ----------------------------------------
@@ -559,6 +663,43 @@ test('balls are reserved only while a throw is in flight, so restocks cannot lea
   updateAutoCapturePlayer(state, { balls: { 1: 11 }, automation: { ballIds: [] } });
   updateAutoCaptureField(state, { mobs: [{ s: 2, x: true, xr: 30_000 }] });
   assert.equal(collectAutoCaptureThrows(state).length, 1);
+});
+
+test('a confirmed last ball cannot be assigned again while the inventory is stale', () => {
+  const now = Date.now();
+  const state = createCaptureState({ bodies: [{ slot: 1 }], balls: { 1: 1 } });
+  const [first] = collectAutoCaptureThrows(state, now);
+  sendAndAccept(state, first);
+  confirmAutoCaptureThrow(state, first.requestId, { now });
+  updateAutoCaptureField(state, { fora: [1], mobs: [{ s: 2, x: true }] }, { now });
+  assert.deepEqual(collectAutoCaptureThrows(state, now + 1), []);
+  assert.equal(nextAutoCaptureRecheckDelay(state, now + 1000), 4000);
+  assert.equal(collectAutoCaptureThrows(state, now + 4999).length, 0);
+  assert.equal(collectAutoCaptureThrows(state, now + 5000)[0].slot, 2, 'missing inventory packets cannot stall capture forever');
+});
+
+test('capture rechecks balls queued before a stock correction and uses the available fallback', () => {
+  const state = createCaptureState({
+    bodies: [{ slot: 1 }, { slot: 2 }], balls: { 1: 2, 2: 1 }, selectedBallIds: [1],
+  });
+  const [first, second] = collectAutoCaptureThrows(state);
+  sendAndAccept(state, first);
+  updateAutoCapturePlayer(state, { balls: { 1: 0, 2: 1 }, automation: { ballIds: [1] } });
+  assert.deepEqual(filterAutoCaptureQueue(state, [second], Date.now()), []);
+  assert.equal(state.reservedBalls.get(1), 0);
+  assert.deepEqual(collectAutoCaptureThrows(state).map(r => [r.slot, r.ballId]), [[2, 2]]);
+});
+
+test('a late battle event cannot charge an inventory-confirmed ball to the next throw', () => {
+  const state = createCaptureState({ bodies: [{ slot: 1 }], balls: { 1: 2 } });
+  const [first] = collectAutoCaptureThrows(state);
+  sendAndAccept(state, first);
+  updateAutoCapturePlayer(state, { balls: { 1: 1 } });
+  recordExternalAutoCaptureBall(state, 1, 1);
+  updateAutoCaptureField(state, { mobs: [{ s: 2, x: true }] });
+  const [second] = collectAutoCaptureThrows(state);
+  sendAndAccept(state, second);
+  assert.deepEqual(updateAutoCapturePlayer(state, { balls: { 1: 0 } }), [second.requestId]);
 });
 
 test('bodies waiting for balls are reported', () => {
@@ -826,4 +967,43 @@ test('fora before settleThrowsForEndedSlots does not double-count stats.thrown',
   assert.deepEqual(ended, [7]);
   assert.deepEqual(settleThrowsForEndedSlots(state, ended), [req.requestId]);
   assert.equal(autoCaptureStatsSnapshot(state).thrown, 1);
+});
+
+test('fast same-slot respawns under 2s and blank battle nome updates are handled cleanly', () => {
+  const t0 = 700_000;
+  const state = createCaptureState({ balls: { 3: 20 }, selectedBallIds: [3] });
+  updateAutoCaptureField(state, {
+    mobs: [{ s: 4, x: true, xr: 30_000, n: 'Gengar', nv: 80, c: 5, r: 5 }],
+  }, { reset: true, now: t0 });
+  const [req1] = collectAutoCaptureThrows(state, t0);
+  sendAndAccept(state, req1);
+  confirmAutoCaptureThrow(state, req1.requestId, { now: t0 + 100 });
+
+  // Fast AoE kill: new body of same species falls on slot 4 just 1.2s later with fresh coordinates.
+  updateAutoCaptureField(state, {
+    mobs: [{ s: 4, x: true, xr: 30_000, c: 8, r: 6 }],
+  }, { now: t0 + 1_200 });
+  const [req2] = collectAutoCaptureThrows(state, t0 + 1_200);
+  assert.ok(req2, 'fast respawn under 2s on a settled slot starts a new encounter');
+  assert.equal(req2.slot, 4);
+
+  // Blank event.nome on battle morte must not erase an already known mob name/looktype.
+  updateAutoCaptureField(state, {
+    mobs: [{ s: 6, x: false, n: 'Pikachu', lt: 25 }],
+  }, { now: t0 + 1_300 });
+  updateAutoCaptureBattle(state, {
+    ev: [{ k: 'morte', quem: 'selvagem', slot: 6, nome: '   ' }],
+  }, { now: t0 + 1_400 });
+  assert.equal(state.mobs.get(6).name, 'Pikachu');
+  assert.equal(state.mobs.get(6).looktype, 25);
+});
+
+test('main process Auto Capture pacing supports fast multi-body waves', () => {
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.js'), 'utf8');
+  const maxInFlight = Number(mainSource.match(/AUTO_CAPTURE_MAX_IN_FLIGHT\s*=\s*(\d+)/)?.[1]);
+  const sendGapMs = Number(mainSource.match(/AUTO_CAPTURE_SEND_GAP_MS\s*=\s*(\d+)/)?.[1]);
+  const confirmTimeoutMs = Number(mainSource.match(/AUTO_CAPTURE_CONFIRM_TIMEOUT_MS\s*=\s*(\d+)/)?.[1]);
+  assert.ok(maxInFlight >= 6, `expected AUTO_CAPTURE_MAX_IN_FLIGHT >= 6, got ${maxInFlight}`);
+  assert.ok(sendGapMs > 0 && sendGapMs <= 80, `expected AUTO_CAPTURE_SEND_GAP_MS <= 80, got ${sendGapMs}`);
+  assert.ok(confirmTimeoutMs >= 1000 && confirmTimeoutMs <= 1500, `expected AUTO_CAPTURE_CONFIRM_TIMEOUT_MS <= 1500, got ${confirmTimeoutMs}`);
 });

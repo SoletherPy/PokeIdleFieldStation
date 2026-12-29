@@ -13,8 +13,16 @@ select {
     transform var(--dur-fast) var(--ease-out);
 }
 
-button:active:not(:disabled) {
-  transform: translateY(1px);
+/* Show the selected layout as soon as the panes move. Keep the press
+   effect without restarting color transitions on every Grid switch. */
+.grid-subbar .layout-btn {
+  transition-property: transform;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-motion="full"] button:active:not(:disabled, :focus-visible) {
+    transform: translateY(1px);
+  }
 }
 
 /* Sliding toggle switch */
@@ -35,12 +43,14 @@ input.switch:focus-visible {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--leaf) 35%, transparent);
 }
 
-input.switch:active:not(:disabled)::after {
-  transform: scale(1.08);
-}
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-motion="full"] input.switch:active:not(:disabled)::after {
+    transform: scale(1.08);
+  }
 
-input.switch:checked:active:not(:disabled)::after {
-  transform: translateX(15px) scale(1.08);
+  :root[data-motion="full"] input.switch:checked:active:not(:disabled)::after {
+    transform: translateX(15px) scale(1.08);
+  }
 }
 
 /* Navigation tabs + sliding active indicator */
@@ -130,7 +140,6 @@ html.stage-active .status-dot.loading::after {
 
 .account-card:hover,
 .summary-card:hover {
-  transform: translateY(-2px);
   border-color: var(--hover-border);
 }
 
@@ -138,8 +147,13 @@ html.stage-active .status-dot.loading::after {
   transition: transform var(--dur-base) var(--ease-spring);
 }
 
-.account-card:hover .portrait img {
-  transform: translateY(-2px) scale(1.05);
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-motion="full"] :is(.account-card, .summary-card):hover {
+    transform: translateY(-2px);
+  }
+  :root[data-motion="full"] .account-card:hover .portrait img {
+    transform: translateY(-2px) scale(1.05);
+  }
 }
 
 /* Panel switch fade + subtle 6px upward settle */
@@ -254,6 +268,12 @@ details[open] .session-summary-heading .glyph {
   transition:
     width var(--dur-slow) var(--ease-out),
     opacity var(--dur-base) var(--ease-out);
+}
+
+/* Native game bounds cross IPC. Animating their available width puts the
+   embedded views behind the cells and can cover the drawer controls. */
+html.stage-active .scout-drawer {
+  transition: opacity var(--dur-base) var(--ease-out);
 }
 
 @starting-style {
@@ -407,6 +427,10 @@ details[open] .session-summary-heading .glyph {
 }
 
 /* Strict pause rules for hidden/unfocused/inactive hero, subtle/off motion, or stage */
+html.is-hidden .spinner,
+html.is-unfocused .spinner,
+html.is-hidden .skeleton::after,
+html.is-unfocused .skeleton::after,
 html.is-hidden .hero-scene,
 html.is-hidden .hero-scene *,
 html.is-unfocused .hero-scene,
@@ -431,12 +455,7 @@ html.is-unfocused .hero-scene *,
   --dur-slow: 160ms;
 }
 
-:root[data-motion="subtle"] .account-card:hover,
-:root[data-motion="subtle"] .summary-card:hover,
-:root[data-motion="subtle"] .account-card:hover .portrait img {
-  transform: none;
-}
-
+:root[data-motion="subtle"] .skeleton::after,
 :root[data-motion="subtle"] .scout-route-card {
   animation: none;
 }

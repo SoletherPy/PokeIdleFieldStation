@@ -1,5 +1,24 @@
 'use strict';
 
+const { randomUUID } = require('node:crypto');
+
+function toastText(value) {
+  return String(value).toWellFormed().replace(/[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '')
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+}
+
+// Windows can deliver a click from Notification Center after the banner's
+// close event, even after the original Notification object is gone.
+function windowsToast(options, target, id) {
+  const launch = new URLSearchParams({
+    type: 'click', tag: id, station: target.viewMode,
+    slot: target.slotId || '', platform: target.platform || '',
+  });
+  return '<toast launch="' + toastText(launch) + '"><visual><binding template="ToastGeneric">' +
+    '<text>' + toastText(options.title) + '</text><text>' + toastText(options.body || '') + '</text>' +
+    '</binding></visual>' + (options.silent ? '<audio silent="true"/>' : '') + '</toast>';
+}
+
 const NOTIFICATION_CATEGORIES = Object.freeze([
   'slotCrash',
   'popupBlocker',
@@ -58,6 +77,52 @@ function createNotificationManager({
   cooldownMs = DEFAULT_COOLDOWN_MS,
 } = {}) {
   const lastSentAt = new Map();
+  const handled = new Set();
+  let windowsActivation = false;
+
+  function activate(id, target) {
+    // Both Electron's activation callback and the live click event can fire.
+    if (id) {
+      if (handled.has(id)) return;
+      handled.add(id);
+      if (handled.size > 64) handled.delete(handled.values().next().value);
+    }
+    onActivate?.(target);
+  }
+
+  function registerWindowsActivation(accountIds) {
+    if (windowsActivation || typeof Notification?.handleActivation !== 'function') return;
+    if (!Notification.isSupported?.()) return;
+    Notification.handleActivation(details => {
+      if (details?.type !== 'click' || typeof details.arguments !== 'string') return;
+      const args = new URLSearchParams(details.arguments);
+      const id = args.get('tag');
+      if (args.get('type') !== 'click' || !/^fs-[0-9a-f]{12}$/.test(id)) return;
+      const viewMode = args.get('station');
+      const slotId = args.get('slot') || null;
+      const platform = args.get('platform');
+      // Reconstruct navigation only. Never accept an action or an arbitrary URL.
+      if (viewMode === 'dashboard' || viewMode === 'settings') {
+        if (slotId || platform) return;
+      } else {
+        if (!accountIds.includes(slotId)) return;
+        if (viewMode === 'streams') {
+          if (!['twitch', 'kick'].includes(platform)) return;
+        } else if (platform || (viewMode !== slotId && viewMode !== 'automation')) return;
+      }
+      activate(id, { viewMode, slotId, ...(platform ? { platform } : {}) });
+    });
+    windowsActivation = true;
+  }
+
+  function createNotice(options, target) {
+    const id = windowsActivation ? 'fs-' + randomUUID().replaceAll('-', '').slice(0, 12) : null;
+    const instance = new Notification(id
+      ? { ...options, id, toastXml: windowsToast(options, target, id) }
+      : options);
+    instance.on?.('click', () => activate(id, target));
+    return instance;
+  }
   const parsedCooldown = cooldownMs === null || typeof cooldownMs === 'boolean' || (typeof cooldownMs === 'string' && !cooldownMs.trim())
     ? NaN
     : Number(cooldownMs);
@@ -81,6 +146,7 @@ function createNotificationManager({
   function notify({
     category,
     slotId = null,
+    platform = null,
     title,
     body = '',
     viewMode = null,
@@ -98,7 +164,7 @@ function createNotificationManager({
     }
 
     const now = Number(nowFn());
-    const key = `${category}:${slotId ?? 'global'}`;
+    const key = `${category}:${slotId ?? 'global'}:${platform ?? ''}`;
     const prev = lastSentAt.get(key);
     if (prev !== undefined && Number.isFinite(now) && (now - prev) < safeCooldownMs) {
       return false;
@@ -112,22 +178,17 @@ function createNotificationManager({
         silent: Boolean(silent),
       };
       if (icon) options.icon = icon;
-      instance = new Notification(options);
+      instance = createNotice(options, {
+        viewMode: viewMode ?? (slotId || 'dashboard'),
+        slotId: slotId ?? null,
+        ...(platform ? { platform } : {}),
+      });
     } catch {
       return false;
     }
 
     if (Number.isFinite(now)) {
       lastSentAt.set(key, now);
-    }
-
-    if (typeof instance?.on === 'function') {
-      instance.on('click', () => {
-        onActivate?.({
-          viewMode: viewMode ?? (slotId || 'dashboard'),
-          slotId: slotId ?? null,
-        });
-      });
     }
 
     try {
@@ -145,6 +206,8 @@ function createNotificationManager({
 
   return {
     notify,
+    createNotice,
+    registerWindowsActivation,
     clearCooldowns,
     isCategoryEnabled,
   };

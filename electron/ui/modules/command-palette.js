@@ -154,6 +154,7 @@
     let filtered = [];
     let activeIndex = -1;
     let debounceTimer = 0;
+    let opening = null;
 
     if (inputEl) {
       inputEl.setAttribute('role', 'combobox');
@@ -240,31 +241,38 @@
       filtered = filterCommands(allCommands, query);
       activeIndex = filtered.length > 0 ? 0 : -1;
       renderList();
+      if (listEl) listEl.scrollTop = 0;
     }
 
     function refresh() {
-      allCommands = Array.isArray(getCommands()) ? getCommands() : [];
+      const commands = getCommands();
+      allCommands = Array.isArray(commands) ? commands : [];
       applyFilter(inputEl ? inputEl.value : '');
     }
 
     function open() {
       clearTimeout(debounceTimer);
-      allCommands = Array.isArray(getCommands()) ? getCommands() : [];
       if (inputEl) inputEl.value = '';
-      applyFilter('');
+      refresh();
       if (inputEl) inputEl.setAttribute('aria-expanded', 'true');
       const openResult = openDialog(dialogEl);
-      if (inputEl && typeof inputEl.focus === 'function') {
-        if (openResult && typeof openResult.then === 'function') {
-          openResult.then(() => inputEl.focus()).catch(() => {});
-        } else {
-          inputEl.focus();
-        }
+      if (openResult && typeof openResult.then === 'function') {
+        opening = openResult;
+        const finished = () => {
+          if (opening !== openResult) return;
+          opening = null;
+          if (isOpen()) inputEl?.focus?.();
+          else onDialogClose();
+        };
+        openResult.then(finished, finished);
+      } else {
+        inputEl?.focus?.();
       }
       return openResult;
     }
 
     function close() {
+      opening = null;
       clearTimeout(debounceTimer);
       if (inputEl) {
         inputEl.setAttribute('aria-expanded', 'false');
@@ -309,7 +317,7 @@
     };
 
     const onKeydown = (event) => {
-      if (!event) return;
+      if (!event || event.isComposing) return;
       if (event.key === 'ArrowDown') {
         event.preventDefault?.();
         moveSelection(1);
@@ -341,7 +349,7 @@
     };
 
     const onDialogKeydown = (event) => {
-      if (event?.key === 'Escape') {
+      if (event?.key === 'Escape' && !event.isComposing) {
         event.preventDefault?.();
         event.stopPropagation?.();
         close();
@@ -349,6 +357,8 @@
     };
 
     const onDialogClose = () => {
+      // The native close event can be queued behind a second open.
+      if (opening || isOpen()) return;
       clearTimeout(debounceTimer);
       if (inputEl) {
         inputEl.setAttribute('aria-expanded', 'false');
@@ -391,6 +401,7 @@
     listEl?.addEventListener?.('mousemove', onListPointerMove);
 
     function destroy() {
+      opening = null;
       clearTimeout(debounceTimer);
       inputEl?.removeEventListener?.('input', onInput);
       inputEl?.removeEventListener?.('keydown', onKeydown);

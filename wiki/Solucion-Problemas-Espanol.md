@@ -10,11 +10,11 @@ Usa **Reload Session**, verifica la URL oficial y completa el acceso en la cuent
 
 ## Memoria alta
 
-Selecciona Balanced o Ultra Eco, hiberna granjas, usa Lite en Stream Farm y abre el Monitor de recursos.
+Selecciona Balanced o Ultra Eco, hiberna granjas, reduce el límite de canales en Stream Farm y abre el Monitor de recursos.
 
 ## Signed out
 
-Usa **Show stream**, inicia sesión en esa partición y vuelve a Stream Farm.
+Usa **Iniciar sesión**, inicia sesión en esa partición y vuelve a Stream Farm.
 
 ## Stream no live
 

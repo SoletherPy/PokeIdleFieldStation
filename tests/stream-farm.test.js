@@ -191,14 +191,14 @@ test('preferences and config are normalized defensively', () => {
   assert.deepEqual(prefs.preferredChannels, ['good_one']);
   assert.equal(prefs.maxStreams, 24);
   assert.equal(normalizePlatformPreferences({}).mode, 'lite');
-  assert.equal(normalizePlatformPreferences({ mode: 'browser' }).mode, 'browser');
+  assert.equal(normalizePlatformPreferences({ mode: 'browser' }).mode, 'lite');
   assert.equal(normalizePlatformPreferences({}).maxStreams, 0, 'all live channels by default');
 
   const config = normalizeStreamFarmConfig({ accounts: { main: { kick: { enabled: true } } } }, ['main', 'farm-1']);
   assert.equal(config.accounts.main.kick.enabled, true);
   assert.equal(config.accounts.main.twitch.enabled, false);
   assert.equal(config.accounts['farm-1'].twitch.autoRedeem, true);
-  assert.equal(config.hideChat, true);
+  assert.equal('hideChat' in config, false);
   assert.equal(config.maxTotalStreams, 12);
   assert.equal(normalizeStreamFarmConfig({ maxTotalStreams: 0 }, ['main']).maxTotalStreams, 0);
   assert.equal(normalizeStreamFarmConfig({ maxTotalStreams: 500 }, ['main']).maxTotalStreams, 48);
@@ -483,6 +483,24 @@ function makeMiniDom(tree, {
     },
   };
 }
+
+test('page probes distinguish compact point balances from exact counts', () => {
+  for (const [text, balance, step] of [
+    ['10.3K', 10300, 100], ['2,5 mil', 2500, 100], ['1.25M', 1250000, 10000],
+    ['10,360', 10360, 1], ['4.790', 4790, 1], ['500', 500, 1],
+  ]) {
+    const dom = makeMiniDom([{
+      tag: 'div', attrs: { 'data-test-selector': 'community-points-summary' },
+      children: [{ tag: 'button', attrs: { 'data-test-selector': 'copo-balance-string' }, text }],
+    }]);
+    const probe = dom.run(buildProbeScript({ platform: 'twitch', hideChat: false }));
+    assert.equal(probe.balance, balance, text);
+    assert.equal(probe.balanceStep, step, text);
+    assert.equal(probe.hasPointsButton, true);
+  }
+  const kick = makeMiniDom([{ tag: 'span', attrs: { 'data-testid': 'channel-points-value' }, text: '12K' }]);
+  assert.equal(kick.run(buildProbeScript({ platform: 'kick', hideChat: false })).balanceStep, 1000);
+});
 
 test('page-scripts Twitch probe and locate handle merged Bits/Points, FTUE, filter tab, rewardListItem, and Redeem300', () => {
   const dom = makeMiniDom([

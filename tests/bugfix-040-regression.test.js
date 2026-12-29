@@ -353,7 +353,7 @@ test('LiteScheduler keeps live=true & watching=false out of watching, accrues 0 
       destroy: () => {},
     }),
     onWatchTime: (_slot, _plat, delta) => { totalWatchMs += delta; },
-    onFallback: (slot, plat, reason) => fallbackCalls.push({ slot, plat, reason }),
+    onPause: (slot, plat, reason) => fallbackCalls.push({ slot, plat, reason }),
     now: () => nowMs,
   });
 
@@ -564,7 +564,10 @@ test('rewriteMasterPlaylist preserves $1 and $& replacement tokens in #EXT-X-MED
 // 13. electron/stream-farm/manager.js
 // ---------------------------------------------------------------------------
 
-test('StreamFarm manager: retargetStream resets keepPainting & liveMasterAt, prepareWatcher respects watcher.busy, and cancelled redemptions skip failure backoff', async () => {
+test('StreamFarm manager: hibernation cancels a manual reward without a failure backoff', () => checkHibernation(false));
+test('StreamFarm manager: hibernation interrupts an automatic reward inside a tick', () => checkHibernation(true));
+
+async function checkHibernation(autoRedeem) {
   const dataDir = makeTempDir('sf-mgr-');
   const windows = [];
 
@@ -605,9 +608,9 @@ test('StreamFarm manager: retargetStream resets keepPainting & liveMasterAt, pre
     on(ev, fn) { this.events[ev] = fn; }
   }
 
-  let mode = 'browser';
+  const mode = 'browser';
   let hibernated = false;
-  let nowMs = 1_000_000;
+  const nowMs = 1_000_000;
   let resolveSlowRedeem = null;
   let player = {
     twitch: {
@@ -631,7 +634,7 @@ test('StreamFarm manager: retargetStream resets keepPainting & liveMasterAt, pre
     getPlayer: () => player,
     getConfig: () => ({
       accounts: {
-        main: { twitch: { enabled: true, mode, maxChannels: 1, bonuses: ['xp'] } },
+        main: { twitch: { enabled: true, mode, autoRedeem, maxStreams: 1, bonuses: ['xp'] } },
       },
     }),
     updateConfig: () => {},
@@ -640,69 +643,38 @@ test('StreamFarm manager: retargetStream resets keepPainting & liveMasterAt, pre
     dataDir,
     logger: { info() {}, warn() {} },
     now: () => nowMs,
+    liteOptions: {
+      createHost: () => ({
+        sync: async () => ({
+          loggedIn: true, events: [],
+          channels: { alpha: { live: true, watching: true, balance: 1500 } },
+        }),
+        destroy() {},
+      }),
+      brokerOptions: {
+        probeChannelWindow: () => new Promise(resolve => { resolveSlowRedeem = resolve; }),
+      },
+    },
   });
 
-  // Start browser stream on alpha
-  await farm.tick();
+  if (!autoRedeem) {
+    await farm.tick();
+    assert.equal(windows.length, 0);
+  }
+  const redeemPromise = autoRedeem ? farm.tick() : farm.redeemNow('main', 'twitch', 'xp');
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(windows.length, 1);
-  const firstWin = windows[0];
-
-  // Simulate stream having keepPainting=true and liveMasterAt > 0, then switch to beta -> retargetStream resets both
-  // Access liveMasterAt/keepPainting behavior observably via retargeting on channel switch:
-  player.twitch.oficiais = [{ login: 'beta', nome: 'Beta', aoVivo: true, ativo: true, espectadores: 10 }];
-  // First mark alpha offline in manager by letting locate/probe or direct switch happen via offlineUntil / new channel:
-  // Actually let's use a second channel preference to force retargetStream or slow redeem test.
-  // Even better: check manager.js's retargetStream via vm or via stream state? Let's test via observable browser behavior AND busy/cancelled redemption!
-  // Let's also check retargetStream directly from manager.js source for exact field resets (`keepPainting = false`, `liveMasterAt = 0`) + observable retarget!
-  const mgrSrc = fs.readFileSync(path.join(REPO_ROOT, 'electron', 'stream-farm', 'manager.js'), 'utf8');
-  const retargetStart = mgrSrc.indexOf('function retargetStream(');
-  const retargetEnd = mgrSrc.indexOf('\n  // Watch time is added', retargetStart);
-  assert.notEqual(retargetStart, -1);
-  const retargetSandbox = {
-    accrueWatchTime() {},
-    ensureStreamPainting() {},
-    now: () => 5000,
-    isAlive: () => true,
-    channelUrl: (p, l) => `https://${p}.tv/${l}`,
-    addLog() {},
-  };
-  vm.runInNewContext(`${mgrSrc.slice(retargetStart, retargetEnd)}\nglobalThis.retargetStream = retargetStream;`, retargetSandbox);
-  const mockStream = {
-    platform: 'twitch',
-    slotId: 'main',
-    keepPainting: true,
-    liveMasterAt: 99999,
-    wc: { loadURL: async () => {} },
-  };
-  retargetSandbox.retargetStream(mockStream, { login: 'beta', name: 'Beta' });
-  assert.equal(mockStream.keepPainting, false);
-  assert.equal(mockStream.liveMasterAt, 0);
-
-  // Now test prepareWatcher + cancelled redemptions with the real farm instance:
-  // Force a slow redemption by monkey-patching executeJavaScriptInIsolatedWorld on firstWin.webContents
-  firstWin.webContents.executeJavaScriptInIsolatedWorld = (_world, [{ code }]) => {
-    if (code.includes('actions')) {
-      // locate script -> return found points button
-      return Promise.resolve({ found: true, click: { x: 10, y: 10 }, balance: 1500, items: [{ title: 'XP', cost: 1000, canAfford: true }] });
-    }
-    return new Promise((resolve) => {
-      resolveSlowRedeem = resolve;
-    });
-  };
-
-  // Trigger manual redeem on beta/alpha so watcher.busy becomes true
-  const redeemPromise = farm.redeemNow('main', 'twitch', 'xp');
-  await new Promise((resolve) => setImmediate(resolve));
-
-  // Switch mode to 'lite' while watcher.busy === true -> prepareWatcher must NOT destroy Browser stream
-  mode = 'lite';
+  assert.ok(resolveSlowRedeem);
+  assert.equal(farm.reloadStreams('main', 'twitch').status, 'busy');
+  assert.equal((await farm.redeemNow('main', 'twitch', 'xp')).status, 'busy');
   await farm.tick();
-  assert.equal(firstWin.isDestroyed(), false, 'Browser stream must not be destroyed while watcher.busy is true');
-
-  // Now hibernate slot while redemption is in flight -> cancelled redemption ('hibernated' / 'stopped') must NOT record failure/backoff
+  assert.equal(windows[0].isDestroyed(), false);
   hibernated = true;
-  resolveSlowRedeem?.({ ok: false, detail: 'hibernated' });
-  await redeemPromise;
+  farm.hibernateSlot('main');
+  const result = await redeemPromise;
+  if (!autoRedeem) assert.equal(result.status, 'aborted');
+  assert.ok(windows[0].isDestroyed());
+  resolveSlowRedeem({ loggedIn: true });
 
   const snap = farm.getPublicState();
   const watcherState = snap.accounts.main.twitch;
@@ -710,7 +682,7 @@ test('StreamFarm manager: retargetStream resets keepPainting & liveMasterAt, pre
   assert.equal(watcherState.lastFailure, null);
 
   farm.dispose();
-});
+}
 
 // ---------------------------------------------------------------------------
 // 14. electron/ui/modules/command-palette.js, shortcuts.js, resource-monitor.js

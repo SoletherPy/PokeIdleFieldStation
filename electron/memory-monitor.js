@@ -71,7 +71,10 @@ function collectProcessBreakdown({
 
   for (const entry of streamFarm?.listWebContents?.() ?? []) {
     if (!entry?.webContents) continue;
-    const target = { slotId: entry.slotId, platform: entry.platform || 'unknown' };
+    const target = {
+      slotId: entry.slotId, platform: entry.platform || 'unknown',
+      mode: entry.viewer ? 'viewer' : entry.broker ? 'broker' : 'lite',
+    };
     if (target.slotId && !byStream[target.slotId]) byStream[target.slotId] = {};
     if (target.slotId && target.platform && byStream[target.slotId][target.platform] === undefined) {
       byStream[target.slotId][target.platform] = 0;
@@ -90,7 +93,11 @@ function collectProcessBreakdown({
     shellPid = null;
   }
 
-  let totalKB = 0;
+  // A missing subprocess reading makes its subtotal incomplete. Preserve
+  // measured zeroes and keep the other categories independently usable.
+  const add = (sum, n) => sum == null || n == null ? null : sum + n;
+  const toMB = kb => kb == null ? null : Math.round(kb / 1024);
+  let sharedKB = 0;
   let slotsKB = 0;
   let streamsKB = 0;
   const processes = [];
@@ -98,11 +105,13 @@ function collectProcessBreakdown({
   try {
     const metrics = app?.getAppMetrics?.() ?? [];
     for (const proc of metrics) {
-      const kb = Number(proc?.memory?.privateBytes) || Number(proc?.memory?.workingSetSize) || 0;
-      const memoryMB = Math.round(kb / 1024);
-      const rawCpu = Number(proc?.cpu?.percentCPUUsage);
-      const cpuPct = Number.isFinite(rawCpu) ? Math.round(rawCpu * 10) / 10 : 0;
-      totalKB += kb;
+      const { privateBytes, workingSetSize } = proc.memory ?? {};
+      const kb = Number.isFinite(privateBytes) && privateBytes > 0 ? privateBytes
+        : Number.isFinite(workingSetSize) && workingSetSize >= 0 ? workingSetSize
+        : privateBytes === 0 ? 0 : null;
+      const memoryMB = toMB(kb);
+      const rawCpu = proc.cpu?.percentCPUUsage;
+      const cpuPct = Number.isFinite(rawCpu) ? Math.round(rawCpu * 10) / 10 : null;
 
       const ownerSlot = pidToSlot.get(proc.pid) ?? null;
       const ownerStream = ownerSlot ? null : (pidToStream.get(proc.pid) ?? null);
@@ -114,8 +123,8 @@ function collectProcessBreakdown({
       if (ownerSlot) {
         role = 'slot';
         slotId = ownerSlot;
-        bySlot[ownerSlot] = (bySlot[ownerSlot] || 0) + memoryMB;
-        slotsKB += kb;
+        bySlot[ownerSlot] = add(bySlot[ownerSlot], memoryMB);
+        slotsKB = add(slotsKB, kb);
       } else if (ownerStream) {
         role = 'stream';
         slotId = ownerStream.slotId ?? null;
@@ -123,12 +132,13 @@ function collectProcessBreakdown({
         if (slotId) {
           byStream[slotId] ??= {};
           if (platform) {
-            byStream[slotId][platform] = (byStream[slotId][platform] || 0) + memoryMB;
+            byStream[slotId][platform] = add(byStream[slotId][platform], memoryMB);
           }
         }
-        streamsKB += kb;
+        streamsKB = add(streamsKB, kb);
       } else {
         role = classifyNonAttributionRole(proc, shellPid);
+        sharedKB = add(sharedKB, kb);
       }
 
       processes.push({
@@ -137,20 +147,29 @@ function collectProcessBreakdown({
         role,
         slotId,
         platform,
+        ...(ownerStream ? { mode: ownerStream.mode } : {}),
         memoryMB,
         cpuPct,
       });
     }
   } catch {
-    // Ignore if app metrics are unavailable during shutdown.
+    // A partial enumeration cannot establish totals during shutdown.
+    processes.length = 0;
+  }
+  if (!processes.length) {
+    sharedKB = slotsKB = streamsKB = null;
+    for (const id of pidToSlot.values()) bySlot[id] = null;
+    for (const { slotId, platform } of pidToStream.values()) {
+      if (slotId) byStream[slotId][platform] = null;
+    }
   }
 
   return {
     collectedAt,
-    totalMB: Math.round(totalKB / 1024),
-    sharedMB: Math.max(0, Math.round((totalKB - slotsKB - streamsKB) / 1024)),
-    slotsMB: Math.round(slotsKB / 1024),
-    streamsMB: Math.round(streamsKB / 1024),
+    totalMB: toMB(add(add(slotsKB, streamsKB), sharedKB)),
+    sharedMB: toMB(sharedKB),
+    slotsMB: toMB(slotsKB),
+    streamsMB: toMB(streamsKB),
     bySlot,
     byStream,
     processes,
@@ -423,7 +442,7 @@ async function trimMemory({
   logger = console,
 } = {}) {
   const beforeSnap = typeof collectSnapshot === 'function' ? collectSnapshot() : null;
-  const beforeMB = Number(beforeSnap?.totalMB) || 0;
+  const beforeMB = beforeSnap?.totalMB ?? null;
   const trimmed = [];
 
   try {
@@ -439,6 +458,7 @@ async function trimMemory({
     for (const [slotId, runtime] of slots.entries()) {
       const wc = runtime?.view?.webContents;
       if (!runtime || runtime.attached || !wc || wc.isDestroyed?.()) continue;
+      if (runtime.status === 'crashed' || runtime.status === 'failed') continue;
       try {
         wc.send?.('client:trim-memory');
         trimmed.push(slotId);
@@ -472,11 +492,11 @@ async function trimMemory({
   }
 
   const afterSnap = typeof collectSnapshot === 'function' ? collectSnapshot() : null;
-  const afterMB = Number(afterSnap?.totalMB ?? beforeMB) || 0;
+  const afterMB = afterSnap?.totalMB ?? null;
   return {
     beforeMB,
     afterMB,
-    freedMB: Math.max(0, beforeMB - afterMB),
+    freedMB: beforeMB == null || afterMB == null ? null : Math.max(0, beforeMB - afterMB),
     trimmed,
   };
 }

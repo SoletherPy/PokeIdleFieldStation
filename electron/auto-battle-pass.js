@@ -20,14 +20,13 @@ function getDailyPassState(player, now = Date.now()) {
   const previousStep = rawStep >= 0 && rawStep <= PASSE_DAYS ? rawStep : 0;
 
   let step = 1;
-  let freeClaimedToday = false;
-  if (day != null && lastClaimDay != null && previousStep >= 1) {
-    if (lastClaimDay === day) {
-      step = previousStep;
-      freeClaimedToday = true;
-    } else if (lastClaimDay === day - 1) {
-      step = previousStep >= PASSE_DAYS ? 1 : previousStep + 1;
-    }
+  // The day marker can arrive before the progress step. It is the same
+  // confirmation used by reportAutoBattlePassCompletion.
+  const freeClaimedToday = day != null && lastClaimDay === day;
+  if (freeClaimedToday && previousStep >= 1) {
+    step = previousStep;
+  } else if (day != null && lastClaimDay === day - 1 && previousStep >= 1) {
+    step = previousStep >= PASSE_DAYS ? 1 : previousStep + 1;
   }
 
   const eligible = Boolean(player) && (Boolean(player.admin) || Number(player.level) >= PASSE_LEVEL_MIN);
@@ -70,6 +69,7 @@ function createAutoBattlePassState({ enabled = false } = {}) {
     enabled: Boolean(enabled),
     nextRequestId: 0,
     pending: null,
+    timeouts: null,
   };
 }
 
@@ -77,6 +77,8 @@ function chooseAutoBattlePassRedeemAction(state, player, now = Date.now()) {
   if (!state?.enabled || state.pending) return null;
   const action = getNextAutoBattlePassRedeemAction(player, now);
   if (!action) return null;
+  const timeouts = state.timeouts;
+  if (timeouts?.day === action.day && timeouts.track === action.track && timeouts.count >= 2) return null;
 
   state.nextRequestId += 1;
   state.pending = {

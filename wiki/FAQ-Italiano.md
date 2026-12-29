@@ -10,7 +10,7 @@
 
 **Quale profilo usare?** Balanced è predefinito. Ultra Eco è più leggero; Performance privilegia la velocità.
 
-**Quale modalità Stream Farm usare?** Lite è predefinita e consuma meno memoria. Browser è utile per accesso manuale.
+**Come accedo a Twitch o Kick?** Seleziona **Accedi** per la piattaforma dell’account e torna a Farm dirette.
 
 **Route Scout controlla il gioco?** No. Route Scout valuta i percorsi. Lo switch XP si configura in Automazione.
 

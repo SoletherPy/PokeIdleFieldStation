@@ -33,9 +33,9 @@ Account partitions survive normal restarts and hibernation. Keep the application
 ## Linking Twitch or Kick
 
 1. Link Twitch or Kick inside PokeIdle from the account's game view.
-2. A Twitch/Kick login can carry into the Stream Farm's hidden browser for that account partition.
+2. Stream Farm uses the Twitch or Kick login in that account’s partition.
 3. Open **Stream Farm** and enable the platform.
-4. If Stream Farm says **Signed out**, choose **Show stream**, complete sign-in, and leave the player to reload.
+4. If Stream Farm says **Signed out**, choose **Sign in**, complete the check and return to Stream Farm.
 
 Do not sign one account into Twitch and expect the login to appear in another account. Twitch/Kick automation is partition-specific.
 

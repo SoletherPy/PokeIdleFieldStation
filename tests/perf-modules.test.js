@@ -182,13 +182,76 @@ test('sendPerformancePolicy & applyFpsAndThrottlePolicy deduplicate unchanged po
   // Unfocusing triggers re-send with unfocused cap.
   applyFpsAndThrottlePolicy(slots, cfg, { windowFocused: false, viewMode: 'grid' });
   assert.equal(sent.length, 4);
+  assert.equal(bgThrottlingCalls.length, 2);
   assert.equal(sendPerformancePolicy(slots.get('main'), 'main', wcMain, cfg, { windowFocused: false, force: true }), true);
   assert.equal(sent.length, 5);
+});
+
+test('Grid restores throttling on minimize and respects profile changes during an overlay', () => {
+  const changes = [];
+  const wc = { send() {}, setBackgroundThrottling: enabled => changes.push(enabled) };
+  const pane = { attached: false, view: { webContents: wc }, appliedBackgroundThrottling: true, gridHideTimer: {} };
+  const slots = new Map([['farm-3', pane]]);
+  const sync = (windowHidden, lowRamMode = true) => applyFpsAndThrottlePolicy(
+    slots, { lowRamMode }, { viewMode: 'grid', windowFocused: true, windowHidden },
+  );
+  sync(false);
+  sync(false);
+  sync(true);
+  assert.deepEqual(changes, [false, true], 'Minimizing restores Balanced background savings immediately');
+  sync(false);
+  sync(false, false);
+  pane.gridHideTimer = null;
+  sync(false, false);
+  assert.deepEqual(changes, [false, true, false], 'Ending the delay respects a new Performance setting');
 });
 
 // ============================================================================
 // 3. memory-monitor.js
 // ============================================================================
+
+test('a detached crash or failed load cannot receive trim work or FPS policy until recovery', async () => {
+  const sent = [];
+  const webContents = { send: channel => sent.push(channel), isDestroyed: () => false };
+  const runtime = { view: { webContents }, attached: false, hiddenTrimTimer: null };
+  const slots = new Map([['main', runtime]]);
+  for (const status of ['crashed', 'failed']) {
+    runtime.status = status;
+    applyFpsAndThrottlePolicy(slots);
+    await trimMemory({ slots, delayMs: 0 });
+    scheduleHiddenTrim(runtime);
+    assert.deepEqual(sent, []);
+    assert.equal(runtime.hiddenTrimTimer, null);
+  }
+  runtime.status = 'running';
+  applyFpsAndThrottlePolicy(slots);
+  await trimMemory({ slots, delayMs: 0 });
+  assert.deepEqual(sent, ['client:performance-policy', 'client:trim-memory']);
+});
+
+test('absent process metrics stay unavailable while measured zeros remain numeric', async () => {
+  const slots = new Map([['main', { view: { webContents: { getOSProcessId: () => 1 } } }]]);
+  const metrics = [
+    { pid: 1, type: 'Tab', memory: {}, cpu: { percentCPUUsage: null } },
+    { pid: 2, type: 'Browser', memory: { workingSetSize: 1024 }, cpu: { percentCPUUsage: 0 } },
+  ];
+  const app = { getAppMetrics: () => metrics };
+  const read = () => collectProcessBreakdown({ app, slots, ACCOUNT_IDS: ['main', 'farm-1'] });
+  const partial = read();
+  assert.equal(partial.processes[0].memoryMB, null);
+  assert.equal(partial.processes[0].cpuPct, null);
+  assert.equal(partial.processes[1].cpuPct, 0);
+  assert.equal(partial.sharedMB, 1);
+  assert.equal(partial.totalMB, null);
+  assert.equal(partial.slotsMB, null);
+  assert.deepEqual(partial.bySlot, { main: null, 'farm-1': 0 });
+  metrics[0].memory.privateBytes = 0;
+  assert.equal(read().totalMB, 1);
+  metrics.length = 0;
+  assert.equal(read().totalMB, null);
+  const result = await trimMemory({ delayMs: 0, collectSnapshot: read });
+  assert.deepEqual([result.beforeMB, result.afterMB, result.freedMB], [null, null, null]);
+});
 
 test('memory monitor attributes main/shell/gpu/network/utility/slots/streams including OOPIFs and keeps 40-sample ring buffer', () => {
   let now = 1_000;
@@ -207,6 +270,7 @@ test('memory monitor attributes main/shell/gpu/network/utility/slots/streams inc
     listWebContents: () => [{
       slotId: 'main',
       platform: 'twitch',
+      broker: true,
       webContents: {
         isDestroyed: () => false,
         getOSProcessId: () => 300,
@@ -244,6 +308,7 @@ test('memory monitor attributes main/shell/gpu/network/utility/slots/streams inc
   assert.equal(breakdown.bySlot.main, 230);
   assert.equal(breakdown.bySlot['farm-1'], 0);
   assert.equal(breakdown.byStream.main.twitch, 30);
+  assert.deepEqual(breakdown.processes.filter(p => p.platform === 'twitch').map(p => p.mode), ['broker', 'broker']);
   assert.equal(breakdown.slotsMB, 230);
   assert.equal(breakdown.streamsMB, 30);
   assert.equal(breakdown.sharedMB, 180);
@@ -840,7 +905,7 @@ test('stream-farm manager caches getPublicState across unrelated player copies a
 
   farm.setOptions('main', 'twitch', { mode: 'browser' });
   const browserSummary = farm.getSummaryState();
-  assert.equal(browserSummary.accounts.main.twitch.mode, 'browser');
+  assert.equal(browserSummary.accounts.main.twitch.mode, 'lite');
   assert.equal(browserSummary.accounts.main.kick.mode, 'lite');
   farm.dispose();
 });

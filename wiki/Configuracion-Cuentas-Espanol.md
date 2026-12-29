@@ -16,4 +16,4 @@ Cada cuenta usa una partición Chromium persistente con cookies y almacenamiento
 
 ## Twitch y Kick
 
-Vincula la plataforma desde PokeIdle dentro de la cuenta correspondiente. Si aparece **Signed out**, abre **Show stream**, inicia sesión y vuelve a Stream Farm.
+Vincula la plataforma desde PokeIdle dentro de la cuenta correspondiente. Si aparece **Signed out**, abre **Iniciar sesión**, inicia sesión y vuelve a Stream Farm.

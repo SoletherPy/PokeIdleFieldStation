@@ -5,6 +5,7 @@ function createPreviewClient() {
   const ids = ['main', 'farm-1', 'farm-2', 'farm-3'];
   const partners = ['Mossback', 'Cinderhorn', 'Brookbill', 'Cavern Snail'];
   const listeners = new Set();
+  const marketListeners = new Set();
   const shortcutListeners = new Set();
   const updateListeners = new Set();
   const defaults = {
@@ -36,6 +37,7 @@ function createPreviewClient() {
   };
   let config = structuredClone(defaults);
   let configRevision = 1;
+  let stateRevision = 0;
   let viewMode = 'dashboard';
   let activeSlot = 'main';
   let viewer = null;
@@ -44,6 +46,9 @@ function createPreviewClient() {
   const updateState = { status: 'idle', version: null, percent: null, error: null, manualOnly: true };
   const slots = Object.fromEntries(ids.map((id, i) => [id, {
     id, status: 'hibernated', muted: i !== 0, connected: false, pokemonListRevision: 0,
+    welcomeRevision: 0,
+    marketActivity: [],
+    chase: { status: 'waiting', slug: null, progress: 0, origin: null },
     autoCapture: { enabled: false, status: 'disabled', stats: { thrown: 0, captured: 0 } },
     automations: {
       autoCapture: false,
@@ -52,6 +57,134 @@ function createPreviewClient() {
       autoRestock: { refillPotions: false, refillPokeballs: false, refillRevives: false },
     },
   }]));
+  const marketFixtures = {
+    main: {
+      catalog: [[70000, 'Boss Token'], [70011, 'Key Fragment'], [70024, 'Shiny Stone Fragment']],
+      books: {
+        '70000:gold': [
+          { price: 12000, units: 5, held: 2 },
+          { price: 12500, units: 8, held: 0 },
+          { price: 13200, units: 12, held: 0 },
+        ],
+        '70000:gems': [
+          { price: 38, units: 4, held: 1 },
+          { price: 42, units: 6, held: 0 },
+          { price: 45, units: 10, held: 0 },
+        ],
+        '70011:gold': [
+          { price: 4500, units: 10, held: 0 },
+          { price: 4800, units: 15, held: 3 },
+        ],
+        '70011:gems': [
+          { price: 14, units: 3, held: 0 },
+          { price: 16, units: 9, held: 2 },
+        ],
+        '70024:gold': [],
+        '70024:gems': [{ price: 28, units: 2, held: 0 }],
+      },
+      history: {
+        '70000:gold': [12900, 12750, 12800, 12600, 12450, 12500, 12250, 12300, 12150, 12000],
+        '70000:gems': [43, 42, 44, 41, 40, 41, 39, 40, 39, 38],
+        '70011:gold': [4300, 4350, 4400, 4550, 4600, 4500, 4450, 4500],
+        '70011:gems': [16, 15, 15, 16, 15, 14, 15, 14],
+        '70024:gold': [],
+        '70024:gems': [31, 30, 29, 30, 29, 28],
+      },
+      avg7d: {
+        '70000:gold': { avg: 12480, units: 342 },
+        '70000:gems': { avg: 41, units: 128 },
+        '70011:gold': { avg: 4460, units: 615 },
+        '70011:gems': { avg: 15, units: 94 },
+        '70024:gold': null,
+        '70024:gems': { avg: 30, units: 41 },
+      },
+    },
+    'farm-1': {
+      catalog: [[70000, 'Boss Token'], [70011, 'Key Fragment']],
+      books: {
+        '70000:gold': [{ price: 11800, units: 3, held: 1 }, { price: 12400, units: 7, held: 0 }],
+        '70000:gems': [{ price: 36, units: 2, held: 0 }, { price: 41, units: 5, held: 1 }],
+        '70011:gold': [{ price: 4400, units: 6, held: 0 }],
+        '70011:gems': [{ price: 13, units: 4, held: 0 }],
+      },
+      history: {
+        '70000:gold': [12400, 12300, 12100, 12200, 12000, 11900, 11800],
+        '70000:gems': [40, 39, 38, 39, 37, 36],
+        '70011:gold': [4550, 4500, 4450, 4400],
+        '70011:gems': [15, 14, 14, 13],
+      },
+      avg7d: {
+        '70000:gold': { avg: 12150, units: 210 },
+        '70000:gems': { avg: 38, units: 86 },
+        '70011:gold': { avg: 4480, units: 310 },
+        '70011:gems': { avg: 14, units: 52 },
+      },
+    },
+    'farm-2': {
+      catalog: [[70000, 'Boss Token'], [70011, 'Key Fragment']],
+      books: {
+        '70000:gold': [{ price: 12100, units: 4, held: 0 }],
+        '70000:gems': [{ price: 39, units: 5, held: 2 }],
+        '70011:gold': [{ price: 4600, units: 8, held: 1 }],
+        '70011:gems': [{ price: 15, units: 6, held: 0 }],
+      },
+      history: {
+        '70000:gold': [12300, 12250, 12200, 12150, 12100],
+        '70000:gems': [41, 40, 40, 39],
+        '70011:gold': [4500, 4550, 4600],
+        '70011:gems': [16, 15, 15],
+      },
+      avg7d: {
+        '70000:gold': { avg: 12200, units: 180 },
+        '70000:gems': { avg: 40, units: 70 },
+        '70011:gold': { avg: 4550, units: 240 },
+        '70011:gems': { avg: 15, units: 44 },
+      },
+    },
+    'farm-3': {
+      catalog: [[70000, 'Boss Token'], [70011, 'Key Fragment']],
+      books: {
+        '70000:gold': [{ price: 12300, units: 6, held: 0 }],
+        '70000:gems': [{ price: 40, units: 3, held: 1 }],
+        '70011:gold': [{ price: 4700, units: 9, held: 0 }],
+        '70011:gems': [{ price: 17, units: 5, held: 0 }],
+      },
+      history: {
+        '70000:gold': [12100, 12150, 12200, 12250, 12300],
+        '70000:gems': [38, 39, 39, 40],
+        '70011:gold': [4600, 4650, 4700],
+        '70011:gems': [16, 16, 17],
+      },
+      avg7d: {
+        '70000:gold': { avg: 12210, units: 155 },
+        '70000:gems': { avg: 39, units: 62 },
+        '70011:gold': { avg: 4620, units: 195 },
+        '70011:gems': { avg: 16, units: 38 },
+      },
+    },
+  };
+  function buildMarketSummary(slotId) {
+    const fixture = marketFixtures[slotId];
+    if (!fixture) return {};
+    const summary = {};
+    for (const [itemId] of fixture.catalog) {
+      const gold = fixture.books[`${itemId}:gold`] || [];
+      const gems = fixture.books[`${itemId}:gems`] || [];
+      summary[itemId] = {
+        gold: gold.length ? gold[0].price : null,
+        gems: gems.length ? gems[0].price : null,
+      };
+    }
+    return summary;
+  }
+  // Only the offline preview exposes these controls. The desktop bridge never accepts fixtures.
+  const marketPreview = {
+    catalogReads: {},
+    setFixture(id, fixture) { marketFixtures[id] = fixture; },
+    publish(packet) {
+      for (const listener of marketListeners) listener(structuredClone(packet));
+    },
+  };
   const sampleRoutes = [
     { title: 'Heather Ridge', region: 'kanto', level: 18, partnerXpPerHour: 4100, coinsPerHour: 760, shiniesPerHour: 0.03, shardsPerHour: 0.2 },
     { title: 'Brook Pass', region: 'johto', level: 12, partnerXpPerHour: 3200, coinsPerHour: 930, shiniesPerHour: 0.05, shardsPerHour: 0.1 },
@@ -65,10 +198,10 @@ function createPreviewClient() {
     let streamsMB = 0;
     for (const account of Object.values(sf.accounts)) {
       for (const platformData of Object.values(account)) {
-        if (!platformData.streams.length && !(platformData.prefs?.enabled && platformData.mode === 'lite' && platformData.gameConnected && platformData.linked)) {
+        if (!platformData.streams.length) {
           continue;
         }
-        streamsMB += platformData.mode === 'lite' ? 24 : platformData.streams.length * 145;
+        streamsMB += 24;
       }
     }
     const slotsMB = Object.values(bySlot).reduce((sum, n) => sum + n, 0);
@@ -99,7 +232,6 @@ function createPreviewClient() {
       }];
     }))]));
     return {
-      hideChat: sf.hideChat,
       maxTotalStreams: sf.maxTotalStreams,
       openStreams: sf.openStreams,
       watching: sf.watching,
@@ -117,6 +249,7 @@ function createPreviewClient() {
       version: 'preview',
       dataDirectory: '—',
       platform: 'preview',
+      stateRevision: ++stateRevision,
       configRevision,
       viewMode,
       activeSlot,
@@ -130,8 +263,7 @@ function createPreviewClient() {
       streamFarm: streamMode === 'full' ? sf : null,
     });
   }
-  function emit() {
-    const next = state();
+  function emit(next = state()) {
     for (const listener of listeners) listener(next);
     return next;
   }
@@ -141,8 +273,11 @@ function createPreviewClient() {
     const name = partners[ids.indexOf(id)];
     Object.assign(slot, {
       status: running ? 'running' : 'hibernated', connected: running, url: config.gameUrl,
+      welcomeRevision: slot.welcomeRevision + 1,
       trainerLevel: running ? 24 : null, trainerXp: 700, trainerXpToNextLevel: 1800,
       currentZone: running ? 'Heather Ridge' : '', pokemonListRevision: slot.pokemonListRevision + 1,
+      automationActivity: running
+        ? { capture: 'ready', xp: 'onRoute', route: 'Heather Ridge', restock: 'ready', pass: 'claimed' } : null,
       activePokemon: running ? { id: 1, name, level: 18, xp: 250, xpToNextLevel: 560 } : null,
       sessionSummary: running ? {
         elapsedMs: 720000, trainerXp: 340, pokemonXp: 820, netProfit: 123, gold: 152, spent: 29,
@@ -157,36 +292,35 @@ function createPreviewClient() {
     bonuses: ['xp', 'captura', 'shiny'], redeemMode: 'keep-active',
     topUpMinutes: 10, maxStackHours: 6, reservePoints: 0, saveForPriority: true, preferredChannels: [], maxStreams: 0,
   });
-  const streamFarm = { hideChat: true, maxTotalStreams: 12, prefs: Object.fromEntries(ids.map(id => [id, { twitch: streamPrefs(), kick: streamPrefs() }])) };
+  const streamFarm = { maxTotalStreams: 12, prefs: Object.fromEntries(ids.map(id => [id, { twitch: streamPrefs(), kick: streamPrefs() }])) };
   streamFarm.prefs.main.twitch.enabled = true;
   function streamFarmState() {
     const now = Date.now();
     const rewards = [{ type: 'xp', cost: 1000 }, { type: 'captura', cost: 1500 }, { type: 'shiny', cost: 3000 }];
     const accounts = Object.fromEntries(ids.map(id => [id, Object.fromEntries(['twitch', 'kick'].map(platform => {
       const prefs = streamFarm.prefs[id][platform];
-      const activeMode = prefs.mode === 'lite' ? 'lite' : 'browser';
       const linked = id === 'main' || (id === 'farm-1' && platform === 'kick');
       const watching = prefs.enabled && linked && slots[id].connected;
       const manualCap = prefs.maxStreams > 0 ? prefs.maxStreams : Infinity;
-      const liteCap = activeMode === 'lite' && prefs.concurrencyCap > 0 ? prefs.concurrencyCap : Infinity;
+      const liteCap = prefs.concurrencyCap > 0 ? prefs.concurrencyCap : Infinity;
       const streamCap = Math.min(manualCap, liteCap);
       const fixtureStreams = [{
         id: 1, login: 'meadowcast', name: 'MeadowCast', status: 'watching', playing: true,
-        mode: activeMode, quality: activeMode === 'lite' ? null : { width: 284, height: 160 },
-        ptsPerHour: 180, counted: true, heartbeats: activeMode === 'lite' ? 64 : 0,
+        mode: 'lite',
+        ptsPerHour: 180, counted: true, heartbeats: 64,
         loggedIn: true, balance: 2140, earned: 380, chests: 3, watchingSince: now - 64 * 60_000,
         affordable: { xp: 2, captura: 1, shiny: 0 },
       }, {
         id: 2, login: 'tidepooltv', name: 'TidepoolTV', status: 'watching', playing: true,
-        mode: activeMode, quality: activeMode === 'lite' ? null : { width: 284, height: 160 },
-        ptsPerHour: 120, counted: true, heartbeats: activeMode === 'lite' ? 38 : 0,
+        mode: 'lite',
+        ptsPerHour: 120, counted: true, heartbeats: 38,
         loggedIn: true, balance: 640, earned: 220, chests: 2, watchingSince: now - 38 * 60_000,
         affordable: { xp: 0, captura: 0, shiny: 0 },
       }];
       const streams = watching ? fixtureStreams.slice(0, streamCap) : [];
       const watchedLogins = new Set(streams.map(s => s.login));
       return [platform, {
-        prefs, mode: activeMode, fallbackReason: null, brokerBusy: false,
+        prefs, mode: 'lite', pauseReason: null, brokerBusy: false,
         status: !prefs.enabled ? 'disabled' : !slots[id].connected ? 'waiting-game' : linked ? 'watching' : 'not-linked',
         gameConnected: slots[id].connected, available: true, linked, login: linked ? `${partners[ids.indexOf(id)].toLowerCase()}_tv` : null,
         pct: 25, minutes: 60, rewards, bonusUntil: { xp: watching ? now + 42 * 60_000 : 0, captura: 0, shiny: 0 },
@@ -195,17 +329,37 @@ function createPreviewClient() {
           { login: 'tidepooltv', name: 'TidepoolTV', viewers: 133, watched: watchedLogins.has('tidepooltv') },
           { login: 'emberfield', name: 'Emberfield', viewers: 58, watched: false },
         ] : [],
-        channelCount: 6, limited: watching && streams.length < 3, wanted: watching ? 3 : 0,
+        channelCount: 6, limited: false, wanted: streams.length,
         streams,
         pending: null, busy: false, blockedUntil: null, lastFailure: null, redemptions: [],
         totals: { earned: watching ? 380 : 0, chests: watching ? 3 : 0, redemptions: watching ? 1 : 0, watchMs: watching ? 64 * 60_000 : 0 },
         knownBalances: [],
       }];
     }))]));
+    // Share the global limit in rounds, as the desktop watcher planner does.
+    const active = Object.values(accounts).flatMap(account => Object.values(account)).filter(entry => entry.wanted);
+    if (streamFarm.maxTotalStreams > 0) {
+      let remaining = streamFarm.maxTotalStreams;
+      const allocations = new Map(active.map(entry => [entry, 0]));
+      for (let round = 0; remaining && active.some(entry => entry.wanted > round); round++) {
+        for (const entry of active) {
+          if (remaining && entry.wanted > round) {
+            allocations.set(entry, round + 1);
+            remaining--;
+          }
+        }
+      }
+      for (const [entry, count] of allocations) {
+        entry.streams.length = count;
+        entry.limited = count < entry.wanted;
+        if (!count) entry.status = 'limited';
+        for (const channel of entry.liveChannels) channel.watched = entry.streams.some(s => s.login === channel.login);
+      }
+    }
     const watching = Object.values(accounts).reduce((sum, a) => sum + a.twitch.streams.length + a.kick.streams.length, 0);
     const enabledCount = Object.values(streamFarm.prefs).reduce((sum, p) => sum + (p.twitch.enabled ? 1 : 0) + (p.kick.enabled ? 1 : 0), 0);
     return {
-      hideChat: streamFarm.hideChat, maxTotalStreams: streamFarm.maxTotalStreams, openStreams: watching, watching, enabledCount, viewer: viewer ? { ...viewer } : null, accounts,
+      maxTotalStreams: streamFarm.maxTotalStreams, openStreams: watching, watching, enabledCount, viewer: viewer ? { ...viewer } : null, accounts,
       log: watching ? [
         { at: now - 5 * 60_000, slotId: 'main', platform: 'twitch', level: 'info', code: 'chest', params: { channel: 'MeadowCast' } },
         { at: now - 40 * 60_000, slotId: 'main', platform: 'twitch', level: 'info', code: 'redeemed', params: { type: 'xp', channel: 'MeadowCast', cost: 1000 } },
@@ -225,6 +379,7 @@ function createPreviewClient() {
       return { names, bundles: Object.fromEntries(entries) };
     },
     getState: async () => state(),
+    replayState: emit,
     onStateChanged(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     async setViewMode(mode) {
       viewMode = mode;
@@ -240,7 +395,10 @@ function createPreviewClient() {
     setViewportBounds: async () => {}, setOverlayOpen: async () => {},
     async slotAction(id, action) {
       if (action === 'start' || action === 'reload') setRunning(id, true);
-      if (action === 'hibernate') setRunning(id, false);
+      if (action === 'hibernate') {
+        setRunning(id, false);
+        if (viewer?.slotId === id) return this.closeStreamViewer();
+      }
       if (action === 'toggle-mute') slots[id].muted = !slots[id].muted;
       return emit();
     },
@@ -272,9 +430,103 @@ function createPreviewClient() {
       return emit();
     },
     async resetConfig() {
+      const savedAutomation = config.gameAutomation ? structuredClone(config.gameAutomation) : undefined;
       config = structuredClone(defaults);
+      if (savedAutomation) config.gameAutomation = savedAutomation;
       configRevision += 1;
       return emit();
+    },
+    marketPreview,
+    onMarketChanged(fn) {
+      marketListeners.add(fn);
+      return () => marketListeners.delete(fn);
+    },
+    getMarketItems: async (id, welcomeRevision) => {
+      if (!ids.includes(id) || !slots[id]?.connected ||
+          (welcomeRevision != null && welcomeRevision !== slots[id].welcomeRevision)) return [];
+      marketPreview.catalogReads[id] = (marketPreview.catalogReads[id] || 0) + 1;
+      if (marketPreview.holdCatalog) await marketPreview.holdCatalog;
+      return (marketFixtures[id]?.catalog || []).map(entry => [...entry]);
+    },
+    watchMarket: async (id, itemId, currency, force = false, previousRevision, welcomeRevision) => {
+      if (viewMode !== 'market' || !ids.includes(id)) return null;
+      const slot = slots[id];
+      if (welcomeRevision != null && welcomeRevision !== slot.welcomeRevision) return null;
+      const fixture = marketFixtures[id];
+      const hasItem = Boolean(slot?.connected && fixture?.catalog.some(([entryId]) => entryId === itemId));
+      const validCurrency = currency === 'gold' || currency === 'gems';
+      if (!hasItem || !validCurrency) return null;
+      const pairKey = `${itemId}:${currency}`;
+      const now = fixture.updatedAt ?? Date.now();
+      const summaryRevision = fixture.summaryRevision ?? 1;
+      const rawPrices = fixture.history?.[pairKey] || [];
+      const book = {
+        itemId, currency, summaryRevision, summaryAt: now, updatedAt: now,
+        levels: fixture.books[pairKey] || [],
+        history: rawPrices.map((price, idx) => ({ at: now - (rawPrices.length - 1 - idx) * 60_000, price })),
+        avg7d: fixture.avg7d?.[pairKey] ?? null,
+        readFailed: false, paused: false,
+      };
+      if (previousRevision !== summaryRevision) book.summary = buildMarketSummary(id);
+      const packet = { slotId: id, welcomeRevision: slot.welcomeRevision, book };
+      marketPreview.lastWatch = { packet, force };
+      if (marketPreview.holdResponse) await marketPreview.holdResponse;
+      return structuredClone(packet);
+    },
+    setGameAutomation: async (id, kind, options) => {
+      config.gameAutomation ??= {};
+      config.gameAutomation[id] ??= {};
+      if (kind === 'market') {
+        const current = config.gameAutomation[id].market ?? { enabled: false, rules: [] };
+        if (options?.stop) options = { ...current, enabled: false };
+        else if (options?.expected && (options.welcomeRevision !== slots[id].welcomeRevision ||
+            options.connected !== slots[id].connected || JSON.stringify(options.expected) !== JSON.stringify(current))) {
+          return { ...state(), marketConflict: true };
+        }
+        const rules = (Array.isArray(options?.rules) ? options.rules : []).map(rule => {
+          const qty = Number.isSafeInteger(rule?.qty) && rule.qty > 0 ? rule.qty : 1;
+          const bought = Number.isSafeInteger(rule?.bought) && rule.bought >= 0 ? Math.min(rule.bought, qty) : 0;
+          return {
+            itemId: rule.itemId,
+            currency: rule.currency,
+            maxPrice: rule.maxPrice,
+            qty,
+            bought,
+            enabled: rule.enabled === true && bought < qty,
+          };
+        });
+        config.gameAutomation[id].market = {
+          enabled: options?.enabled === true && rules.some(rule => rule.enabled),
+          rules,
+        };
+      } else if (kind === 'chase') {
+        const current = config.gameAutomation[id].chase ?? {
+          enabled: false, target: 1, catchFirst: 'kills', smartMode: false,
+        };
+        if (options?.stop) options = { ...current, enabled: false };
+        else if (options?.expected && (options.welcomeRevision !== slots[id].welcomeRevision ||
+            options.connected !== slots[id].connected || JSON.stringify(options.expected) !== JSON.stringify(current))) {
+          return { ...state(), chaseConflict: true };
+        }
+        const enabled = options?.enabled === true;
+        const target = Number.isSafeInteger(options?.target) && options.target > 0 ? options.target : 1;
+        const catchFirst = ['kills', 'xp', 'gold'].includes(options?.catchFirst) ? options.catchFirst : 'kills';
+        const smartMode = options?.smartMode === true;
+        config.gameAutomation[id].chase = { enabled, target, catchFirst, smartMode };
+        const connected = Boolean(slots[id]?.connected);
+        slots[id].chase = enabled
+          ? {
+            status: connected ? 'hunting' : 'waiting', slug: connected ? 'heather-ridge' : null,
+            progress: 0, weeklyCount: connected ? 211 : null, origin: connected ? 'heather-ridge' : null,
+            boosts: connected && smartMode ? 'shiny' : null, effectiveFirst: smartMode ? 'kills' : catchFirst,
+            tier: connected && smartMode ? 20 : null,
+          }
+          : { status: 'waiting', slug: null, progress: 0, origin: null };
+      }
+      configRevision += 1;
+      const saved = emit();
+      if (kind === 'market' && marketPreview.holdSaveReply) await marketPreview.holdSaveReply;
+      return saved;
     },
     setAutoCapture: async (id, enabled) => {
       const next = Boolean(enabled);
@@ -337,8 +589,8 @@ function createPreviewClient() {
         }
         for (const platform of ['twitch', 'kick']) {
           const entry = sf.accounts[id][platform];
-          if (entry.streams.length || (entry.prefs?.enabled && entry.mode === 'lite' && entry.gameConnected && entry.linked)) {
-            const mem = entry.mode === 'lite' ? 24 : entry.streams.length * 145;
+          if (entry.streams.length) {
+            const mem = 24;
             processes.push({
               pid: 4200 + i * 2 + (platform === 'kick' ? 1 : 0),
               type: 'Worker',
@@ -347,8 +599,8 @@ function createPreviewClient() {
               platform,
               mode: entry.mode,
               memoryMB: mem,
-              cpuPct: entry.mode === 'lite' ? 0.3 : 2.1,
-              cpuPercent: entry.mode === 'lite' ? 0.3 : 2.1,
+              cpuPct: 0.3,
+              cpuPercent: 0.3,
             });
           }
         }
@@ -445,12 +697,11 @@ function createPreviewClient() {
       return () => updateListeners.delete(fn);
     },
     async setStreamFarmOptions(id, platform, options) {
-      Object.assign(streamFarm.prefs[id][platform], options);
+      Object.assign(streamFarm.prefs[id][platform], options, { mode: 'lite' });
       emit();
       return { status: 'ok', options: streamFarm.prefs[id][platform] };
     },
     async setStreamFarmGlobal(options) {
-      if (typeof options?.hideChat === 'boolean') streamFarm.hideChat = options.hideChat;
       if (options?.maxTotalStreams !== undefined) streamFarm.maxTotalStreams = Number(options.maxTotalStreams);
       emit();
       return { status: 'ok' };

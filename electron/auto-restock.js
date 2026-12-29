@@ -257,14 +257,18 @@ function planAutoRestock({
   }
 
   const orders = [];
+  const orderCosts = [];
   if (potion && potionQty > 0 && potionFunded) {
     orders.push({ t: 'shop.buy', kind: 'item', id: potion.id, qty: potionQty });
+    orderCosts.push(potionCost);
   }
   if (ball && ballQty > 0) {
     orders.push({ t: 'shop.buy', kind: 'ball', id: ball.id, qty: ballQty });
+    orderCosts.push(ball.price * ballQty);
   }
   if (revive && reviveQty > 0) {
     orders.push({ t: 'shop.buy', kind: 'item', id: revive.id, qty: reviveQty });
+    orderCosts.push(revive.price * reviveQty);
   }
 
   const automationPacket = buildAutomationPacket(player, {
@@ -299,6 +303,7 @@ function planAutoRestock({
     reservedPotionGold: potionFunded ? potionCost : funds,
     remainingGold,
     orders,
+    orderCosts,
     automationPacket,
   };
 }

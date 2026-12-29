@@ -11,7 +11,7 @@ const DEFAULT_TRIM_DELAY_MS = 20_000;
 const DEFAULT_STAGGER_DELAY_MS = 2_500;
 
 async function runHiddenTrimActions(runtime, { cdpPressure = true, logger = console } = {}) {
-  if (!runtime || runtime.attached) return false;
+  if (!runtime || runtime.attached || runtime.status === 'crashed' || runtime.status === 'failed') return false;
   const wc = runtime.view?.webContents;
   if (!wc || wc.isDestroyed?.()) return false;
 
@@ -66,6 +66,7 @@ function cancelHiddenTrim(runtime, { clearTimeoutFn = clearTimeout } = {}) {
 
 function scheduleHiddenTrim(runtime, options = {}) {
   if (!runtime?.view || runtime.view.webContents?.isDestroyed?.()) return false;
+  if (runtime.status === 'crashed' || runtime.status === 'failed') return false;
   const setTimeoutFn = options.setTimeoutFn || setTimeout;
   const clearTimeoutFn = options.clearTimeoutFn || clearTimeout;
 
@@ -197,8 +198,13 @@ function computeSlotExtraSpawns(runtime, deps = {}) {
     const effects = resolveActiveBountyEffects(runtime.player);
     if (effects.length > 0) {
       let extras = 0;
+      const countedSpawns = new Set();
       for (const entry of zone.spawns) {
-        extras += bountyExtraSpawnCount(effects, Number(entry?.pokeId));
+        const id = Number(entry?.pokeId);
+        const weight = Number(entry?.weight ?? entry?.points ?? entry?.pontos ?? 1);
+        if (!(weight > 0) || countedSpawns.has(id)) continue;
+        countedSpawns.add(id);
+        extras += bountyExtraSpawnCount(effects, id);
       }
       value = Math.min(5, extras);
     }

@@ -8,7 +8,9 @@ Há quatro temas: Field Lookout, Midnight OLED, Pine High Contrast e Amber Dusk.
 
 ## Bandeja e notificações
 
-Você pode minimizar para a bandeja, continuar executando em segundo plano ao fechar e configurar notificações na área de trabalho por categoria: falhas em slots, pop-ups ou desafios de segurança não recuperáveis que bloqueiam o Farm de Lives (banners de cookies, avisos de conteúdo adulto e modais de boas-vindas são dispensados automaticamente, enquanto bloqueios de segurança enviam alerta e aplicam espera exponencial entre tentativas), desconexão nas lives, saldo baixo para reposição, atualizações prontas e capturas Shiny.
+Você pode minimizar o aplicativo para a bandeja ou mantê-lo em execução ao fechar a janela. Ative as notificações na área de trabalho e escolha as categorias. Há avisos de falhas repetidas, bloqueios da plataforma, desconexões, saldo baixo para reposição, atualizações prontas e capturas Shiny.
+
+Os avisos usam o idioma escolhido no Field Station. Se a recuperação automática for pausada, o aviso leva você até **Recarregar Sessão** na conta afetada. Um aviso de reposição seleciona a conta em **Automação**. Em **Farm de Lives**, o aviso leva você à conta e à plataforma que precisam de atenção. Se houver uma solicitação de verificação, conclua essa etapa ali.
 
 ## Atualizações
 

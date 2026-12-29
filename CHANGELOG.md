@@ -4,6 +4,32 @@ All notable changes to PokeIdle Field Station are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
+### Added
+
+- **Market** lets you search Gold and Gems pairs, compare prices and ASK depth, and set optional per-account purchase rules with quantity limits.
+- **Pokédex Chase** uses Route Scout to find species missing from Weekly Top Catch and returns to the starting route. Chase and Market autobuy start disabled.
+
+### Changed
+
+- **Stream Farm** automatically migrates Browser and Lite settings to one Lite worker per active account and platform. Existing sessions, point histories, limits, reserves and bonus priorities carry over. The mode selector and global chat switch have been removed.
+- If a watcher pauses, open its viewer, sign in or complete the requested verification, then choose **Retry**. Pending redemptions and cooldowns remain in effect. Check for confirmation before spending points again.
+- The Dashboard shows four account summaries and resource usage together. Grid, Route Scout, Automation, Settings and Resource Monitor have updated layouts, keyboard navigation and guides in four languages.
+
+### Fixed
+
+- Trainer and Pokémon XP bars now show progress within the current level. Reconnecting a session no longer counts late messages from the old connection.
+- Packaged builds include the Weekly Top Catch module so Route Scout can calculate rankings in its background worker.
+- Rapid Grid changes reuse panes. Opening the command palette or Resource Monitor preserves the selected games' power settings and the four-pane backdrop. Windows notifications restore the affected account and screen.
+- Compact point labels no longer inflate earnings. Capture, restock and market actions recheck current goals, pending requests and inventory.
+
+### Performance and limitations
+
+- In five Windows runs with four live sessions, the median 95th-percentile time for rapid Grid changes was 14.6 ms. These timings include saving preferences and updating layout, and exclude display presentation. Results depend on game load and hardware.
+- Under heavy load, the palette can use a uniform backdrop if a pane misses the 150 ms capture deadline. GPU memory can rise on the first Dashboard restore. Use Resource Monitor to check usage and hibernate idle sessions to release their renderers.
+- macOS packages remain unsigned and require manual updates. Windows and Linux AppImage installations use the in-app updater.
+
 ## [0.4.6] - 2026-12-22
 
 ### Fixed

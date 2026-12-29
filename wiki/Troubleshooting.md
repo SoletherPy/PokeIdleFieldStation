@@ -29,7 +29,7 @@ Account views reconnect with limited automatic retries and backoff. Excessive cr
 - Sign in separately in each account tab.
 - Do not copy browser storage between partitions.
 - If a Chromium partition was cleared, logins stored there are lost.
-- For Twitch/Kick, open **Stream Farm → Show stream** and sign in inside that account's stream player.
+- For Twitch or Kick, choose **Sign in** on the affected platform in Stream Farm.
 
 ## Windows SmartScreen warning
 
@@ -65,23 +65,20 @@ Check Node.js 22+ and network access to npm. Remove a partial `node_modules` ins
 2. Hibernate unused farm slots.
 3. Enable the hidden-slot trim pipeline.
 4. Open Resource Monitor and run **Trim RAM now**.
-5. Switch Stream Farm platforms from Browser to Lite.
-6. Lower the Stream Farm channel limit and Lite concurrent-channel cap.
-7. Enable RAM Guard or, as a final opt-in fallback, the watchdog.
+5. Lower the Stream Farm channel limit and Lite concurrent-channel cap.
+6. Enable RAM Guard or, as a final opt-in fallback, the watchdog.
 
-Browser mode can use hundreds of MB per stream.
+## Stream Farm reports Signed out
 
-## Stream player reports Signed out
+Choose **Sign in** on the affected platform, complete sign-in and return to Stream Farm. **Check account** opens the same account viewer for a routine check.
 
-Use **Show stream** to open the stream page in the account session, sign in, complete account-consent prompts, and go back to Stream Farm.
+## Stream Farm reports Not live
 
-## Stream player reports Not live
-
-Not live means the channel page or HLS status did not confirm live playback. Field Station rests offline channels briefly and tries a replacement instead of counting VOD/pre-roll playback as watching.
+The platform no longer reports a live channel. Field Station briefly sets that channel aside and looks for another live partner.
 
 ## Twitch or Kick asks for security verification
 
-Complete only the official platform challenge in the account browser. Do not copy cookies or credentials into logs. Lite mode may automatically fall back to Browser mode when a challenge or anti-bot response is detected.
+Complete the official prompt through **Sign in**. Keep cookies and credentials out of logs. Only the affected watcher resumes when you return. For repeated worker crashes or 25 minutes with no points, check the activity log and select **Retry**.
 
 ## Updates fail
 

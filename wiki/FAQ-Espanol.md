@@ -10,6 +10,6 @@
 
 **¿Qué perfil usar?** Balanced es el predeterminado. Ultra Eco ahorra más memoria.
 
-**¿Qué modo de Stream Farm usar?** Lite usa menos memoria. Browser sirve para inicio manual.
+**¿Cómo entro en Twitch o Kick?** Usa **Iniciar sesión** en la plataforma de tu cuenta y vuelve a Stream Farm.
 
 **¿macOS actualiza automáticamente?** No; usa DMG o ZIP manual.

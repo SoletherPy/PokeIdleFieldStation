@@ -1,4 +1,4 @@
-/* Field Station Design System Tokens (0.4.0) */
+/* Field Station design tokens */
 :root,
 :root[data-theme="lookout"] {
   color-scheme: dark;
@@ -38,6 +38,23 @@
   --ok: #afdc8c;
   --warn: #f1c582;
   --danger: #f3998c;
+  --focus-ring: 2px solid var(--leaf);
+  --card-radius: 13px;
+  --control-radius: 8px;
+  --compact-radius: 5px;
+  --control-gap: 8px;
+  --label-size: .87rem;
+  --focus-gap: 3px;
+  --pressed-bg: color-mix(in srgb, var(--raised), var(--leaf) 20%);
+  --primary-pressed-bg: color-mix(in srgb, var(--leaf), var(--primary-text) 12%);
+  --disabled-bg: var(--inset);
+  --disabled-text: var(--muted);
+  --busy-bg: var(--highlight);
+  --busy-text: var(--leaf-bright);
+  --chart-line: var(--leaf);
+  --chart-average: var(--blue);
+  --chart-limit: var(--gold);
+  --ram-shell: #c4aedc;
 
   /* Component Semantic Tokens */
   --nav-active-bg: #293e33;
@@ -76,7 +93,7 @@
   --hero-scrim-2: #1b2a30ed;
   --hero-scrim-3: #223139b8;
   --hero-scrim-4: #25353d35;
-  --scrollbar-thumb: #465951;
+  --scrollbar-thumb: #718980;
 
   /* Motion */
   --dur-fast: 110ms;
@@ -84,6 +101,20 @@
   --dur-slow: 260ms;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-spring: cubic-bezier(0.34, 1.35, 0.64, 1);
+}
+
+/* Preserve account identity independently of theme and session health. */
+[data-card-slot="main"], [data-account-id="main"] {
+  --accent: #bdda99; --tint: #344732; --rim: #516a44; --sprite: url("../assets/main.png");
+}
+[data-card-slot="farm-1"], [data-account-id="farm-1"] {
+  --accent: #e9b58e; --tint: #493a34; --rim: #6a5143; --sprite: url("../assets/farm-1.png");
+}
+[data-card-slot="farm-2"], [data-account-id="farm-2"] {
+  --accent: #9bcfd7; --tint: #2b4049; --rim: #425c65; --sprite: url("../assets/farm-2.png");
+}
+[data-card-slot="farm-3"], [data-account-id="farm-3"] {
+  --accent: #c4aedc; --tint: #3d374a; --rim: #5d516d; --sprite: url("../assets/farm-3.png");
 }
 
 :root[data-theme="midnight"] {
@@ -153,7 +184,7 @@
   --hero-scrim-2: #0d131aed;
   --hero-scrim-3: #121b24b8;
   --hero-scrim-4: #16212c35;
-  --scrollbar-thumb: #314152;
+  --scrollbar-thumb: #637c90;
 }
 
 :root[data-theme="pine-contrast"] {
@@ -223,7 +254,7 @@
   --hero-scrim-2: #0d1b14ed;
   --hero-scrim-3: #14271db8;
   --hero-scrim-4: #18302435;
-  --scrollbar-thumb: #557862;
+  --scrollbar-thumb: #789c84;
 }
 
 :root[data-theme="amber-dusk"] {
@@ -293,5 +324,5 @@
   --hero-scrim-2: #221719ed;
   --hero-scrim-3: #2c1d20b8;
   --hero-scrim-4: #36232635;
-  --scrollbar-thumb: #634b4a;
+  --scrollbar-thumb: #997c76;
 }

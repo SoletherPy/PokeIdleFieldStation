@@ -162,13 +162,26 @@ function bgraToRgba(bitmapBuffer) {
 async function capturePageWithTimeout(wc, timeoutMs) {
   let timer = null;
   try {
-    const capturePromise = Promise.resolve(wc.capturePage());
     const timeoutPromise = new Promise((_, reject) => {
       // Keep the timer ref'd until cleared in finally so Node's event loop does not exit
       // before an awaited capturePage() timeout can fire (Node 22 node:test).
       timer = setTimeout(() => reject(new Error('capturePage timeout')), timeoutMs);
     });
-    return await Promise.race([capturePromise, timeoutPromise]);
+    // A just-resized WebContentsView may still be waiting for its compositor.
+    // Retry empty frames within the original deadline, without recapturing ready views.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (wc.isDestroyed?.()) return null;
+      const capture = Promise.resolve(wc.capturePage()).catch(error => {
+        // Chromium can reject instead of returning an empty NativeImage during resize.
+        if (error?.message === 'UnknownVizError' ||
+            error?.message === 'Current display surface not available for capture') return null;
+        throw error;
+      });
+      const image = await Promise.race([capture, timeoutPromise]);
+      if (image && !image.isEmpty?.()) return image;
+      if (attempt < 2) await Promise.race([new Promise(resolve => setTimeout(resolve, 16)), timeoutPromise]);
+    }
+    return null;
   } catch {
     return null;
   } finally {
@@ -225,9 +238,10 @@ async function captureStageFrame(
       : { width, height };
     if (!rawSize || rawSize.width <= 0 || rawSize.height <= 0) return null;
 
-    const targetWidth = Math.max(1, Math.min(Math.round(rawSize.width), safeMaxWidth));
-    const resized = typeof image.resize === 'function'
-      ? image.resize({ width: targetWidth })
+    // The overlay backing store uses CSS pixels even on high-DPI displays.
+    const targetWidth = Math.max(1, Math.min(Math.round(rawSize.width), width, safeMaxWidth));
+    const resized = targetWidth < rawSize.width && typeof image.resize === 'function'
+      ? image.resize({ width: targetWidth, quality: 'good' })
       : image;
     if (!resized) return null;
 
@@ -259,13 +273,14 @@ async function captureStageFrame(
     };
   }));
 
-  const slots = capturedSlots.filter(Boolean);
-  if (slots.length === 0) return null;
+  // An incomplete snapshot would leave a hole over an active game. Use the
+  // shell's existing uniform backdrop if a pane missed the shared deadline.
+  if (capturedSlots.some(slot => !slot)) return null;
 
   return {
     width: stageWidth,
     height: stageHeight,
-    slots,
+    slots: capturedSlots,
   };
 }
 

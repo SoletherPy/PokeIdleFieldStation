@@ -51,18 +51,18 @@
     return `${idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
   }
 
+  const reading = n => Number.isFinite(n) ? Math.max(0, n) : null;
+
   function readSlotStorage(entry, cacheEntry) {
     if (entry && typeof entry === 'object') {
       return {
-        totalBytes: Math.max(0, Number(entry.totalBytes) || 0),
-        cacheBytes: entry.cacheBytes != null
-          ? Math.max(0, Number(entry.cacheBytes) || 0)
-          : (cacheEntry != null ? Math.max(0, Number(cacheEntry) || 0) : null),
+        totalBytes: reading(entry.totalBytes),
+        cacheBytes: reading(entry.cacheBytes ?? cacheEntry),
       };
     }
     return {
-      totalBytes: Math.max(0, Number(entry) || 0),
-      cacheBytes: cacheEntry != null ? Math.max(0, Number(cacheEntry) || 0) : null,
+      totalBytes: reading(entry),
+      cacheBytes: reading(cacheEntry),
     };
   }
 
@@ -94,6 +94,9 @@
       streamsBody: options.streamsBodyEl || query('rm-streams-body'),
       storageTotal: options.storageTotalEl || query('rm-storage-total'),
       storageBody: options.storageBodyEl || query('rm-storage-body'),
+      feedback: query('rm-feedback'),
+      diagnosticsError: query('rm-diagnostics-error'),
+      storageError: query('rm-storage-error'),
       trimBtn: options.trimBtn || query('rm-trim-btn'),
       clearCachesBtn: options.clearCachesBtn || query('rm-clear-caches-btn'),
       refreshBtn: options.refreshBtn || query('rm-refresh-btn'),
@@ -141,7 +144,10 @@
 
     let lastDiagnostics = null;
     let lastStorage = null;
-    let refreshSeq = 0;
+    let dialogRevision = 0;
+    let openingRevision = null;
+    let diagnosticsRequest = 0;
+    let storageRequest = 0;
     let pollTimer = 0;
     let trimming = false;
     let clearing = false;
@@ -150,43 +156,43 @@
       return Boolean(dialogEl && (dialogEl.open || dialogEl.hasAttribute?.('open')));
     }
 
+    function reportAction(message, error) {
+      if (!isOpen() || !els.feedback) return onToast(message, error);
+      // A regular shell toast is behind the modal backdrop.
+      els.feedback.textContent = message;
+      els.feedback.classList.toggle('error', error);
+      els.feedback.hidden = false;
+    }
+
+    const countText = n => Number.isFinite(n) ? fmtInt(n) : '—';
+    const memoryText = n => Number.isFinite(n) ? `${fmtInt(n)} MB` : '—';
+    const sum = values => values.length && values.every(Number.isFinite)
+      ? values.reduce((total, n) => total + n, 0) : null;
+
     function computeBreakdown(diag) {
-      const mem = diag?.memory || {};
-      const bySlot = mem.bySlot || {};
-      const slotsMB = Number.isFinite(Number(mem.slotsMB))
-        ? Math.max(0, Number(mem.slotsMB))
-        : Object.values(bySlot).reduce((sum, val) => sum + Math.max(0, Number(val) || 0), 0);
-      const streamsMB = Math.max(0, Number(mem.streamsMB) || 0);
-      const totalMB = Math.max(0, Number(mem.totalMB) || 0);
+      const mem = diag?.memory || diag;
+      const slotsMB = mem.slotsMB === undefined ? sum(Object.values(mem.bySlot || {})) : reading(mem.slotsMB);
+      const streamsMB = reading(mem.streamsMB);
+      const totalMB = reading(mem.totalMB);
       const processes = Array.isArray(diag?.processes) ? diag.processes : [];
 
-      const sumMatching = (re) => processes.reduce((sum, proc) => {
-        const tag = `${proc?.role || ''} ${proc?.type || ''}`;
-        if (!re.test(tag)) return sum;
-        const mb = Number(proc.memoryMB ?? proc.workingSetMB ?? 0);
-        return sum + (Number.isFinite(mb) && mb > 0 ? mb : 0);
-      }, 0);
-
-      const gpuMB = Number.isFinite(Number(mem.gpuMB))
-        ? Math.max(0, Number(mem.gpuMB))
-        : Math.round(sumMatching(/\bgpu\b/i));
-
-      const shellMB = Number.isFinite(Number(mem.shellMB))
-        ? Math.max(0, Number(mem.shellMB))
-        : (processes.length > 0 ? Math.round(sumMatching(/\b(browser|shell|main)\b/i)) : 0);
-
-      const otherMB = Number.isFinite(Number(mem.otherMB))
-        ? Math.max(0, Number(mem.otherMB))
-        : Math.max(0, totalMB - slotsMB - streamsMB - gpuMB - shellMB);
+      const sumMatching = re => sum(processes
+        .filter(p => re.test(`${p.role || ''} ${p.type || ''}`))
+        .map(p => p.memoryMB ?? p.workingSetMB));
+      const gpuMB = mem.gpuMB === undefined ? sumMatching(/\bgpu\b/i) : reading(mem.gpuMB);
+      const shellMB = mem.shellMB === undefined ? sumMatching(/\b(browser|shell|main)\b/i) : reading(mem.shellMB);
+      const subtotal = sum([slotsMB, streamsMB, gpuMB, shellMB]);
+      const otherMB = mem.otherMB === undefined && totalMB != null && subtotal != null
+        ? Math.max(0, totalMB - subtotal) : reading(mem.otherMB);
 
       return { totalMB, slotsMB, streamsMB, gpuMB, shellMB, otherMB };
     }
 
     function renderRamOverview(diag) {
-      const mem = diag?.memory || {};
+      const mem = diag?.memory || diag;
       const breakdown = computeBreakdown(diag);
       if (els.totalRam) {
-        const text = `${fmtInt(breakdown.totalMB)} MB`;
+        const text = memoryText(breakdown.totalMB);
         if (els.totalRam.textContent !== text) els.totalRam.textContent = text;
       }
 
@@ -198,23 +204,24 @@
         { key: 'other', value: breakdown.otherMB, label: tr(translate, 'diagnostics.segOther', 'Other') },
       ].map((seg) => ({
         ...seg,
-        title: `${seg.label}: ${fmtInt(seg.value)} MB`,
+        title: `${seg.label}: ${memoryText(seg.value)}`,
       }));
 
       if (els.ramBar && typeof sparklineMod?.renderStackedBar === 'function') {
-        sparklineMod.renderStackedBar(els.ramBar, segments);
+        const complete = breakdown.totalMB != null && segments.every(seg => seg.value != null);
+        sparklineMod.renderStackedBar(els.ramBar, complete ? segments : []);
       }
 
       if (els.ramLegend) {
         els.ramLegend.innerHTML = segments
-          .map((seg) => `<span class="rm-legend-item" data-segment-legend="${escapeHtml(seg.key)}"><span class="rm-swatch ram-seg-${escapeHtml(seg.key)}" aria-hidden="true"></span><span>${escapeHtml(seg.label)}</span><strong>${escapeHtml(fmtInt(seg.value))} MB</strong></span>`)
+          .map((seg) => `<span class="rm-legend-item" data-segment-legend="${escapeHtml(seg.key)}"><span class="rm-swatch ram-seg-${escapeHtml(seg.key)}" aria-hidden="true"></span><span>${escapeHtml(seg.label)}</span><strong>${escapeHtml(memoryText(seg.value))}</strong></span>`)
           .join('');
       }
 
       if (els.sparkline && typeof sparklineMod?.renderSparkline === 'function') {
         const rawHistory = Array.isArray(mem.history) ? mem.history : [];
         let series = rawHistory
-          .map((point) => (typeof point === 'number' ? point : Number(point?.totalMB)))
+          .map((point) => (typeof point === 'number' ? point : point?.totalMB))
           .filter(Number.isFinite);
         if (series.length === 0 && breakdown.totalMB > 0) {
           series = [breakdown.totalMB];
@@ -231,16 +238,20 @@
       if (processes.length > 0) {
         for (const proc of processes) {
           const slotLabel = proc.slotId ? getSlotName(proc.slotId) : '';
-          const baseLabel = proc.label || proc.name || slotLabel || proc.type || 'Process';
-          const roleText = proc.role || proc.type || '';
+          const baseLabel = proc.platform && slotLabel
+            ? slotLabel + ' · ' + getPlatformName(proc.platform)
+            : proc.label || proc.name || slotLabel || proc.type || 'Process';
+          const roleText = proc.role === 'stream' && proc.mode
+            ? tr(translate, `diagnostics.stream.${proc.mode}`, proc.mode)
+            : proc.role || proc.type || '';
           const pidText = proc.pid != null ? String(proc.pid) : '—';
-          const memMB = Number(proc.memoryMB ?? proc.workingSetMB ?? 0);
-          const cpu = proc.cpuPercent ?? proc.cpu;
+          const memMB = proc.memoryMB ?? proc.workingSetMB;
+          const cpu = proc.cpuPercent ?? proc.cpuPct ?? proc.cpu;
           rows.push({
             label: baseLabel,
             role: roleText,
             pid: pidText,
-            memoryText: `${fmtInt(memMB)} MB`,
+            memoryText: memoryText(memMB),
             cpuText: formatCpu(cpu),
           });
         }
@@ -249,21 +260,21 @@
         const memBySlot = diag?.memory?.bySlot || {};
         for (const slotId of DEFAULT_SLOT_IDS) {
           const slotInfo = slotsObj[slotId] || {};
-          const memMB = Number(slotInfo.memoryMB ?? memBySlot[slotId] ?? 0);
+          const memMB = slotInfo.memoryMB ?? memBySlot[slotId];
           rows.push({
             label: getSlotName(slotId),
-            role: slotInfo.status || 'hibernated',
+            role: slotInfo.status || '—',
             pid: slotInfo.pid != null ? String(slotInfo.pid) : '—',
-            memoryText: `${fmtInt(memMB)} MB`,
+            memoryText: memoryText(memMB),
             cpuText: formatCpu(slotInfo.cpuPercent ?? slotInfo.cpu),
           });
         }
-        const sharedMB = Number(diag?.memory?.sharedMB) || 0;
+        const sharedMB = diag?.memory?.sharedMB;
         rows.push({
           label: tr(translate, 'diagnostics.sharedProcess', 'Shell & GPU (shared)'),
           role: 'shared',
           pid: '—',
-          memoryText: `${fmtInt(sharedMB)} MB`,
+          memoryText: memoryText(sharedMB),
           cpuText: '—',
         });
       }
@@ -287,8 +298,8 @@
           rows.push({
             platform: getPlatformName(item.platform),
             mode: item.mode || '—',
-            count: fmtInt(item.count ?? item.workers ?? 0),
-            memoryText: `${fmtInt(item.memoryMB ?? 0)} MB`,
+            count: countText(item.count ?? item.workers),
+            memoryText: memoryText(item.memoryMB),
             cpuText: formatCpu(item.cpuPercent ?? item.cpu),
           });
         }
@@ -299,8 +310,8 @@
           rows.push({
             platform: getPlatformName(platform),
             mode: item.mode || '—',
-            count: fmtInt(item.count ?? item.workers ?? item.streams ?? 0),
-            memoryText: `${fmtInt(item.memoryMB ?? 0)} MB`,
+            count: countText(item.count ?? item.workers ?? item.streams),
+            memoryText: memoryText(item.memoryMB),
             cpuText: formatCpu(item.cpuPercent ?? item.cpu),
           });
         }
@@ -308,22 +319,18 @@
         const grouped = new Map();
         for (const proc of diag.processes) {
           if (!proc?.platform) continue;
-          const key = String(proc.platform).toLowerCase();
+          const platform = String(proc.platform).toLowerCase();
+          const key = platform + ':' + proc.mode;
           const cur = grouped.get(key) || {
-            platform: key,
+            platform,
             mode: proc.mode || '—',
             count: 0,
             memoryMB: 0,
             cpuPercent: 0,
-            hasCpu: false,
           };
           cur.count += 1;
-          cur.memoryMB += Math.max(0, Number(proc.memoryMB ?? proc.workingSetMB ?? 0));
-          const cpu = Number(proc.cpuPercent ?? proc.cpu);
-          if (Number.isFinite(cpu)) {
-            cur.cpuPercent += cpu;
-            cur.hasCpu = true;
-          }
+          cur.memoryMB = sum([cur.memoryMB, proc.memoryMB ?? proc.workingSetMB]);
+          cur.cpuPercent = sum([cur.cpuPercent, proc.cpuPercent ?? proc.cpuPct ?? proc.cpu]);
           grouped.set(key, cur);
         }
         for (const item of grouped.values()) {
@@ -331,14 +338,18 @@
             platform: getPlatformName(item.platform),
             mode: item.mode,
             count: fmtInt(item.count),
-            memoryText: `${fmtInt(item.memoryMB)} MB`,
-            cpuText: item.hasCpu ? formatCpu(item.cpuPercent) : '—',
+            memoryText: memoryText(item.memoryMB),
+            cpuText: formatCpu(item.cpuPercent),
           });
         }
       }
 
       if (rows.length === 0) {
-        const streamsMB = Number(diag?.memory?.streamsMB) || 0;
+        const streamsMB = diag?.memory?.streamsMB;
+        if (streamsMB == null && !Array.isArray(streamData)) {
+          els.streamsBody.innerHTML = '<tr class="rm-empty-row"><td colspan="5">—</td></tr>';
+          return;
+        }
         if (streamsMB > 0) {
           rows.push({
             platform: tr(translate, 'diagnostics.segStreams', 'Stream Farm'),
@@ -357,7 +368,7 @@
 
       els.streamsBody.innerHTML = rows.map((row) => `<tr>
         <td><strong>${escapeHtml(row.platform)}</strong></td>
-        <td>${escapeHtml(row.mode)}</td>
+        <td>${escapeHtml(tr(translate, `diagnostics.stream.${row.mode}`, row.mode))}</td>
         <td class="rm-num">${escapeHtml(row.count)}</td>
         <td class="rm-num">${escapeHtml(row.memoryText)}</td>
         <td class="rm-num">${escapeHtml(row.cpuText)}</td>
@@ -366,34 +377,35 @@
 
     function renderStorage(storage) {
       const data = storage || {};
-      const totalBytes = Math.max(0, Number(data.totalBytes) || 0);
+      const totalBytes = reading(data.totalBytes);
       const bySlot = data.bySlot && typeof data.bySlot === 'object' ? data.bySlot : {};
       const cacheBySlot = data.cacheBySlot && typeof data.cacheBySlot === 'object' ? data.cacheBySlot : {};
       const slotKeys = Object.keys(bySlot).length > 0 ? Object.keys(bySlot) : DEFAULT_SLOT_IDS;
 
       let derivedCacheTotal = 0;
-      let hasSlotCache = false;
+      let hasSlotCache = slotKeys.length > 0;
       const slotRows = slotKeys.map((slotId) => {
         const info = readSlotStorage(bySlot[slotId], cacheBySlot[slotId]);
         if (info.cacheBytes != null) {
-          hasSlotCache = true;
           derivedCacheTotal += info.cacheBytes;
+        } else {
+          hasSlotCache = false;
         }
         return {
           label: getSlotName(slotId),
-          totalText: fmtBytes(info.totalBytes),
+          totalText: info.totalBytes == null ? '—' : fmtBytes(info.totalBytes),
           cacheText: info.cacheBytes != null ? fmtBytes(info.cacheBytes) : '—',
         };
       });
 
       const cacheTotal = data.cacheBytes != null
-        ? Math.max(0, Number(data.cacheBytes) || 0)
+        ? reading(data.cacheBytes)
         : (hasSlotCache ? derivedCacheTotal : null);
-      const logsBytes = data.logsBytes != null ? Math.max(0, Number(data.logsBytes) || 0) : null;
-      const telemetryBytes = data.telemetryBytes != null ? Math.max(0, Number(data.telemetryBytes) || 0) : null;
+      const logsBytes = reading(data.logsBytes);
+      const telemetryBytes = reading(data.telemetryBytes);
 
       if (els.storageTotal) {
-        const parts = [`${tr(translate, 'diagnostics.totalDisk', 'Total')}: ${fmtBytes(totalBytes)}`];
+        const parts = [`${tr(translate, 'diagnostics.totalDisk', 'Total')}: ${totalBytes != null ? fmtBytes(totalBytes) : '—'}`];
         if (cacheTotal != null) parts.push(`${tr(translate, 'diagnostics.cacheDisk', 'Cache')}: ${fmtBytes(cacheTotal)}`);
         if (logsBytes != null) parts.push(`${tr(translate, 'diagnostics.logsDisk', 'Logs')}: ${fmtBytes(logsBytes)}`);
         if (telemetryBytes != null) parts.push(`${tr(translate, 'diagnostics.telemetryDisk', 'Telemetry')}: ${fmtBytes(telemetryBytes)}`);
@@ -418,7 +430,16 @@
 
     async function refreshDiagnostics() {
       if (typeof client.getDiagnostics !== 'function') return null;
-      const diag = await client.getDiagnostics();
+      const request = ++diagnosticsRequest;
+      let diag;
+      try {
+        diag = await client.getDiagnostics();
+      } finally {
+        if (els.diagnosticsError && request === diagnosticsRequest) {
+          els.diagnosticsError.hidden = Number.isFinite((diag?.memory || diag)?.totalMB);
+        }
+      }
+      if (request !== diagnosticsRequest || !diag) return null;
       lastDiagnostics = diag;
       renderRamOverview(diag);
       renderProcessesTable(diag);
@@ -429,116 +450,150 @@
 
     async function refreshStorage() {
       if (typeof client.getStorageUsage !== 'function') return null;
-      const storage = await client.getStorageUsage();
+      const request = ++storageRequest;
+      let storage;
+      try {
+        storage = await client.getStorageUsage();
+      } finally {
+        if (els.storageError && request === storageRequest) els.storageError.hidden = Boolean(storage);
+      }
+      if (request !== storageRequest || !storage) return null;
       lastStorage = storage;
       renderStorage(storage);
       return storage;
     }
 
-    async function refresh() {
-      const seq = ++refreshSeq;
-      const [diagResult, storageResult] = await Promise.allSettled([
-        typeof client.getDiagnostics === 'function' ? client.getDiagnostics() : Promise.resolve(null),
-        typeof client.getStorageUsage === 'function' ? client.getStorageUsage() : Promise.resolve(null),
-      ]);
-      if (seq !== refreshSeq) return null;
+    function setBusy(button, busy) {
+      if (!button) return;
+      button.disabled = busy;
+      button.setAttribute?.('aria-busy', String(busy));
+    }
 
-      if (diagResult.status === 'fulfilled' && diagResult.value) {
-        lastDiagnostics = diagResult.value;
-        renderRamOverview(lastDiagnostics);
-        renderProcessesTable(lastDiagnostics);
-        renderStreamsTable(lastDiagnostics);
-        if (onDiagnostics) onDiagnostics(lastDiagnostics);
-      }
-      if (storageResult.status === 'fulfilled' && storageResult.value) {
-        lastStorage = storageResult.value;
-        renderStorage(lastStorage);
-      }
+    async function refresh() {
+      const revision = dialogRevision;
+      setBusy(els.refreshBtn, true);
+      await Promise.allSettled([refreshDiagnostics(), refreshStorage()]);
+      if (revision !== dialogRevision) return null;
+      setBusy(els.refreshBtn, false);
       return { diagnostics: lastDiagnostics, storage: lastStorage };
     }
 
     async function trimMemory() {
       if (trimming || typeof client.trimMemory !== 'function') return null;
       trimming = true;
-      if (els.trimBtn) els.trimBtn.disabled = true;
-      const beforeFallback = Number(lastDiagnostics?.memory?.totalMB) || 0;
+      const revision = dialogRevision;
+      setBusy(els.trimBtn, true);
       try {
         const result = await client.trimMemory();
-        const fresh = await refreshDiagnostics().catch(() => null);
-        const before = Number.isFinite(Number(result?.beforeMB))
-          ? Number(result.beforeMB)
-          : beforeFallback;
-        const after = Number.isFinite(Number(result?.afterMB))
-          ? Number(result.afterMB)
-          : (Number(fresh?.memory?.totalMB) || before);
-        const freed = Number.isFinite(Number(result?.freedMB))
-          ? Number(result.freedMB)
-          : Math.max(0, before - after);
-        onToast(tr(translate, 'diagnostics.trimResult', 'Trimmed RAM: {before} MB → {after} MB ({freed} MB freed)', {
-          before: fmtInt(before),
-          after: fmtInt(after),
-          freed: fmtInt(freed),
+        if (revision !== dialogRevision) return null;
+        await refreshDiagnostics().catch(() => null);
+        if (revision !== dialogRevision) return null;
+        const before = reading(result?.beforeMB);
+        const after = reading(result?.afterMB);
+        const freed = before == null || after == null ? null : reading(result?.freedMB) ?? Math.max(0, before - after);
+        reportAction(tr(translate, 'diagnostics.trimResult', 'Trimmed RAM: {before} MB → {after} MB ({freed} MB freed)', {
+          before: countText(before),
+          after: countText(after),
+          freed: countText(freed),
         }), false);
         return result;
       } catch (error) {
-        onToast(error?.message || tr(translate, 'error.requestFailed', 'Action failed.'), true);
+        if (revision === dialogRevision) reportAction(error?.message || tr(translate, 'error.requestFailed', 'Action failed.'), true);
         return null;
       } finally {
         trimming = false;
-        if (els.trimBtn) els.trimBtn.disabled = false;
+        setBusy(els.trimBtn, false);
       }
     }
 
     async function clearAllCaches() {
       if (clearing || typeof client.clearAllCaches !== 'function') return null;
       clearing = true;
-      if (els.clearCachesBtn) els.clearCachesBtn.disabled = true;
+      const revision = dialogRevision;
+      setBusy(els.clearCachesBtn, true);
       try {
         const result = await client.clearAllCaches();
+        if (revision !== dialogRevision) return null;
         await refreshStorage().catch(() => null);
-        onToast(tr(translate, 'diagnostics.cachesCleared', 'Cleared HTTP caches for all account partitions (logins preserved).'), false);
+        if (revision !== dialogRevision) return null;
+        reportAction(tr(translate, 'diagnostics.cachesCleared', 'Cleared HTTP caches for all account partitions (logins preserved).'), false);
         return result;
       } catch (error) {
-        onToast(error?.message || tr(translate, 'error.requestFailed', 'Action failed.'), true);
+        if (revision === dialogRevision) reportAction(error?.message || tr(translate, 'error.requestFailed', 'Action failed.'), true);
         return null;
       } finally {
         clearing = false;
-        if (els.clearCachesBtn) els.clearCachesBtn.disabled = false;
+        setBusy(els.clearCachesBtn, false);
       }
+    }
+
+    function invalidateDialog() {
+      dialogRevision++;
+      diagnosticsRequest++;
+      storageRequest++;
+      dialogEl?.ownerDocument?.removeEventListener?.('visibilitychange', syncPolling);
+      stopPolling();
     }
 
     function stopPolling() {
-      if (pollTimer) {
-        clearInterval(pollTimer);
-        pollTimer = 0;
-      }
+      if (pollTimer) clearInterval(pollTimer);
+      pollTimer = 0;
     }
 
-    function startPolling() {
-      stopPolling();
-      if (pollIntervalMs > 0) {
-        pollTimer = setInterval(() => {
-          if (isOpen()) {
-            void refreshDiagnostics().catch(() => {});
-          } else {
-            stopPolling();
-          }
-        }, pollIntervalMs);
+    // Hidden windows have a separate, policy-driven memory check in main.
+    // Only resume a visible dialog, without repeating the disk scan.
+    function syncPolling(event) {
+      if (!isOpen()) return invalidateDialog();
+      if (dialogEl.ownerDocument?.hidden) {
+        diagnosticsRequest++;
+        stopPolling();
+        return;
       }
+      if (pollTimer) return;
+      let pending = false;
+      const poll = async () => {
+        if (!isOpen()) return invalidateDialog();
+        if (pending || dialogEl.ownerDocument?.hidden) return;
+        pending = true;
+        try {
+          await refreshDiagnostics();
+        } catch {
+          // Keep the last reading until the next sample arrives.
+        } finally {
+          pending = false;
+        }
+      };
+      pollTimer = setInterval(poll, pollIntervalMs);
+      if (event) void poll();
     }
 
     async function open() {
-      const openResult = openDialog(dialogEl);
-      if (openResult && typeof openResult.then === 'function') {
-        await openResult;
+      invalidateDialog();
+      lastDiagnostics = lastStorage = null;
+      for (const el of [els.totalRam, els.storageTotal]) if (el) el.textContent = '—';
+      for (const el of [els.ramBar, els.ramLegend, els.sparkline, els.processesBody, els.streamsBody, els.storageBody]) {
+        if (el) el.innerHTML = '';
       }
-      await refresh();
-      startPolling();
-      return { diagnostics: lastDiagnostics, storage: lastStorage };
+      for (const el of [els.feedback, els.diagnosticsError, els.storageError]) if (el) el.hidden = true;
+      if (dialogEl) dialogEl.scrollTop = 0;
+      const revision = dialogRevision;
+      openingRevision = revision;
+      try {
+        await openDialog(dialogEl);
+      } finally {
+        if (openingRevision === revision) openingRevision = null;
+      }
+      if (revision !== dialogRevision || !isOpen()) return null;
+      const result = await refresh();
+      if (revision === dialogRevision && isOpen() && pollIntervalMs > 0) {
+        dialogEl.ownerDocument?.addEventListener?.('visibilitychange', syncPolling);
+        syncPolling();
+      }
+      return result;
     }
 
     function close() {
-      stopPolling();
+      invalidateDialog();
       return closeDialog(dialogEl);
     }
 
@@ -546,7 +601,11 @@
     const onClearClick = () => { void clearAllCaches(); };
     const onRefreshClick = () => { void refresh(); };
     const onCloseClick = () => { close(); };
-    const onDialogClose = () => { stopPolling(); };
+    const onDialogClose = () => {
+      // Chromium can deliver the previous close while the next showModal()
+      // is still waiting for the native overlay, before the open flag is set.
+      if (!isOpen() && openingRevision !== dialogRevision) invalidateDialog();
+    };
 
     els.trimBtn?.addEventListener?.('click', onTrimClick);
     els.clearCachesBtn?.addEventListener?.('click', onClearClick);
@@ -555,7 +614,7 @@
     dialogEl?.addEventListener?.('close', onDialogClose);
 
     function destroy() {
-      stopPolling();
+      invalidateDialog();
       els.trimBtn?.removeEventListener?.('click', onTrimClick);
       els.clearCachesBtn?.removeEventListener?.('click', onClearClick);
       els.refreshBtn?.removeEventListener?.('click', onRefreshClick);

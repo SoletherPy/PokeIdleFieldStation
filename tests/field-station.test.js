@@ -66,7 +66,22 @@ test('the shell uses its own scripts, images, CSS and system fonts', () => {
   const ico = fs.readFileSync(path.join(root, pkg.build.win.icon));
   assert.equal(ico.readUInt16LE(2), 1);
   const sizes = Array.from({ length: ico.readUInt16LE(4) }, (_, i) => ico[6 + i * 16] || 256);
-  assert.deepEqual(sizes, [16, 24, 32, 48, 64, 128, 256]);
+  assert.deepEqual(sizes, [16, 20, 24, 32, 48, 64, 128, 256]);
+  for (const [i, size] of sizes.entries()) {
+    const entry = 6 + i * 16;
+    const offset = ico.readUInt32LE(entry + 12);
+    const png = ico.subarray(offset, offset + ico.readUInt32LE(entry + 8));
+    assert.equal(png.readUInt32BE(16), size);
+    assert.equal(png.readUInt32BE(20), size);
+    // The pixel-art generator uses RGBA scanlines without PNG filtering.
+    const pixels = inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
+    assert.equal(pixels.length, size * (size * 4 + 1));
+    for (let y = 0; y < size; y++) {
+      const row = y * (size * 4 + 1);
+      assert.equal(pixels[row], 0);
+      for (let x = 1; x <= size; x++) assert.ok([0, 255].includes(pixels[row + 4 * x]));
+    }
+  }
   const icns = fs.readFileSync(path.join(root, pkg.build.mac.icon));
   assert.equal(icns.toString('ascii', 0, 4), 'icns');
   assert.equal(icns.readUInt32BE(4), icns.length);
@@ -158,6 +173,25 @@ test('preview navigation and power controls maintain four separate sessions', as
   assert.equal(state.slots['farm-3'].activePokemon.name, 'Cavern Snail');
   assert.equal(state.activeSlot, 'farm-3');
   assert.ok(state.slots.main.sessionSummary.pokemonXp > 0);
+});
+
+test('preview migrates Browser requests to Lite and shares the global channel budget', async () => {
+  const client = preview();
+  await client.startAllSlots();
+  await client.setStreamFarmOptions('main', 'kick', { enabled: true, mode: 'browser' });
+  await client.setStreamFarmOptions('farm-1', 'kick', { enabled: true });
+  await client.setStreamFarmGlobal({ maxTotalStreams: 3 });
+  const state = await client.setViewMode('streams');
+  const farm = state.streamFarm;
+  assert.equal(farm.watching, 3);
+  assert.equal(farm.accounts.main.kick.prefs.mode, 'lite');
+  for (const entry of [farm.accounts.main.twitch, farm.accounts.main.kick, farm.accounts['farm-1'].kick]) {
+    assert.equal(entry.streams.length, 1);
+    assert.equal(entry.liveChannels.filter(ch => ch.watched).length, 1);
+    assert.equal(entry.limited, true);
+  }
+  await client.setStreamFarmGlobal({ maxTotalStreams: 0 });
+  assert.equal((await client.getState()).streamFarm.watching, 6);
 });
 
 test('preview settings can be edited, cancelled by the caller, and reset', async () => {

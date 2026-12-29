@@ -620,23 +620,25 @@ function createRedemptionBroker({
     const deferredSettlements = [];
 
     try {
-      const opened = await raceWithDeadline(
-        openChannelWindow({
-          slotId,
-          platform,
-          channel: { login: cleanSlug, name: displayName },
-          brokerOnly: true,
-        }),
-        maxOpenMs,
-        firstJob.task,
-      );
-      if (opened && opened.__aborted) {
-        deferredSettlements.push({ job: firstJob, outcome: { ok: false, detail: opened.__aborted } });
-        currentJob = null;
-        return;
-      }
-      if (opened && opened.__timedOut) {
-        deferredSettlements.push({ job: firstJob, outcome: { ok: false, detail: 'timeout' } });
+      const opening = openChannelWindow({
+        slotId,
+        platform,
+        channel: { login: cleanSlug, name: displayName },
+        brokerOnly: true,
+      });
+      // Take ownership synchronously for the native factory. If an asynchronous
+      // factory loses the race, its eventual window still belongs to this job.
+      const opened = typeof opening?.then === 'function'
+        ? await raceWithDeadline(opening, remaining(), firstJob.task)
+        : opening;
+      if (opened?.__aborted || opened?.__timedOut) {
+        void Promise.resolve(opening).then(late => {
+          if (late) return destroyChannelWindow(late);
+        }).catch(error => logger.warn?.('[RedemptionBroker] Late window cleanup failed:', error));
+        deferredSettlements.push({
+          job: firstJob,
+          outcome: { ok: false, detail: opened.__aborted || 'timeout' },
+        });
         currentJob = null;
         return;
       }

@@ -21,3 +21,10 @@ Thumbs.db
 .vscode/
 .idea/
 /draw.py
+
+# Local handoff and working notes
+/prompt.md
+/docs/0.5-history.md
+/docs/0.5-overhaul-plan.md
+/docs/0.5-progress.md
+/docs/Automation-discovery.md

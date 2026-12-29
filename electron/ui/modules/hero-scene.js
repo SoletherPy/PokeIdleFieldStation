@@ -81,7 +81,7 @@
     const sky = resolveSkyPhase(heroCycle, currentDate);
 
     if (heroEl.dataset) {
-      heroEl.dataset.sky = sky;
+      if (heroEl.dataset.sky !== sky) heroEl.dataset.sky = sky;
     } else if (typeof heroEl.setAttribute === 'function') {
       heroEl.setAttribute('data-sky', sky);
     }

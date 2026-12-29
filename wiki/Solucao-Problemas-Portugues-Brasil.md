@@ -10,11 +10,11 @@ Use **Reload Session**, verifique a URL oficial e complete o login na conta corr
 
 ## Memória alta
 
-Use Balanced ou Ultra Eco, hibene farms, use Lite no Stream Farm e abra o Monitor de recursos.
+Use Balanced ou Ultra Eco, hiberne as fazendas, reduza o limite de canais no Stream Farm e abra o Monitor de recursos.
 
 ## Signed out
 
-Use **Show stream**, faça login nessa partição e volte ao Stream Farm.
+Use **Entrar**, faça login nessa partição e volte ao Stream Farm.
 
 ## Canal não está ao vivo
 

@@ -85,7 +85,7 @@
   }
 
   function matchShortcutEvent(event, platform = 'win32') {
-    if (!event || event.repeat) return null;
+    if (!event || event.repeat || event.isComposing) return null;
     const isMac = platform === 'darwin';
     const ctrl = Boolean(event.ctrlKey || event.control);
     const meta = Boolean(event.metaKey || event.meta);

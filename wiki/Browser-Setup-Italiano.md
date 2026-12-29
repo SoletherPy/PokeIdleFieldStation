@@ -28,7 +28,7 @@ Ogni slot usa una propria partition Chromium persistente. Cookie, sessioni PokeI
 
 ## Collegare Twitch o Kick
 
-Collega il servizio da PokeIdle dentro l'account corretto, quindi abilita la piattaforma in **Stream Farm**. Se viene mostrato **Signed out**, usa **Show stream**, completa l'accesso e torna alla pagina.
+Collega il servizio da PokeIdle dentro l'account corretto, quindi abilita la piattaforma in **Stream Farm**. Se viene mostrato **Signed out**, usa **Accedi**, completa l'accesso e torna alla pagina.
 
 ## Sicurezza
 

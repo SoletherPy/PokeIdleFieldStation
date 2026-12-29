@@ -30,15 +30,13 @@
     'refillPokeballs',
     'refillRevives',
     'autoRedeemPass',
-    'autoVote',
     'streamTwitch',
     'streamKick',
   ];
   const ROWS_PER_PAGE = 25;
-  // Shown in the Automation panel but not implemented yet; they can never be enabled.
-  const UNAVAILABLE_AUTOMATION_OPTIONS = new Set(['autoVote']);
   // Stream farm toggles live in the main-process config (the farm runs without the UI).
   const STREAM_AUTOMATION_OPTIONS = { streamTwitch: 'twitch', streamKick: 'kick' };
+  const pendingOptions = new Map();
   const STREAM_PLATFORMS = ['twitch', 'kick'];
   const STREAM_BONUS_TYPES = ['xp', 'captura', 'shiny'];
 
@@ -59,26 +57,36 @@
   let commandPaletteCtrl = null;
   let resourceMonitorCtrl = null;
   let updateStatusState = null;
+  let installingUpdate = false;
   const closingAnimatedDialogs = new WeakSet();
-  let pendingModalOpens = 0;
+  let pendingModal = null;
 
   let gridFocusedSlot = 'main';
+  let displayedQuickTarget = null;
   let settingsDirty = false;
+  let settingsEditRevision = 0;
+  let settingsSaving = false;
+  let settingsReturnFocus = null;
   let lastSettingsSignature = '';
   let lastSettingsLocale = '';
   let lastAboutSig = '';
   let lastStageLayoutSig = '';
   let lastBoundsKey = '';
-  let lastGridSubbarHtml = null;
+  let lastGridSubbarKey = null;
   let lastViewportStageHtml = null;
   const dashboardCards = new Map();
+  let dashboardRamSeries = [];
+  let dashboardSummaryInputs;
   let topbarCache = null;
   let boundsRafId = 0;
   const streamUi = {
     openOptions: new Set(),
     cards: new Map(),
-    savingForms: new Set(),
-    logHtml: '',
+    savingForms: new Map(),
+    savingLimit: null,
+    redeeming: new Set(),
+    logKey: null,
+    logRows: [],
   };
 
   function loadStoredJson(key, fallback) {
@@ -119,7 +127,7 @@
           {
             ...Object.fromEntries(AUTOMATION_OPTION_KEYS.map((key) => [
               key,
-              !UNAVAILABLE_AUTOMATION_OPTIONS.has(key) && savedOptions[key] === true,
+              savedOptions[key] === true,
             ])),
           },
         ];
@@ -129,6 +137,9 @@
   }
 
   const automationUi = loadAutomationPreferences();
+  let gameAutomationPanel;
+  let marketFeed;
+  let marketPanelKey = null;
 
   function persistAutomationPreferences() {
     saveStoredJson(AUTOMATION_PREFS_KEY, {
@@ -175,6 +186,8 @@
     lastSelectSignature: '',
     partnerLists: Object.create(null),
     partnerListRequests: Object.create(null),
+    listFailure: null,
+    resultQuery: '',
     renderedResult: undefined,
     renderedKey: '',
     slotTabsHtml: '',
@@ -204,6 +217,7 @@
   // ---- Localization & Formatting ------------------------------------------------------------
   function t(key, values = {}) {
     const template = messages[key] ?? localeBundles?.en?.[key] ?? key;
+    if (typeof template === 'string' && !template.includes('{')) return template;
     return String(template).replace(/\{(\w+)\}/g, (_, token) => (
       values[token] !== undefined && values[token] !== null ? String(values[token]) : `{${token}}`
     ));
@@ -408,6 +422,7 @@
     const target = Object.hasOwn(localeBundles, locale) ? locale : 'en';
     currentLocale = target;
     messages = localeBundles[target];
+    client.setLocale?.(target).catch(() => {});
     window.FieldStation?.format?.setLocale?.(target);
     const select = document.getElementById('language');
     if (select) select.value = target;
@@ -419,7 +434,7 @@
     applyStaticTranslations();
     lastSettingsSignature = '';
     scoutUi.lastSelectSignature = '';
-    lastGridSubbarHtml = null;
+    lastGridSubbarKey = null;
     if (commandPaletteCtrl?.isOpen?.()) commandPaletteCtrl.refresh();
     renderAll();
   }
@@ -446,6 +461,7 @@
     const key = `${rect.x},${rect.y},${rect.width},${rect.height}`;
     if (!force && key === lastBoundsKey) return;
     lastBoundsKey = key;
+    stageOverlayCtrl?.syncBounds?.(rect);
     Promise.resolve(client.setViewportBounds?.(rect)).catch(() => {});
   }
 
@@ -458,7 +474,10 @@
 
   // ---- Modal <dialog> Overlay Management ----------------------------------------------------
   function syncOverlayFlag() {
-    const anyOpen = document.querySelectorAll('dialog[open]').length > 0 || pendingModalOpens > 0;
+    // A previous close event can arrive during capture. Only the opening
+    // request may detach the panes, once it has their frame.
+    if (pendingModal) return;
+    const anyOpen = Boolean(document.querySelector('dialog[open]'));
     if (!anyOpen) {
       stageOverlayCtrl?.hide?.();
     }
@@ -468,41 +487,51 @@
     }
   }
 
-  async function openModalDialog(dialogEl) {
+  function cancelPendingModal() {
+    const dialogEl = pendingModal?.dialogEl;
+    pendingModal = null;
+    if (dialogEl?.id === 'command-palette') commandPaletteCtrl?.close();
+    syncOverlayFlag();
+  }
+
+  function openModalDialog(dialogEl) {
     if (!dialogEl || dialogEl.open) return;
-    pendingModalOpens += 1;
+    // Both clicks need the same completion before selecting or polling.
+    if (pendingModal?.dialogEl === dialogEl) return pendingModal.ready;
+    // Escape or a newer request can supersede either asynchronous step.
+    const previous = pendingModal;
+    const request = { dialogEl };
+    pendingModal = request;
+    if (previous?.dialogEl.id === 'command-palette') commandPaletteCtrl?.close();
+    request.ready = showRequestedDialog(request);
+    return request.ready;
+  }
+
+  async function showRequestedDialog(request) {
+    const { dialogEl } = request;
     try {
-      const motionApi = window.FieldStation?.motion;
-      if (motionApi?.openModalDialog) {
-        await motionApi.openModalDialog(dialogEl, async () => {
-          if (STAGE_VIEWS.has(appState?.viewMode)) {
-            await stageOverlayCtrl?.show?.();
-          }
-          try {
-            await client.setOverlayOpen?.(true);
-          } catch {
-            // Ignore IPC errors
-          }
-        });
-        return;
-      }
       if (STAGE_VIEWS.has(appState?.viewMode)) {
         await stageOverlayCtrl?.show?.();
+        if (pendingModal !== request) return;
       }
       try {
         await client.setOverlayOpen?.(true);
       } catch {
         // Ignore IPC errors
       }
-      if (typeof dialogEl.showModal === 'function') {
+      if (pendingModal !== request) return;
+      const motionApi = window.FieldStation?.motion;
+      if (motionApi?.openModalDialog) {
+        await motionApi.openModalDialog(dialogEl);
+      } else if (typeof dialogEl.showModal === 'function') {
         dialogEl.showModal();
       } else {
         dialogEl.setAttribute('open', '');
       }
     } finally {
-      pendingModalOpens = Math.max(0, pendingModalOpens - 1);
-      if (pendingModalOpens === 0 && document.querySelectorAll('dialog[open]').length === 0) {
-        syncOverlayFlag();
+      if (pendingModal === request) {
+        pendingModal = null;
+        if (!dialogEl.open) syncOverlayFlag();
       }
     }
   }
@@ -541,20 +570,32 @@
       }
     });
     dialogEl.addEventListener('click', (event) => {
-      if (event.target === dialogEl) {
+      if (event.target !== dialogEl) return;
+      // The backdrop and the dialog's own padding share the same event target.
+      const { left, top, right, bottom } = dialogEl.getBoundingClientRect();
+      if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) {
         closeModalDialog(dialogEl);
       }
     });
   }
 
   // ---- Rendering: Topbar, Dashboard, Stage, Settings ----------------------------------------
-  function slotSubtitleTooltip(slotId) {
+  const memoryNumber = value => Number.isFinite(value) ? formatInt(value) : '—';
+
+  function slotMemory(mem, slotId, status) {
+    if (status === 'hibernated') return 0;
+    const mb = mem?.bySlot?.[slotId];
+    // The five-second sample can predate the newly started renderer.
+    if (mb === 0 && (status === 'running' || status === 'loading')) return null;
+    return Number.isFinite(mb) ? mb : null;
+  }
+
+  function slotSubtitleTooltip(slotId, status) {
     const name = slotDisplayName(slotId);
     const slot = appState?.slots?.[slotId];
     if (!slot) return name;
-    const status = statusLabel(slot.status);
-    const ram = appState?.memory?.bySlot?.[slotId] || 0;
-    const ramPart = slot.status === 'hibernated' ? '' : ` · ${ram} MB`;
+    const ram = slotMemory(appState.memory, slotId, slot.status);
+    const ramPart = slot.status === 'hibernated' || ram == null ? '' : ` · ${ram} MB`;
     if (slot.connected && slot.trainerLevel != null) {
       const pk = slot.activePokemon;
       const pkPart = pk
@@ -592,6 +633,7 @@
     if (ACCOUNT_IDS.includes(mode)) return mode;
     if (mode === 'grid') {
       const cfg = appState?.config || {};
+      if (cfg.gridLayout === 'focus' && ACCOUNT_IDS.includes(cfg.gridFocusSlot)) return cfg.gridFocusSlot;
       if (cfg.gridLayout === '1x2') {
         const pair = resolveGridPairSlots(cfg.gridPairSlots);
         return pair.includes(gridFocusedSlot) ? gridFocusedSlot : pair[0];
@@ -602,7 +644,15 @@
   }
 
   function setElText(el, text) {
-    if (el && el.textContent !== text) el.textContent = text;
+    if (!el || el.textContent === text) return;
+    // Keep live value nodes in place. Replacing them invalidates the parent grid.
+    const child = el.firstChild;
+    if (child?.nodeType === 3 && !child.nextSibling) child.data = text;
+    else el.textContent = text;
+  }
+
+  function setHidden(el, hidden) {
+    if (el && el.hidden !== hidden) el.hidden = hidden;
   }
 
   function setElTitle(el, title) {
@@ -647,6 +697,7 @@
     const viewMode = appState.viewMode || 'dashboard';
     const currentName = ACCOUNT_IDS.includes(viewMode) ? slotDisplayName(viewMode) : t(`nav.${viewMode}`);
     setElText(refs.viewName, currentName);
+    setElTitle(refs.viewName, currentName);
     setElText(refs.clientVersion, isBrowserPreview ? '' : `v${appState.version}`);
     setElText(refs.clientEdition, isBrowserPreview ? t('station.preview') : 'Field Station');
 
@@ -660,18 +711,25 @@
       const slot = appState.slots?.[slotId];
       const name = slotDisplayName(slotId);
       const sRef = refs.slotRefs[slotId];
+      const tabInputs = [currentLocale, name, slot?.status, appState.memory?.bySlot?.[slotId],
+        slot?.connected, slot?.trainerLevel, slot?.activePokemon?.name, slot?.activePokemon?.level, slot?.currentZone];
+      if (sameInputs(sRef.inputs, tabInputs)) continue;
+      sRef.inputs = tabInputs;
       for (const el of sRef.labels) setElText(el, name);
-      const dotClass = `status-dot ${slot?.status || 'hibernated'}`;
+      const waiting = slot?.status === 'running' && !slot.connected;
+      const dotClass = `status-dot ${waiting ? 'loading' : slot?.status || 'hibernated'}`;
       for (const dot of sRef.dots) {
         if (dot.className !== dotClass) dot.className = dotClass;
       }
       if (sRef.tabBtn) {
-        setElTitle(sRef.tabBtn, slotSubtitleTooltip(slotId));
-        setElAttr(sRef.tabBtn, 'aria-label', name);
+        const status = waiting ? t('dashboard.telemetryWaiting') : statusLabel(slot?.status);
+        setElTitle(sRef.tabBtn, slotSubtitleTooltip(slotId, status));
+        setElAttr(sRef.tabBtn, 'aria-label', name + ' · ' + status);
       }
     }
 
     const targetId = currentQuickTargetSlot();
+    displayedQuickTarget = targetId;
     if (refs.quickWrap) {
       if (!targetId) {
         if (!refs.quickWrap.hidden) refs.quickWrap.hidden = true;
@@ -701,14 +759,37 @@
           const actionText = isHibernated ? t('topbar.start') : t('topbar.hibernate');
           setElText(refs.hibBtn, viewMode === 'grid' ? `${actionText}: ${slotName}` : actionText);
           setElTitle(refs.hibBtn, `${actionText} — ${slotName}`);
+          setElAttr(refs.hibBtn, 'aria-label', `${actionText} — ${slotName}`);
         }
       }
     }
 
     if (refs.streamsDot) {
       const farm = appState.streamSummary || appState.streamFarm;
-      const dotClass = `status-dot ${farm?.watching ? 'running' : (farm?.enabledCount ? 'loading' : '')}`.trim();
+      const status = farm?.hasError ? 'failed' : farm?.watching ? 'running' : farm?.enabledCount ? 'loading' : '';
+      const dotClass = ('status-dot ' + status).trim();
       if (refs.streamsDot.className !== dotClass) refs.streamsDot.className = dotClass;
+      // Another platform can keep earning while this one needs attention.
+      if (farm?.hasError || refs.streamStatus !== status || refs.streamLocale !== currentLocale) {
+        const tab = refs.streamsDot.parentElement;
+        const labels = [t('nav.streams')];
+        if (farm?.hasError) {
+          for (const id of ACCOUNT_IDS) {
+            for (const platform of STREAM_PLATFORMS) {
+              const info = farm.accounts?.[id]?.[platform];
+              if (!info?.enabled || !info.hasError) continue;
+              const detail = ['signed-out', 'paused', 'stalled', 'crashed', 'error'].includes(info.status)
+                ? t(`streams.status.${info.status}`) : t('streams.checkAccount');
+              labels.push([slotDisplayName(id), platformLabel(platform), detail].join(' · '));
+            }
+          }
+        }
+        const label = labels.join(' — ');
+        setElTitle(tab, label);
+        setElAttr(tab, 'aria-label', label);
+        refs.streamStatus = status;
+        refs.streamLocale = currentLocale;
+      }
     }
     if (refs.scoutToggle) {
       setElAttr(refs.scoutToggle, 'aria-expanded', String(scoutUi.open));
@@ -729,21 +810,40 @@
     card.dataset.cardSlot = slotId;
     card.innerHTML = `<div class="account-identity">
         <span class="portrait">${slotIconHtml(slotId)}</span>
-        <div class="account-name"><span class="micro"></span><h3></h3></div>
-        <span class="status-badge"><span class="status-dot" aria-hidden="true"></span><span class="status-text"></span></span>
+        <div class="account-name">
+          <span class="sr-only account-role"></span><h3></h3>
+          <div class="account-status">
+            <span class="status-badge"><span class="status-dot" aria-hidden="true"></span>${stationGlyph('alert')}<span class="status-text"></span></span>
+            <div class="auto-badges" hidden>
+              <span class="auto-badge active" data-badge-kind="autoCapture" hidden>${stationGlyph('zap')}<span class="sr-only"></span></span>
+              <span class="auto-badge active" data-badge-kind="autoSwitchXp" hidden>${stationGlyph('route')}<span class="sr-only"></span></span>
+              <span class="auto-badge active" data-badge-kind="autoRestock" hidden>${stationGlyph('pack')}<span class="sr-only"></span></span>
+              <span class="auto-badge active" data-badge-kind="autoRedeemPass" hidden>${stationGlyph('reward')}<span class="sr-only"></span></span>
+              <span class="auto-badge active" data-badge-kind="stream" hidden>${stationGlyph('broadcast')}<span class="sr-only"></span></span>
+            </div>
+          </div>
+        </div>
       </div>
-      <div class="card-readout"><span class="telemetry">${stationGlyph('activity')}<span></span></span><span class="slot-ram">${stationGlyph('memory')}<span></span></span></div>
-      <span class="scout-slug-chip" hidden></span>
-      <div class="xp-bar" hidden>
-        <div class="xp-bar-header"><span></span><strong></strong></div>
-        <div class="xp-bar-track"><div class="xp-bar-fill"></div></div>
+      <div class="account-progress">
+        <div class="xp-bar-header" hidden><span></span><strong></strong></div>
+        <div class="xp-meters" hidden>
+          <div class="trainer-xp-bar" role="progressbar" hidden>
+            <span class="xp-label"></span>
+            <div class="xp-bar-track"><div class="xp-bar-fill"></div></div>
+            <span class="trainer-xp-percent"></span>
+          </div>
+          <div class="xp-bar" role="progressbar" hidden>
+            <span class="xp-label"></span>
+            <div class="xp-bar-track"><div class="xp-bar-fill"></div></div>
+            <span class="xp-percent"></span>
+          </div>
+        </div>
+        <span class="scout-slug-chip" hidden></span>
+        <button class="compact-btn recovery-action" type="button" data-slot-action="reload" data-slot-id="${slotId}" hidden>${stationGlyph('reload')}<span></span></button>
       </div>
-      <div class="auto-badges" hidden>
-        <span class="auto-badge active" data-badge-kind="autoCapture" hidden>${stationGlyph('zap')}<span></span></span>
-        <span class="auto-badge active" data-badge-kind="autoSwitchXp" hidden>${stationGlyph('route')}<span></span></span>
-        <span class="auto-badge active" data-badge-kind="autoRestock" hidden>${stationGlyph('pack')}<span></span></span>
-        <span class="auto-badge active" data-badge-kind="autoRedeemPass" hidden>${stationGlyph('reward')}<span></span></span>
-        <span class="auto-badge active" data-badge-kind="stream" hidden>${stationGlyph('broadcast')}<span></span></span>
+      <div class="card-readout">
+        <span class="telemetry"><span></span></span>
+        <span class="slot-ram">${stationGlyph('memory')}<span></span></span>
       </div>
       <details class="account-session-summary" hidden>
         <summary class="session-summary-heading"><strong></strong><small></small>${stationGlyph('chevron')}</summary>
@@ -756,13 +856,13 @@
         </div>
       </details>
       <div class="account-card-actions">
-        <button class="open-slot" type="button" data-view="${slotId}"><span></span> ${stationGlyph('open')}</button>
-        <button class="power-button" type="button" data-slot-id="${slotId}"><span class="power-glyph">${stationGlyph('play')}</span><span class="power-label"></span></button>
         <div class="card-tools">
           <button class="icon-btn" type="button" data-slot-action="toggle-mute" data-slot-id="${slotId}">${stationGlyph('sound')}</button>
           <button class="icon-btn" type="button" data-slot-action="reload" data-slot-id="${slotId}">${stationGlyph('reload')}</button>
           <button class="icon-btn" type="button" data-open-scout="${slotId}">${stationGlyph('scout')}</button>
         </div>
+        <button class="power-button" type="button" data-slot-id="${slotId}"><span class="power-glyph">${stationGlyph('play')}</span><span class="power-label"></span></button>
+        <button class="open-slot" type="button" data-view="${slotId}"><span></span> ${stationGlyph('open')}</button>
       </div>`;
     cardsHost.append(card);
     const detailsEl = card.querySelector('.account-session-summary');
@@ -780,7 +880,7 @@
     );
     ref = {
       card,
-      roleEl: card.querySelector('.account-name .micro'),
+      roleEl: card.querySelector('.account-role'),
       nameEl: card.querySelector('.account-name h3'),
       badgeEl: card.querySelector('.status-badge'),
       dotEl: card.querySelector('.status-badge .status-dot'),
@@ -789,10 +889,12 @@
       telemetryTextEl: card.querySelector('.telemetry > span:last-child'),
       ramTextEl: card.querySelector('.slot-ram > span:last-child'),
       zoneChipEl: card.querySelector('.scout-slug-chip'),
-      xpBarEl: card.querySelector('.xp-bar'),
+      progressHeaderEl: card.querySelector('.xp-bar-header'),
       xpLabelEl: card.querySelector('.xp-bar-header > span'),
-      xpValueEl: card.querySelector('.xp-bar-header > strong'),
-      xpFillEl: card.querySelector('.xp-bar-fill'),
+      xpLevelEl: card.querySelector('.xp-bar-header strong'),
+      xpMetersEl: card.querySelector('.xp-meters'),
+      partnerXp: xpMeter(card.querySelector('.xp-bar')),
+      trainerXp: xpMeter(card.querySelector('.trainer-xp-bar')),
       autoBadgesEl: card.querySelector('.auto-badges'),
       badgeEls,
       detailsEl,
@@ -805,7 +907,8 @@
       powerGlyphEl: card.querySelector('.power-glyph'),
       powerLabelEl: card.querySelector('.power-label'),
       muteBtn: card.querySelector('[data-slot-action="toggle-mute"]'),
-      reloadBtn: card.querySelector('[data-slot-action="reload"]'),
+      reloadBtn: card.querySelector('.card-tools [data-slot-action="reload"]'),
+      recoveryBtn: card.querySelector('.recovery-action'),
       scoutBtn: card.querySelector('[data-open-scout]'),
       lastPowerHibernated: null,
       lastMuted: null,
@@ -817,11 +920,18 @@
     return ref;
   }
 
-  function renderDashboard() {
-    if (!appState) return;
-    const slots = appState.slots || {};
-    const mem = appState.memory || { totalMB: 0, sharedMB: 0, streamsMB: 0, bySlot: {} };
-    const cfg = appState.config || {};
+  function sameInputs(previous, next) {
+    return previous && previous.length === next.length && next.every((value, i) => value === previous[i]);
+  }
+
+  function renderDashboardSummary(slots, mem, cfg) {
+    const inputs = [
+      currentLocale, cfg.performanceProfile, cfg.lowRamMode, cfg.farmFpsCap, cfg.unfocusedFpsCap,
+      mem.totalMB, mem.sharedMB, mem.streamsMB,
+    ];
+    for (const id of ACCOUNT_IDS) inputs.push(slotDisplayName(id), slots[id]?.status, mem.bySlot?.[id]);
+    if (sameInputs(dashboardSummaryInputs, inputs)) return;
+    dashboardSummaryInputs = inputs;
 
     let activeCount = 0;
     let hibernatedCount = 0;
@@ -830,47 +940,38 @@
     for (const id of ACCOUNT_IDS) {
       const st = slots[id]?.status || 'hibernated';
       if (st === 'hibernated') hibernatedCount += 1;
-      else activeCount += 1;
-      viewsMB += Number(mem.bySlot?.[id]) || 0;
+      else if (st !== 'failed' && st !== 'crashed') activeCount += 1;
+      const mb = slotMemory(mem, id, st);
+      viewsMB = mb == null || viewsMB == null ? null : viewsMB + mb;
     }
 
     const activeEl = document.getElementById('summary-active-sessions');
     const activeSub = document.getElementById('summary-active-sub');
     setElText(activeEl, `${activeCount} / 4`);
-    setElText(activeSub, t('dashboard.summaryActiveSub', {
-      running: activeCount,
-      hibernated: hibernatedCount,
-    }));
+    setElText(activeSub, t(hibernatedCount === 1 ? 'dashboard.summaryActiveOne' : 'dashboard.summaryActiveSub',
+      { hibernated: hibernatedCount }));
 
     const ramEl = document.getElementById('summary-total-ram');
     const ramSub = document.getElementById('summary-ram-sub');
-    const streamsMB = Number(mem.streamsMB) || 0;
+    const streamsMB = mem.streamsMB;
     if (ramEl) {
-      setElText(ramEl, `${formatInt(mem.totalMB || 0)} MB`);
+      setElText(ramEl, Number.isFinite(mem.totalMB) ? `${formatInt(mem.totalMB)} MB` : '—');
       const tooltipKey = streamsMB > 0 ? 'topbar.ramTooltipStreams' : 'topbar.ramTooltip';
       setElTitle(ramEl, t(tooltipKey, {
-        total: formatInt(mem.totalMB || 0),
-        shared: formatInt(mem.sharedMB || 0),
-        streams: formatInt(streamsMB),
-        slots: ACCOUNT_IDS.map(id => `${slotDisplayName(id)}: ${formatInt(mem.bySlot?.[id] || 0)} MB`).join(', '),
+        total: memoryNumber(mem.totalMB),
+        shared: memoryNumber(mem.sharedMB),
+        streams: memoryNumber(streamsMB),
+        slots: ACCOUNT_IDS.map(id => `${slotDisplayName(id)}: ${memoryNumber(slotMemory(mem, id, slots[id]?.status))} MB`).join(', '),
       }));
     }
     if (ramSub) {
       const subKey = streamsMB > 0 ? 'dashboard.summaryRamSubStreams' : 'dashboard.summaryRamSub';
       setElText(ramSub, t(subKey, {
-        shared: formatInt(mem.sharedMB || 0),
-        views: formatInt(viewsMB),
-        streams: formatInt(streamsMB),
+        shared: memoryNumber(mem.sharedMB),
+        views: memoryNumber(viewsMB),
+        streams: memoryNumber(streamsMB),
       }));
     }
-    const ramSpark = document.getElementById('dashboard-ram-sparkline');
-    if (ramSpark && window.FieldStation?.sparkline?.renderSparkline) {
-      const hist = Array.isArray(mem.history)
-        ? mem.history.map((p) => (typeof p === 'number' ? p : Number(p?.totalMB))).filter(Number.isFinite)
-        : [];
-      window.FieldStation.sparkline.renderSparkline(ramSpark, hist.length ? hist : [Number(mem.totalMB) || 0], { min: 0 });
-    }
-
     const perfEl = document.getElementById('summary-perf-mode');
     const perfSub = document.getElementById('summary-perf-sub');
     const profile = cfg.performanceProfile || (cfg.lowRamMode === false ? 'performance' : 'balanced');
@@ -884,8 +985,122 @@
         unfocused: cfg.unfocusedFpsCap ?? 1,
       }));
     } else {
-      setElText(perfEl, t('dashboard.perfLowRam'));
+      setElText(perfEl, t('dashboard.perfBalanced'));
       setElText(perfSub, t('dashboard.perfSubLow', { fps: cfg.farmFpsCap || 15 }));
+    }
+  }
+
+  function xpMeter(bar) {
+    return { bar, label: bar.querySelector('.xp-label'), fill: bar.querySelector('.xp-bar-fill'), percent: bar.lastElementChild };
+  }
+
+  function renderXpMeter(ref, key, xp, levelStart, target, level) {
+    // The game sends cumulative totals. Older snapshots may only have within-level XP.
+    const start = levelStart ?? 0;
+    const known = Number.isFinite(xp) && Number.isFinite(start) && start >= 0 &&
+      Number.isFinite(target) && target > start;
+    setHidden(ref.bar, !known);
+    if (!known || sameInputs(ref.inputs, [currentLocale, xp, start, target, level])) return;
+    ref.inputs = [currentLocale, xp, start, target, level];
+    const label = t(key);
+    const span = target - start;
+    const earned = Math.max(0, Math.min(span, xp - start));
+    const fraction = earned / span;
+    const pct = earned === span ? 100 : Math.min(99, Math.round(fraction * 100));
+    const value = formatInt(earned) + ' / ' + formatInt(span);
+    const title = level == null ? label : label + ' · ' + t('scout.levelShort', { level: formatInt(level) });
+    setElText(ref.label, label);
+    setElText(ref.percent, pct + '%');
+    setElTitle(ref.bar, title + ' · ' + value);
+    setElAttr(ref.bar, 'aria-label', title);
+    setElAttr(ref.bar, 'aria-valuenow', String(pct));
+    setElAttr(ref.bar, 'aria-valuetext', value + ' (' + pct + '%)');
+    ref.fill.style.transform = 'scaleX(' + fraction + ')';
+  }
+
+  function renderDashboardXp(ref, slot) {
+    const pk = slot.connected ? slot.activePokemon : null;
+    renderXpMeter(ref.partnerXp, 'dashboard.pokemonXp', pk?.xp, pk?.xpAtLevelStart, pk?.xpToNextLevel, pk?.level);
+    renderXpMeter(ref.trainerXp, 'dashboard.trainerXp', slot.connected ? slot.trainerXp : null,
+      slot.trainerXpAtLevelStart, slot.trainerXpToNextLevel, slot.trainerLevel);
+    setHidden(ref.xpMetersEl, ref.partnerXp.bar.hidden && ref.trainerXp.bar.hidden);
+    setHidden(ref.progressHeaderEl, !pk || ref.xpMetersEl.hidden);
+    if (!ref.progressHeaderEl.hidden) {
+      const name = pk.name || t('dashboard.pokemonXp');
+      setElText(ref.xpLabelEl, name);
+      setElTitle(ref.xpLabelEl, name);
+      setElText(ref.xpLevelEl, pk.level == null ? '' : t('scout.levelShort', { level: formatInt(pk.level) }));
+    }
+  }
+
+  function setSessionMetric(metric, label, value, sub) {
+    setElText(metric.labelEl, t(label));
+    setElText(metric.valueEl, value);
+    setElText(metric.subEl, sub);
+  }
+
+  function renderSessionXp(ref, slot, summary) {
+    const trainerEta = formatLevelEta(
+      slot.trainerXp,
+      slot.trainerXpToNextLevel,
+      summary.rates?.trainerXp,
+      Number(slot.trainerLevel || 0) + 1,
+    );
+    const pokemonEta = slot.activePokemon
+      ? formatLevelEta(
+          slot.activePokemon.xp,
+          slot.activePokemon.xpToNextLevel,
+          summary.rates?.pokemonXp,
+          Number(slot.activePokemon.level || 0) + 1,
+        )
+      : t('dashboard.etaUnavailable');
+    setSessionMetric(ref.metricEls[0], 'dashboard.trainerXp', formatCompact(summary.trainerXp),
+      `${formatRate(summary.rates?.trainerXp)} · ${trainerEta}`);
+    setSessionMetric(ref.metricEls[1], 'dashboard.pokemonXp', formatCompact(summary.pokemonXp),
+      `${formatRate(summary.rates?.pokemonXp)} · ${pokemonEta}`);
+  }
+
+  function renderSessionTotals(ref, slot, summary) {
+    const profit = summary.netProfit == null
+      ? '—'
+      : `${summary.netProfit < 0 ? '−' : ''}${formatInt(Math.abs(summary.netProfit))}`;
+    const spendText = summary.spendComplete
+      ? t('dashboard.profitBreakdown', {
+          gold: formatInt(summary.gold),
+          spend: formatInt(summary.spent),
+        })
+      : t('dashboard.profitIncomplete', {
+          gold: formatInt(summary.gold),
+          spend: formatInt(summary.spent),
+        });
+    const captureCoverage = slot.autoCapture?.bodies
+      ? ` · ${t('dashboard.autoCaptureCoverage', {
+          thrown: formatInt(slot.autoCapture.thrown),
+          bodies: formatInt(slot.autoCapture.bodies),
+        })}`
+      : '';
+    setSessionMetric(ref.metricEls[2], 'dashboard.netProfit', profit, spendText);
+    ref.metricEls[2].wrap.classList.toggle('negative', summary.netProfit < 0);
+    setSessionMetric(ref.metricEls[3], 'dashboard.defeats', formatInt(summary.defeats), formatRate(summary.rates?.defeats, 1));
+    setSessionMetric(ref.metricEls[4], 'dashboard.captures', formatInt(summary.captures),
+      `${formatRate(summary.rates?.captures, 1)}${captureCoverage}`);
+  }
+
+  function renderDashboard() {
+    if (!appState) return;
+    const slots = appState.slots || {};
+    const mem = appState.memory || {};
+    renderDashboardSummary(slots, mem, appState.config || {});
+    const ramSpark = document.getElementById('dashboard-ram-sparkline');
+    if (ramSpark && window.FieldStation?.sparkline?.renderSparkline) {
+      const hist = Array.isArray(mem.history)
+        ? mem.history.map((p) => (typeof p === 'number' ? p : p?.totalMB)).filter(Number.isFinite)
+        : [];
+      if (!hist.length && Number.isFinite(mem.totalMB)) hist.push(mem.totalMB);
+      if (hist.length !== dashboardRamSeries.length || hist.some((value, i) => value !== dashboardRamSeries[i])) {
+        window.FieldStation.sparkline.renderSparkline(ramSpark, hist, { min: 0 });
+        dashboardRamSeries = hist;
+      }
     }
 
     const cardsHost = document.getElementById('dashboard-accounts');
@@ -898,78 +1113,7 @@
       const role = slotId === 'main' ? t('account.roleMain') : t('account.roleFarm');
       const status = slot.status || 'hibernated';
       const isHibernated = status === 'hibernated';
-      const slotMb = Number(mem.bySlot?.[slotId]) || 0;
-      const ramText = isHibernated
-        ? t('dashboard.slotRamOff')
-        : t('dashboard.slotRam', { mb: formatInt(slotMb) });
-
-      let telemetryText;
-      let synced = false;
-      if (slot.connected && slot.trainerLevel != null) {
-        synced = true;
-        telemetryText = slot.activePokemon
-          ? t('dashboard.telemetrySynced', {
-              trainerLv: formatInt(slot.trainerLevel),
-              pokemon: slot.activePokemon.name,
-              pokeLv: formatInt(slot.activePokemon.level),
-            })
-          : t('dashboard.telemetryNoActive', {
-              trainerLv: formatInt(slot.trainerLevel),
-            });
-      } else {
-        telemetryText = t(isHibernated ? 'station.noSession' : 'dashboard.telemetryWaiting');
-      }
-
-      setElText(ref.roleEl, role);
-      setElText(ref.nameEl, name);
-      const badgeClass = `status-badge ${status}`;
-      if (ref.badgeEl.className !== badgeClass) ref.badgeEl.className = badgeClass;
-      const dotClass = `status-dot ${status}`;
-      if (ref.dotEl.className !== dotClass) ref.dotEl.className = dotClass;
-      setElText(ref.statusTextEl, statusLabel(status));
-
-      const telClass = `telemetry${synced ? ' synced' : ''}`;
-      if (ref.telemetryWrapEl.className !== telClass) ref.telemetryWrapEl.className = telClass;
-      setElText(ref.telemetryTextEl, telemetryText);
-      setElText(ref.ramTextEl, ramText);
-
-      if (synced && slot.currentZone) {
-        ref.zoneChipEl.hidden = false;
-        setElText(ref.zoneChipEl, t('dashboard.zoneChip', { zone: slot.currentZone }));
-      } else {
-        ref.zoneChipEl.hidden = true;
-      }
-
-      // XP bar (prefer active Pokemon XP, fall back to trainer XP)
-      const pkXp = slot.activePokemon;
-      let xpLabel = '';
-      let xpValue = '';
-      let xpPct = null;
-      if (synced && pkXp && Number(pkXp.xpToNextLevel) > 0) {
-        const cur = Math.max(0, Number(pkXp.xp) || 0);
-        const target = Number(pkXp.xpToNextLevel);
-        xpPct = Math.max(0, Math.min(100, Math.round((cur / target) * 100)));
-        xpLabel = pkXp.name || t('dashboard.pokemonXp');
-        xpValue = `${t('scout.levelShort', { level: formatInt(pkXp.level || 1) })} · ${xpPct}%`;
-      } else if (synced && slot.trainerLevel != null && Number(slot.trainerXpToNextLevel) > 0) {
-        const cur = Math.max(0, Number(slot.trainerXp) || 0);
-        const target = Number(slot.trainerXpToNextLevel);
-        xpPct = Math.max(0, Math.min(100, Math.round((cur / target) * 100)));
-        xpLabel = t('dashboard.trainerXp');
-        xpValue = `${t('scout.levelShort', { level: formatInt(slot.trainerLevel) })} · ${xpPct}%`;
-      }
-      if (xpPct !== null && ref.xpBarEl) {
-        ref.xpBarEl.hidden = false;
-        setElText(ref.xpLabelEl, xpLabel);
-        setElText(ref.xpValueEl, xpValue);
-        const widthStr = `${xpPct}%`;
-        if (ref.xpFillEl && ref.xpFillEl.style.width !== widthStr) {
-          ref.xpFillEl.style.width = widthStr;
-        }
-      } else if (ref.xpBarEl) {
-        ref.xpBarEl.hidden = true;
-      }
-
+      const slotMb = slotMemory(mem, slotId, status);
       // Automation micro-badges
       const auto = slot.automations || {};
       const uiPrefs = automationUi.accounts[slotId] || {};
@@ -984,6 +1128,76 @@
         streamFullAcct?.twitch?.prefs?.enabled ||
         streamFullAcct?.kick?.prefs?.enabled,
       );
+      // IPC gives each slot a new object. Compare the values visible in a collapsed row.
+      const pk = slot.activePokemon;
+      const summary = slot.sessionSummary;
+      const synced = slot.connected && slot.trainerLevel != null;
+      const xpInputs = [
+        currentLocale, slot.connected, slot.trainerLevel, slot.trainerXp, slot.trainerXpAtLevelStart, slot.trainerXpToNextLevel,
+        pk?.name, pk?.level, pk?.xp, pk?.xpAtLevelStart, pk?.xpToNextLevel,
+      ];
+      if (!sameInputs(ref.xpInputs, xpInputs)) {
+        renderDashboardXp(ref, slot);
+        ref.xpInputs = xpInputs;
+      }
+      if (summary && ref.detailsEl.open) {
+        const rates = summary.rates;
+        // Progress changes the level estimates independently of battle totals.
+        const progress = [...xpInputs, summary.trainerXp, summary.pokemonXp, rates?.trainerXp, rates?.pokemonXp];
+        if (!sameInputs(ref.progress, progress)) {
+          renderSessionXp(ref, slot, summary);
+          ref.progress = progress;
+        }
+        const totals = [
+          currentLocale, summary.netProfit, summary.spendComplete, summary.gold, summary.spent,
+          summary.defeats, summary.captures, rates?.defeats, rates?.captures, slot.autoCapture?.bodies, slot.autoCapture?.thrown,
+        ];
+        if (!sameInputs(ref.totals, totals)) {
+          renderSessionTotals(ref, slot, summary);
+          ref.totals = totals;
+        }
+      }
+      const inputs = [
+        currentLocale, name, status, slot.recovering, slot.muted, slotMb, slot.connected, slot.currentZone,
+        slot.trainerLevel, summary ? Math.floor(summary.elapsedMs / 60_000) : null,
+        auto.autoCapture ?? uiPrefs.autoCapture, auto.autoSwitchXp ?? uiPrefs.autoSwitchXp,
+        auto.autoRedeemPass ?? uiPrefs.autoRedeemPass, restockOn, streamOn,
+      ];
+      if (sameInputs(ref.inputs, inputs)) continue;
+      ref.inputs = inputs;
+      const ramText = isHibernated
+        ? t('dashboard.slotRamOff')
+        : slotMb == null ? '—' : t('dashboard.slotRam', { mb: formatInt(slotMb) });
+
+      const failed = status === 'failed' || status === 'crashed';
+      const telemetryText = failed ? (slot.recovering ? t('stage.autoRetry') : '') : synced
+        ? t('dashboard.trainerLevel', { level: formatInt(slot.trainerLevel) })
+        : t(isHibernated ? 'station.noSession' : 'dashboard.telemetryWaiting');
+
+      setElText(ref.roleEl, role);
+      setElText(ref.nameEl, name);
+      setElTitle(ref.nameEl, name);
+      const badgeClass = `status-badge ${status}`;
+      if (ref.badgeEl.className !== badgeClass) ref.badgeEl.className = badgeClass;
+      const dotClass = `status-dot ${status}`;
+      if (ref.dotEl.className !== dotClass) ref.dotEl.className = dotClass;
+      setElText(ref.statusTextEl, statusLabel(status));
+
+      const telClass = `telemetry${synced ? ' synced' : ''}`;
+      if (ref.telemetryWrapEl.className !== telClass) ref.telemetryWrapEl.className = telClass;
+      setElText(ref.telemetryTextEl, telemetryText);
+      setHidden(ref.telemetryWrapEl, !telemetryText);
+      setElText(ref.ramTextEl, ramText);
+
+      if (synced && slot.currentZone) {
+        setHidden(ref.zoneChipEl, false);
+        const zone = t('dashboard.zoneChip', { zone: slot.currentZone });
+        setElText(ref.zoneChipEl, zone);
+        setElTitle(ref.zoneChipEl, zone);
+      } else {
+        setHidden(ref.zoneChipEl, true);
+      }
+
       const badgeFlags = {
         autoCapture: [Boolean(auto.autoCapture ?? uiPrefs.autoCapture), t('dashboard.badgeCapture')],
         autoSwitchXp: [Boolean(auto.autoSwitchXp ?? uiPrefs.autoSwitchXp), t('dashboard.badgeSwitchXp')],
@@ -995,72 +1209,30 @@
       for (const [kind, [active, label]] of Object.entries(badgeFlags)) {
         const bRef = ref.badgeEls?.[kind];
         if (!bRef?.el) continue;
-        bRef.el.hidden = !active;
+        setHidden(bRef.el, !active);
         if (active) {
           anyBadge = true;
           setElText(bRef.labelEl, label);
+          setElTitle(bRef.el, label);
         }
       }
-      if (ref.autoBadgesEl) ref.autoBadgesEl.hidden = !anyBadge;
+      setHidden(ref.autoBadgesEl, !anyBadge);
 
-      const summary = slot.sessionSummary;
       if (!summary) {
-        ref.detailsEl.hidden = true;
+        setHidden(ref.detailsEl, true);
       } else {
-        ref.detailsEl.hidden = false;
-        setElText(ref.summaryTitleEl, t('dashboard.sessionSummary'));
-        setElText(ref.elapsedEl, formatElapsed(summary.elapsedMs));
-        if (ref.detailsEl.open) {
-          const trainerEta = formatLevelEta(
-            slot.trainerXp,
-            slot.trainerXpToNextLevel,
-            summary.rates?.trainerXp,
-            Number(slot.trainerLevel || 0) + 1,
-          );
-          const pokemonEta = slot.activePokemon
-            ? formatLevelEta(
-                slot.activePokemon.xp,
-                slot.activePokemon.xpToNextLevel,
-                summary.rates?.pokemonXp,
-                Number(slot.activePokemon.level || 0) + 1,
-              )
-            : t('dashboard.etaUnavailable');
-          const profit = summary.netProfit == null
-            ? '—'
-            : `${summary.netProfit < 0 ? '−' : ''}${formatInt(Math.abs(summary.netProfit))}`;
-          const spendText = summary.spendComplete
-            ? t('dashboard.profitBreakdown', {
-                gold: formatInt(summary.gold),
-                spend: formatInt(summary.spent),
-              })
-            : t('dashboard.profitIncomplete', {
-                gold: formatInt(summary.gold),
-                spend: formatInt(summary.spent),
-              });
-          const captureCoverage = slot.autoCapture?.bodies
-            ? ` · ${t('dashboard.autoCaptureCoverage', {
-                thrown: formatInt(slot.autoCapture.thrown),
-                bodies: formatInt(slot.autoCapture.bodies),
-              })}`
-            : '';
-          const rows = [
-            ['dashboard.trainerXp', formatCompact(summary.trainerXp), `${formatRate(summary.rates?.trainerXp)} · ${trainerEta}`, false],
-            ['dashboard.pokemonXp', formatCompact(summary.pokemonXp), `${formatRate(summary.rates?.pokemonXp)} · ${pokemonEta}`, false],
-            ['dashboard.netProfit', profit, spendText, summary.netProfit != null && summary.netProfit < 0],
-            ['dashboard.defeats', formatInt(summary.defeats), formatRate(summary.rates?.defeats, 1), false],
-            ['dashboard.captures', formatInt(summary.captures), `${formatRate(summary.rates?.captures, 1)}${captureCoverage}`, false],
-          ];
-          rows.forEach(([labelKey, value, sub, isNegative], idx) => {
-            const m = ref.metricEls[idx];
-            setElText(m.labelEl, t(labelKey));
-            setElText(m.valueEl, value);
-            setElText(m.subEl, sub);
-            m.wrap.classList.toggle('negative', Boolean(isNegative));
-          });
-        }
+        setHidden(ref.detailsEl, false);
+        const title = t('dashboard.sessionSummary');
+        const elapsed = formatElapsed(summary.elapsedMs);
+        setElText(ref.summaryTitleEl, title);
+        setElText(ref.elapsedEl, elapsed);
+        setElAttr(ref.summaryTitleEl.parentElement, 'aria-label', title + ' · ' + name + ' · ' + elapsed);
       }
 
-      setElText(ref.openLabelEl, t('dashboard.openTab'));
+      const openLabel = t('dashboard.openTab');
+      setElText(ref.openLabelEl, openLabel);
+      setElAttr(ref.openBtn, 'aria-label', openLabel + ' - ' + name);
+      setElTitle(ref.openBtn, openLabel + ' - ' + name);
       const powerAction = isHibernated ? 'start' : 'hibernate';
       const powerLabel = isHibernated ? t('topbar.start') : t('topbar.hibernate');
       if (ref.powerBtn.dataset.slotAction !== powerAction) ref.powerBtn.dataset.slotAction = powerAction;
@@ -1069,6 +1241,8 @@
         ref.lastPowerHibernated = isHibernated;
       }
       setElText(ref.powerLabelEl, powerLabel);
+      setElTitle(ref.powerBtn, powerLabel + ' - ' + name);
+      setElAttr(ref.powerBtn, 'aria-label', powerLabel + ' - ' + name);
 
       const muted = Boolean(slot.muted);
       const muteLabel = `${muted ? t('topbar.unmute') : t('topbar.mute')} · ${name}`;
@@ -1080,9 +1254,21 @@
       setElAttr(ref.muteBtn, 'aria-label', muteLabel);
 
       const reloadTitle = `${t('topbar.reload')} · ${name}`;
+      const active = document.activeElement;
+      const focusedReload = active === ref.reloadBtn || active === ref.recoveryBtn;
+      setHidden(ref.reloadBtn, failed);
+      setHidden(ref.recoveryBtn, !failed);
+      if (failed) {
+        setElText(ref.recoveryBtn.querySelector('span:last-child'), t('stage.restartBtn'));
+        setElAttr(ref.recoveryBtn, 'aria-label', reloadTitle);
+      }
       if (ref.reloadBtn.disabled !== isHibernated) ref.reloadBtn.disabled = isHibernated;
       setElTitle(ref.reloadBtn, reloadTitle);
       setElAttr(ref.reloadBtn, 'aria-label', reloadTitle);
+      if (focusedReload && (active.hidden || active.disabled)) {
+        const next = failed ? ref.recoveryBtn : isHibernated ? ref.powerBtn : ref.reloadBtn;
+        next.focus();
+      }
 
       const scoutLabel = `${t('scout.title')} · ${name}`;
       setElTitle(ref.scoutBtn, scoutLabel);
@@ -1091,9 +1277,11 @@
   }
 
   function setSettingsDirty(dirty) {
+    if (dirty) settingsEditRevision++;
     settingsDirty = Boolean(dirty);
     const saveBtn = document.getElementById('save-settings');
     if (saveBtn) saveBtn.classList.toggle('dirty', settingsDirty);
+    setHidden(document.getElementById('discard-settings'), !settingsDirty);
   }
 
   function revertUnsavedVisualPreview() {
@@ -1145,10 +1333,16 @@
     const pillLabel = document.getElementById('update-pill-label');
     if (pill && pillLabel) {
       const showPill = ['available', 'downloading', 'downloaded', 'error'].includes(status);
-      pill.hidden = !showPill;
+      if (pill.disabled !== installingUpdate) pill.disabled = installingUpdate;
+      setHidden(pill, !showPill);
       if (showPill) {
-        if (pill.dataset.status !== status) pill.dataset.status = status;
-        setElText(pillLabel, formatUpdateStatusText(u));
+        if (pill.dataset.status !== status) {
+          pill.dataset.status = status;
+          pill.querySelector('[data-glyph]').innerHTML = stationGlyph(status === 'error' ? 'alert' : 'download');
+        }
+        const label = status === 'error' ? t('update.error') : formatUpdateStatusText(u);
+        setElText(pillLabel, label);
+        setElAttr(pill, 'aria-label', label);
         const tip = status === 'downloaded'
           ? t('update.clickToInstall')
           : (u.error || formatUpdateStatusText(u));
@@ -1164,11 +1358,13 @@
       const labelSpan = checkBtn.querySelector('span[data-i18n]');
       if (status === 'downloaded') {
         if (labelSpan) setElText(labelSpan, t('settings.installUpdate'));
-        checkBtn.disabled = false;
+        if (checkBtn.disabled !== installingUpdate) checkBtn.disabled = installingUpdate;
         setElTitle(checkBtn, t('update.clickToInstall'));
       } else {
         if (labelSpan) setElText(labelSpan, t('settings.checkUpdates'));
-        checkBtn.disabled = isBrowserPreview || Boolean(u?.manualOnly) || status === 'unsupported' || status === 'checking';
+        const disabled = isBrowserPreview || Boolean(u?.manualOnly) || status === 'unsupported' ||
+          status === 'checking' || status === 'downloading' || installingUpdate;
+        if (checkBtn.disabled !== disabled) checkBtn.disabled = disabled;
         setElTitle(checkBtn, isBrowserPreview ? t('station.desktopOnly') : '');
       }
     }
@@ -1189,8 +1385,8 @@
         return `<div class="partition-item">
           <span class="partition-name">${slotIconHtml(slotId)} ${escapeHtml(name)}</span>
           <div class="partition-btns">
-            <button class="compact-btn secondary" type="button" data-open-path="${slotId}"${desktopOnly}>${escapeHtml(t('settings.partitionFolder'))}</button>
-            <button class="compact-btn secondary" type="button" data-slot-action="clear-cache" data-slot-id="${slotId}"${desktopOnly}>${escapeHtml(t('settings.clearCache'))}</button>
+            <button class="compact-btn secondary" type="button" data-open-path="${slotId}" aria-label="${escapeHtml(t('settings.partitionFolder') + ' · ' + name)}"${desktopOnly}>${escapeHtml(t('settings.partitionFolder'))}</button>
+            <button class="compact-btn secondary" type="button" data-slot-action="clear-cache" data-slot-id="${slotId}" aria-label="${escapeHtml(t('settings.clearCache') + ' · ' + name)}"${desktopOnly}>${escapeHtml(t('settings.clearCache'))}</button>
           </div>
         </div>`;
       }).join('');
@@ -1204,9 +1400,12 @@
             const roleText = slotId === 'main'
               ? t('account.roleMain')
               : `${t('account.roleFarm')} ${idx}`;
-            const labelEl = namesHost.querySelector(`input[data-account-name="${slotId}"]`)
-              ?.closest('.field-label')
-              ?.querySelector('.name-field-role');
+            const input = namesHost.querySelector(`input[data-account-name="${slotId}"]`);
+            // A translated default is a label, not a custom rename on the next save.
+            if (input && input.value === input.defaultValue) {
+              input.defaultValue = input.value = slotDisplayName(slotId);
+            }
+            const labelEl = input?.closest('.field-label')?.querySelector('.name-field-role');
             if (labelEl) setElText(labelEl, roleText);
           });
         }
@@ -1326,7 +1525,7 @@
     // Keeping an empty dark backdrop avoids visual clutter behind active views during window resize.
     if (status === 'running' && isBrowserPreview) {
       return `<div class="stage-placeholder preview-stage${cellClass}" data-stage-slot="${slotId}"><div class="placeholder-card">
-        ${slotIconHtml(slotId, 'placeholder-avatar')}<h3>${escapeHtml(name)}</h3>
+        ${slotIconHtml(slotId, 'placeholder-avatar')}<h3 title="${escapeHtml(name)}">${escapeHtml(name)}</h3>
         <p class="placeholder-status">${escapeHtml(t('station.previewGame'))}</p><p>${escapeHtml(t('station.previewHint'))}</p>
       </div></div>`;
     }
@@ -1338,7 +1537,7 @@
       return `<div class="stage-placeholder${cellClass}" data-stage-slot="${slotId}">
         <div class="game-panel placeholder-card">
           ${slotIconHtml(slotId, 'placeholder-avatar')}
-          <h3>${escapeHtml(name)}</h3>
+          <h3 title="${escapeHtml(name)}">${escapeHtml(name)}</h3>
           <div class="spinner" aria-hidden="true"></div>
           <p class="placeholder-status">${escapeHtml(t('stage.loadingTitle'))}</p>
           <p>${escapeHtml(t('stage.loadingDesc', { url: slot.url || appState?.config?.gameUrl || '' }))}</p>
@@ -1351,12 +1550,12 @@
       return `<div class="stage-placeholder${cellClass}" data-stage-slot="${slotId}">
         <div class="game-panel placeholder-card">
           ${slotIconHtml(slotId, 'placeholder-avatar')}
-          <h3>${escapeHtml(name)}</h3>
-          <p class="placeholder-status">${escapeHtml(t(`stage.${stateKey}Title`))}</p>
+          <h3 title="${escapeHtml(name)}">${escapeHtml(name)}</h3>
+          <p class="placeholder-status failure">${stationGlyph('alert')}${escapeHtml(t(`stage.${stateKey}Title`))}</p>
           <p>${escapeHtml(t(`stage.${stateKey}Desc`))}</p>
           ${slot.recovering ? `<p class="placeholder-retry">${escapeHtml(t('stage.autoRetry'))}</p>` : ''}
           <div class="placeholder-actions">
-            <button class="compact-btn primary-btn" type="button" data-slot-action="reload" data-slot-id="${slotId}">${escapeHtml(t('stage.restartBtn'))}</button>
+            <button class="compact-btn primary-btn" type="button" data-slot-action="reload" data-slot-id="${slotId}" aria-label="${escapeHtml(t('stage.restartBtn') + ' · ' + name)}">${escapeHtml(t('stage.restartBtn'))}</button>
           </div>
         </div>
       </div>`;
@@ -1365,14 +1564,110 @@
     return `<div class="stage-placeholder${cellClass}" data-stage-slot="${slotId}">
       <div class="game-panel placeholder-card">
         ${slotIconHtml(slotId, 'placeholder-avatar')}
-        <h3>${escapeHtml(name)}</h3>
-        <p class="placeholder-status">${escapeHtml(t('stage.hibernatedTitle'))}</p>
+        <h3 title="${escapeHtml(name)}">${escapeHtml(name)}</h3>
+        <p class="placeholder-status">${escapeHtml(t(isQuadrant ? 'status.hibernated' : 'stage.hibernatedTitle'))}</p>
         <p>${escapeHtml(t('stage.hibernatedDesc'))}</p>
         <div class="placeholder-actions">
-          <button class="compact-btn primary-btn" type="button" data-slot-action="start" data-slot-id="${slotId}">${escapeHtml(t('stage.startBtn'))}</button>
+          <button class="compact-btn primary-btn" type="button" data-slot-action="start" data-slot-id="${slotId}" aria-label="${escapeHtml(t('stage.startBtn') + ' · ' + name)}">${escapeHtml(t('stage.startBtn'))}</button>
         </div>
       </div>
     </div>`;
+  }
+
+  // Keep the focus/pair selectors and buttons alive while account statuses change.
+  function renderGridControls(bar, layout, focus, pair) {
+    const key = JSON.stringify([currentLocale, ...ACCOUNT_IDS.map(id => slotDisplayName(id))]);
+    if (key !== lastGridSubbarKey) {
+      const options = ACCOUNT_IDS.map(id =>
+        `<option value="${id}">${escapeHtml(slotDisplayName(id))}</option>`).join('');
+      const select = (id, label) =>
+        `<select class="grid-slot-select" id="${id}" aria-label="${escapeHtml(t(label))}">${options}</select>`;
+      const layouts = [
+        ['2x2', 'grid', 'grid.layout2x2'], ['focus', 'layoutFocus', 'grid.layoutFocus'], ['1x2', 'layoutPair', 'grid.layout1x2'],
+      ];
+      bar.innerHTML = `<div class="layout-switcher" role="group" aria-label="${escapeHtml(t('grid.layoutLabel'))}">
+          ${layouts.map(([value, icon, label]) => `<button class="layout-btn" type="button" data-grid-layout="${value}" title="${escapeHtml(t(label))}">${stationGlyph(icon)}<span>${escapeHtml(t(label))}</span></button>`).join('')}
+        </div>
+        <div class="grid-layout-controls" data-layout-options="focus">${select('grid-focus-select', 'grid.focusSlotLabel')}</div>
+        <div class="grid-layout-controls" data-layout-options="1x2">
+          ${select('grid-pair-a', 'grid.pairFirstLabel')}${select('grid-pair-b', 'grid.pairSecondLabel')}
+        </div>
+        <div class="grid-subbar-actions">
+          <button class="grid-mini-btn" type="button" id="grid-start-all">${escapeHtml(t('dashboard.startAll'))}</button>
+          <button class="grid-mini-btn" type="button" id="grid-hibernate-farms">${escapeHtml(t('dashboard.hibernateFarms'))}</button>
+        </div>
+        <div class="grid-subbar-slots" role="group" aria-label="${escapeHtml(t('grid.focusHint'))}">
+          ${ACCOUNT_IDS.map(id => `<div class="grid-slot-chip" data-account-id="${id}">
+              ${slotIconHtml(id, 'mini-portrait')}
+              <span class="status-dot" aria-hidden="true"></span>
+              <button class="grid-chip-btn" type="button" data-grid-focus="${id}" title="${escapeHtml(slotDisplayName(id))}">${escapeHtml(slotDisplayName(id))}</button>
+              <button class="grid-mini-btn" type="button" data-view="${id}" title="${escapeHtml(t('grid.expandSlot'))}" aria-label="${escapeHtml(t('grid.expandSlot') + ' · ' + slotDisplayName(id))}">${stationGlyph('open')}</button>
+              <button class="grid-mini-btn" type="button" data-slot-id="${id}"></button>
+            </div>`).join('')}
+        </div>`;
+      lastGridSubbarKey = key;
+    }
+    for (const button of bar.querySelectorAll('[data-grid-layout]')) {
+      const active = button.dataset.gridLayout === layout;
+      button.classList.toggle('active', active);
+      setElAttr(button, 'aria-pressed', String(active));
+    }
+    for (const group of bar.querySelectorAll('[data-layout-options]')) {
+      setHidden(group, group.dataset.layoutOptions !== layout);
+    }
+    const selected = [focus, ...pair];
+    bar.querySelectorAll('select').forEach((el, index) => {
+      if (el.value !== selected[index] && el !== document.activeElement) el.value = selected[index];
+    });
+    const target = currentQuickTargetSlot();
+    for (const button of bar.querySelectorAll('[data-grid-focus]')) {
+      const id = button.dataset.gridFocus;
+      const chip = button.parentElement;
+      const status = appState.slots?.[id]?.status || 'hibernated';
+      const outsidePair = layout === '1x2' && !pair.includes(id);
+      if (button.disabled !== outsidePair) button.disabled = outsidePair;
+      chip.classList.toggle('focused', target === id);
+      setElAttr(button, 'aria-pressed', String(target === id));
+      const description = slotDisplayName(id) + ' · ' + statusLabel(status);
+      setElAttr(button, 'aria-label', description);
+      setElTitle(button, description);
+      setElAttr(chip.querySelector('.status-dot'), 'class', 'status-dot ' + status);
+      const action = chip.querySelector('[data-slot-id]');
+      const start = status === 'hibernated';
+      const command = start ? 'start' : 'hibernate';
+      if (action.dataset.slotAction !== command) {
+        const label = t(start ? 'topbar.start' : 'topbar.hibernate');
+        action.dataset.slotAction = command;
+        action.innerHTML = stationGlyph(start ? 'play' : 'moon');
+        setElTitle(action, label);
+        setElAttr(action, 'aria-label', label + ' · ' + slotDisplayName(id));
+      }
+    }
+  }
+
+  // One cached placeholder per account. Switching layouts only moves the cells
+  // that change position, and starting one slot leaves its neighbors' focus intact.
+  const gridCells = new Map();
+  function updateGridCells(stage, ids, markup) {
+    for (const child of [...stage.children]) {
+      if (!ids.includes(child.dataset.stageSlot) || gridCells.get(child.dataset.stageSlot)?.node !== child) {
+        child.remove();
+      }
+    }
+    ids.forEach((id, index) => {
+      let cell = gridCells.get(id);
+      if (cell?.html !== markup[index]) {
+        cell?.node.remove();
+        const template = document.createElement('template');
+        template.innerHTML = markup[index];
+        cell = { html: markup[index], node: template.content.firstElementChild };
+        gridCells.set(id, cell);
+      }
+      const before = stage.children[index] || null;
+      if (before === cell.node) return;
+      if (cell.node.isConnected && stage.moveBefore) stage.moveBefore(cell.node, before);
+      else stage.insertBefore(cell.node, before);
+    });
   }
 
   function renderStageAndPanels() {
@@ -1398,15 +1693,20 @@
     }
     motionCtrl?.syncStageActive(isStage);
     const streamsPanel = document.getElementById('streams-panel');
-    if (dashboardPanel) dashboardPanel.hidden = viewMode !== 'dashboard';
-    if (automationPanel) automationPanel.hidden = viewMode !== 'automation';
-    if (streamsPanel) streamsPanel.hidden = viewMode !== 'streams';
-    if (settingsPanel) settingsPanel.hidden = viewMode !== 'settings';
-    if (stageView) stageView.hidden = !isStage;
-    if (viewMode === 'automation') renderAutomationPanel();
+    setHidden(dashboardPanel, viewMode !== 'dashboard');
+    setHidden(automationPanel, viewMode !== 'automation');
+    setHidden(document.getElementById('market-panel'), viewMode !== 'market');
+    setHidden(streamsPanel, viewMode !== 'streams');
+    setHidden(settingsPanel, viewMode !== 'settings');
+    setHidden(stageView, !isStage);
+    if (viewMode !== 'market' && marketPanelKey !== null) {
+      gameAutomationPanel?.leaveMarket();
+      marketPanelKey = null;
+    }
+    if (viewMode === 'automation' || viewMode === 'market') renderAutomationPanel();
 
     if (!isStage) {
-      if (gridSubbar) gridSubbar.hidden = true;
+      setHidden(gridSubbar, true);
       const layoutSig = `non-stage:${viewMode}`;
       if (layoutSig !== lastStageLayoutSig) {
         lastStageLayoutSig = layoutSig;
@@ -1417,7 +1717,7 @@
 
     if (viewMode === 'stream') {
       renderStreamViewerStage(gridSubbar, viewportStage);
-      const layoutSig = `stream:${lastGridSubbarHtml}:${lastViewportStageHtml}`;
+      const layoutSig = `stream:${lastGridSubbarKey}:${lastViewportStageHtml}`;
       if (layoutSig !== lastStageLayoutSig) {
         lastStageLayoutSig = layoutSig;
         scheduleViewportBoundsSync();
@@ -1432,75 +1732,8 @@
     const pairSlots = resolveGridPairSlots(cfg.gridPairSlots);
 
     if (gridSubbar) {
-      gridSubbar.hidden = !isGrid;
-      if (isGrid) {
-        const slotOptionsHtml = (selectedId) => ACCOUNT_IDS.map((id) => (
-          `<option value="${id}"${id === selectedId ? ' selected' : ''}>${escapeHtml(slotDisplayName(id))}</option>`
-        )).join('');
-        const layoutControlsHtml = gridLayout === 'focus'
-          ? `<div class="grid-layout-controls">
-              <select class="grid-slot-select" id="grid-focus-select" aria-label="${escapeHtml(t('grid.focusSlotLabel'))}">${slotOptionsHtml(gridFocusSlot)}</select>
-            </div>`
-          : gridLayout === '1x2'
-            ? `<div class="grid-layout-controls">
-                <select class="grid-slot-select" id="grid-pair-a" aria-label="${escapeHtml(t('grid.pairFirstLabel'))}">${slotOptionsHtml(pairSlots[0])}</select>
-                <select class="grid-slot-select" id="grid-pair-b" aria-label="${escapeHtml(t('grid.pairSecondLabel'))}">${slotOptionsHtml(pairSlots[1])}</select>
-              </div>`
-            : '';
-        const html = `<div class="layout-switcher" role="group" aria-label="${escapeHtml(t('grid.layoutLabel'))}">
-          <button class="layout-btn${gridLayout === '2x2' ? ' active' : ''}" type="button" data-grid-layout="2x2" aria-pressed="${gridLayout === '2x2'}" title="${escapeHtml(t('grid.layout2x2'))}">${stationGlyph('grid')}<span>${escapeHtml(t('grid.layout2x2'))}</span></button>
-          <button class="layout-btn${gridLayout === 'focus' ? ' active' : ''}" type="button" data-grid-layout="focus" aria-pressed="${gridLayout === 'focus'}" title="${escapeHtml(t('grid.layoutFocus'))}">${stationGlyph('layoutFocus')}<span>${escapeHtml(t('grid.layoutFocus'))}</span></button>
-          <button class="layout-btn${gridLayout === '1x2' ? ' active' : ''}" type="button" data-grid-layout="1x2" aria-pressed="${gridLayout === '1x2'}" title="${escapeHtml(t('grid.layout1x2'))}">${stationGlyph('layoutPair')}<span>${escapeHtml(t('grid.layout1x2'))}</span></button>
-        </div>
-        ${layoutControlsHtml}
-        <div class="grid-subbar-slots">
-          <span class="grid-bar-label">${escapeHtml(t('grid.focusHint'))}</span>
-          ${ACCOUNT_IDS.map((slotId) => {
-            const slot = appState.slots?.[slotId];
-            const st = slot?.status || 'hibernated';
-            const isHib = st === 'hibernated';
-            const focused = gridFocusedSlot === slotId;
-            return `<div class="grid-slot-chip${focused ? ' focused' : ''}">
-              <span class="status-dot ${st}" aria-hidden="true"></span>
-              <button class="grid-chip-btn" type="button" data-grid-focus="${slotId}" aria-pressed="${focused}">${escapeHtml(slotDisplayName(slotId))}</button>
-              <button class="grid-mini-btn" type="button" data-view="${slotId}" title="${escapeHtml(t('grid.expandSlot'))}" aria-label="${escapeHtml(t('grid.expandSlot') + ' · ' + slotDisplayName(slotId))}">${stationGlyph('open')}</button>
-              <button class="grid-mini-btn" type="button" data-slot-action="${isHib ? 'start' : 'hibernate'}" data-slot-id="${slotId}" title="${escapeHtml(t(isHib ? 'topbar.start' : 'topbar.hibernate'))}" aria-label="${escapeHtml(t(isHib ? 'topbar.start' : 'topbar.hibernate') + ' · ' + slotDisplayName(slotId))}">${stationGlyph(isHib ? 'play' : 'moon')}</button>
-            </div>`;
-          }).join('')}
-        </div>
-        <div class="grid-subbar-actions">
-          <button class="grid-mini-btn" type="button" id="grid-start-all">${escapeHtml(t('dashboard.startAll'))}</button>
-          <button class="grid-mini-btn" type="button" id="grid-hibernate-farms">${escapeHtml(t('dashboard.hibernateFarms'))}</button>
-        </div>`;
-        const activeEl = document.activeElement;
-        const inSubbar = Boolean(activeEl && gridSubbar.contains(activeEl));
-        const editingSelect = Boolean(inSubbar && activeEl.matches?.('select'));
-        if (html !== lastGridSubbarHtml && !editingSelect) {
-          let restoreSelector = '';
-          let fallbackSelector = '';
-          if (inSubbar) {
-            if (activeEl.dataset?.gridLayout) {
-              restoreSelector = `[data-grid-layout="${activeEl.dataset.gridLayout}"]`;
-            } else if (activeEl.dataset?.gridFocus) {
-              restoreSelector = `[data-grid-focus="${activeEl.dataset.gridFocus}"]`;
-            } else if (activeEl.id === 'grid-start-all' || activeEl.id === 'grid-hibernate-farms') {
-              restoreSelector = `#${activeEl.id}`;
-            } else if (activeEl.dataset?.slotAction && activeEl.dataset?.slotId) {
-              restoreSelector = `[data-slot-action="${activeEl.dataset.slotAction}"][data-slot-id="${activeEl.dataset.slotId}"]`;
-              fallbackSelector = `[data-slot-action][data-slot-id="${activeEl.dataset.slotId}"]`;
-            } else if (activeEl.dataset?.view) {
-              restoreSelector = `[data-view="${activeEl.dataset.view}"]`;
-            }
-          }
-          gridSubbar.innerHTML = html;
-          lastGridSubbarHtml = html;
-          if (restoreSelector) {
-            const nextControl = gridSubbar.querySelector(restoreSelector)
-              || (fallbackSelector ? gridSubbar.querySelector(fallbackSelector) : null);
-            nextControl?.focus?.({ preventScroll: true });
-          }
-        }
-      }
+      setHidden(gridSubbar, !isGrid);
+      if (isGrid) renderGridControls(gridSubbar, gridLayout, gridFocusSlot, pairSlots);
     }
 
     if (viewportStage) {
@@ -1511,20 +1744,68 @@
       const orderedGridSlots = gridLayout === 'focus'
         ? [gridFocusSlot, ...ACCOUNT_IDS.filter((id) => id !== gridFocusSlot)]
         : (gridLayout === '1x2' ? pairSlots : ACCOUNT_IDS);
-      const html = isGrid
-        ? orderedGridSlots.map((id) => buildStagePlaceholderHtml(id, true)).join('')
-        : buildStagePlaceholderHtml(viewMode, false);
+      const cells = isGrid ? orderedGridSlots.map(id => buildStagePlaceholderHtml(id, true)) : null;
+      const html = isGrid ? cells.join('') : buildStagePlaceholderHtml(viewMode, false);
       if (html !== lastViewportStageHtml) {
-        viewportStage.innerHTML = html;
+        const active = document.activeElement;
+        const owner = viewportStage.contains(active) && active.dataset.slotId;
+        if (isGrid) updateGridCells(viewportStage, orderedGridSlots, cells);
+        else viewportStage.innerHTML = html;
         lastViewportStageHtml = html;
+        // A recovery button disappears when its account starts loading. Keep
+        // keyboard focus on that account without changing the quick target.
+        if (owner && !active.isConnected && (isGrid ? orderedGridSlots.includes(owner) : viewMode === owner)) {
+          const replacement = viewportStage.querySelector(`[data-slot-id="${owner}"]`);
+          const fallback = isGrid ? gridSubbar.querySelector(`[data-grid-focus="${owner}"]`) : document.getElementById('quick-reload');
+          (replacement || fallback)?.focus({ preventScroll: true });
+        }
       }
     }
 
-    const layoutSig = `${viewMode}:${gridLayout}:${gridFocusSlot}:${pairSlots.join(',')}:${Boolean(gridSubbar?.hidden)}:${lastGridSubbarHtml}:${lastViewportStageHtml}`;
+    const layoutSig = `${viewMode}:${gridLayout}:${gridFocusSlot}:${pairSlots.join(',')}:${Boolean(gridSubbar?.hidden)}:${lastGridSubbarKey}:${lastViewportStageHtml}`;
     if (layoutSig !== lastStageLayoutSig) {
       lastStageLayoutSig = layoutSig;
       scheduleViewportBoundsSync();
     }
+  }
+
+  function renderMarketBook(id) {
+    if (id !== automationUi.slotId || appState?.viewMode !== 'market') return;
+    const slot = { ...appState.slots[id], marketBook: marketFeed.bookFor(id) };
+    gameAutomationPanel.render(id, { ...appState, slots: { ...appState.slots, [id]: slot } });
+  }
+
+  function optionActivity(key, slot, platform, stream, suspended) {
+    if (suspended) return t('automation.chaseControls');
+    if (platform) {
+      const status = stream?.status === 'failed' ? 'error'
+        : stream?.status === 'disabled' ? 'loading' : stream?.status || 'waiting-game';
+      return t(`streams.status.${status}`);
+    }
+    if (slot.status !== 'running') return statusLabel(slot.status);
+    if (!slot.connected) return t('chase.status.waiting');
+    const activity = slot.automationActivity;
+    if (!activity) return t('chase.status.waiting');
+    const code = key === 'autoCapture' ? activity.capture : key === 'autoSwitchXp' ? activity.xp
+      : key === 'autoRedeemPass' ? activity.pass : activity.restock;
+    if (code === 'insufficient-funds' || code === 'missing-basic-revive') {
+      return key === 'refillRevives'
+        ? t(code === 'insufficient-funds' ? 'automation.restockInsufficient' : 'automation.restockMissing')
+        : t('automation.monitoring');
+    }
+    const labels = {
+      pending: 'automation.confirming', ready: 'automation.monitoring', noBalls: 'chase.status.noBalls',
+      scouting: 'chase.status.scouting', switching: 'chase.status.switching', cooldown: 'chase.status.cooldown',
+      noPartner: 'automation.switchNoPokemon', noRoute: 'automation.switchNoRoute', error: 'error.requestFailed',
+      onRoute: 'automation.onRoute', level: 'automation.passLevel', claimed: 'automation.claimed',
+    };
+    const message = t(labels[code] || 'chase.status.waiting');
+    if (key === 'autoSwitchXp' && activity.route && ['switching', 'onRoute', 'cooldown'].includes(code)) {
+      return message + ' · ' + activity.route;
+    }
+    const stats = slot.autoCapture;
+    return key === 'autoCapture' && stats?.bodies != null ? message + ' · ' +
+      t('dashboard.autoCaptureCoverage', { thrown: formatInt(stats.thrown), bodies: formatInt(stats.bodies) }) : message;
   }
 
   function renderAutomationPanel() {
@@ -1540,18 +1821,69 @@
     }
 
     if (accountSelect.value !== automationUi.slotId) accountSelect.value = automationUi.slotId;
-    const preferences = automationUi.accounts[automationUi.slotId];
-    const streamSummaryAccount = appState?.streamSummary?.accounts?.[automationUi.slotId];
-    const streamAccount = appState?.streamFarm?.accounts?.[automationUi.slotId];
+    const marketAccount = document.getElementById('market-account');
+    if (marketAccount.dataset.names !== accountNamesSignature) {
+      marketAccount.innerHTML = accountSelect.innerHTML;
+      marketAccount.dataset.names = accountNamesSignature;
+    }
+    if (marketAccount.value !== automationUi.slotId) marketAccount.value = automationUi.slotId;
+    const activeId = automationUi.slotId;
+    const activeName = slotDisplayName(activeId);
+    for (const select of [marketAccount, accountSelect]) {
+      setElAttr(select, 'data-account-id', activeId);
+      setElTitle(select, activeName);
+    }
+    const context = document.getElementById(appState.viewMode === 'market' ? 'market-owner' : 'chase-owner');
+    setElAttr(context, 'data-account-id', activeId);
+    setElText(context, activeName);
+    if (appState.viewMode === 'market') {
+      // Price updates arrive on their own channel. XP, battle, and memory ticks
+      // must not run the market renderer or update hidden automation controls.
+      const id = automationUi.slotId;
+      const slot = appState.slots[id];
+      const key = JSON.stringify([id, currentLocale, slot.connected, slot.welcomeRevision,
+        appState.config?.gameAutomation?.[id]?.market, slot.marketActivity]);
+      if (key !== marketPanelKey) {
+        marketPanelKey = key;
+        renderMarketBook(id);
+      }
+      return;
+    }
+    const preferences = automationUi.accounts[activeId];
+    const slot = appState.slots[activeId];
+    const chasing = appState.config.gameAutomation?.[activeId]?.chase?.enabled;
     document.querySelectorAll('#automation-panel [data-automation-option]').forEach((input) => {
       const key = input.dataset.automationOption;
       if (!AUTOMATION_OPTION_KEYS.includes(key)) return;
       const platform = STREAM_AUTOMATION_OPTIONS[key];
-      const checked = platform
-        ? (streamSummaryAccount?.[platform]?.enabled ?? streamAccount?.[platform]?.prefs?.enabled) === true
-        : preferences[key] === true;
+      const stream = platform && (appState.streamSummary?.accounts?.[activeId]?.[platform] ??
+        appState.streamFarm?.accounts?.[activeId]?.[platform]);
+      const pending = pendingOptions.get(activeId + ':' + key);
+      const checked = pending ?? (platform ? (stream?.enabled ?? stream?.prefs?.enabled) === true : preferences[key] === true);
       if (input.checked !== checked) input.checked = checked;
+      const suspended = Boolean(chasing && (key === 'autoCapture' || key === 'autoSwitchXp'));
+      if (input.disabled !== suspended) input.disabled = suspended;
+      setElAttr(input, 'aria-busy', String(pending != null));
+      setElAttr(input, 'aria-disabled', String(suspended || pending != null));
+      setElAttr(input, 'aria-label', input.parentNode.querySelector('strong').textContent + ' · ' + activeName);
+      let note = document.getElementById('activity-' + key);
+      if (!note) {
+        note = document.createElement('small');
+        note.id = 'activity-' + key;
+        note.className = 'automation-activity';
+        const hint = input.parentNode.querySelector('small');
+        hint.id = 'hint-' + key;
+        hint.after(note);
+        input.setAttribute('aria-describedby', hint.id + ' ' + note.id);
+      }
+      const message = pending != null ? t('automation.saving')
+        : checked || suspended ? optionActivity(key, slot, platform, stream, suspended) : '';
+      setElText(note, message);
+      setHidden(note, !message);
+      note.toggleAttribute('data-paused', suspended || Boolean(platform && stream?.hasError) ||
+        (!platform && !slot.connected));
     });
+    gameAutomationPanel?.render(automationUi.slotId, appState);
   }
 
   function reportAutoSwitchXpResult(result, slotId, announceSuccess = false) {
@@ -1578,8 +1910,7 @@
     }
   }
 
-  async function handleAutoSwitchXpToggle(slotId, input, enabled) {
-    input.disabled = true;
+  async function handleAutoSwitchXpToggle(slotId, enabled) {
     try {
       const result = await client.setAutoSwitchXp(slotId, enabled);
       const acceptedStatuses = [
@@ -1611,19 +1942,15 @@
       }
     } catch (error) {
       showToast(error?.message || t('error.requestFailed'), true);
-    } finally {
-      input.disabled = false;
-      renderAutomationPanel();
     }
   }
 
-  async function handleAutoCaptureToggle(slotId, input, enabled) {
+  async function handleAutoCaptureToggle(slotId, enabled) {
     const errorKeys = {
       'wrong-game': 'automation.captureErrorWrongGame',
       unavailable: 'automation.captureErrorUnavailable',
     };
 
-    input.disabled = true;
     try {
       const result = await client.setAutoCapture(slotId, enabled);
       if (!result || !['enabled', 'unchanged', 'disabled', 'queued'].includes(result.status)) {
@@ -1644,9 +1971,6 @@
       }
     } catch (error) {
       showToast(error?.message || t('error.requestFailed'), true);
-    } finally {
-      input.disabled = false;
-      renderAutomationPanel();
     }
   }
 
@@ -1714,8 +2038,7 @@
     }
   }
 
-  async function handleAutoRedeemPassToggle(slotId, input, enabled) {
-    input.disabled = true;
+  async function handleAutoRedeemPassToggle(slotId, enabled) {
     try {
       const result = await client.setAutoRedeemPass(slotId, enabled);
       if (!result || !['disabled', 'queued', 'pending', 'up-to-date', 'redeeming', 'wrong-game'].includes(result.status)) {
@@ -1739,14 +2062,10 @@
       }
     } catch (error) {
       showToast(error?.message || t('error.requestFailed'), true);
-    } finally {
-      input.disabled = false;
-      renderAutomationPanel();
     }
   }
 
-  async function handleAutoRestockToggle(slotId, kind, input, enabled) {
-    input.disabled = true;
+  async function handleAutoRestockToggle(slotId, kind, enabled) {
     try {
       const result = await client.setAutoRestock(slotId, kind, enabled);
       // 'insufficient-funds' / 'missing-basic-revive' still mean the option was saved; they
@@ -1775,9 +2094,6 @@
       persistAutomationPreferences();
     } catch (error) {
       showToast(error?.message || t('error.requestFailed'), true);
-    } finally {
-      input.disabled = false;
-      renderAutomationPanel();
     }
   }
 
@@ -1892,7 +2208,8 @@
       const slotTabsHtml = ACCOUNT_IDS.map((slotId) => {
         const status = appState.slots?.[slotId]?.status || 'hibernated';
         const selected = scoutUi.slotId === slotId;
-        return `<button class="scout-slot-tab${selected ? ' active' : ''}" type="button" aria-pressed="${selected}" data-scout-slot="${slotId}"><span class="status-dot ${status}" aria-hidden="true"></span><span>${escapeHtml(slotDisplayName(slotId))}</span></button>`;
+        const label = escapeHtml(slotDisplayName(slotId) + ' · ' + statusLabel(status));
+        return `<button class="scout-slot-tab${selected ? ' active' : ''}" type="button" aria-pressed="${selected}" title="${label}" aria-label="${label}" data-scout-slot="${slotId}" data-account-id="${slotId}">${slotIconHtml(slotId, 'mini-portrait')}<span class="status-dot ${status}" aria-hidden="true"></span><span>${escapeHtml(slotDisplayName(slotId))}</span></button>`;
       }).join('');
       // Rewriting unchanged markup on every state push drops hover/focus and forces layout.
       if (slotTabsHtml !== scoutUi.slotTabsHtml || !slotTabs.firstElementChild) {
@@ -1971,8 +2288,13 @@
           return `<button class="scout-region-pill${selected ? ' active' : ''}" type="button" data-scout-region="${escapeHtml(region.id)}" aria-pressed="${selected}">${escapeHtml(region.label)}</button>`;
         }).join('');
       if (regionPillsHtml !== scoutUi.regionPillsHtml || !regionHost.firstElementChild) {
+        const focused = document.activeElement?.dataset.scoutRegion;
         regionHost.innerHTML = regionPillsHtml;
         scoutUi.regionPillsHtml = regionPillsHtml;
+        if (focused !== undefined) {
+          const previous = [...regionHost.children].find(button => button.dataset.scoutRegion === focused);
+          (previous || regionHost.firstElementChild)?.focus({ preventScroll: true });
+        }
       }
     }
   }
@@ -1981,6 +2303,16 @@
     const slot = appState?.slots?.[slotId];
     const cached = scoutUi.partnerLists[slotId];
     return Boolean(cached && cached.revision === (slot?.pokemonListRevision ?? 0));
+  }
+
+  function waitForScoutList() {
+    const { slotId, listFailure } = scoutUi;
+    const failed = listFailure?.slotId === slotId &&
+      listFailure.revision === (appState?.slots?.[slotId]?.pokemonListRevision ?? 0);
+    scoutUi.loading = !failed;
+    scoutUi.result = failed ? listFailure : null;
+    renderScoutResults();
+    if (!failed) ensureScoutPokemonList(slotId);
   }
 
   function ensureScoutPokemonList(slotId) {
@@ -2007,9 +2339,12 @@
         }
       })
       .catch((error) => {
-        console.error(`[Route Scout] Failed to load Pokemon for ${slotId}:`, error);
         if (scoutUi.open && scoutUi.slotId === slotId) {
-          showToast(error?.message || t('error.requestFailed'), true);
+          newerRevisionPending = requestedRevision !== (appState?.slots?.[slotId]?.pokemonListRevision ?? 0);
+          if (newerRevisionPending) return;
+          scoutUi.listFailure = { slotId, revision: requestedRevision, ready: false, reason: 'error',
+            error: error?.message || t('error.requestFailed') };
+          waitForScoutList();
         }
       })
       .finally(() => {
@@ -2106,7 +2441,7 @@
       const candidates = slot.candidates.map((candidate) => {
         const status = !candidate.accessible ? t('bounty.candidateLocked', { level: candidate.zone?.level ?? '?' }) : t('bounty.candidateNever');
         return `<div class="bounty-candidate${candidate.outperformsBenchmark ? ' outperforms' : ''}${!candidate.accessible ? ' locked' : ''}">
-          <div><strong>${escapeHtml(candidate.name)}</strong><small>${escapeHtml(candidate.zone?.title || status)}</small></div>
+          <div><strong>${escapeHtml(candidate.name)}</strong><small>${escapeHtml(candidate.accessible ? candidate.zone?.title || status : [candidate.zone?.title, status].filter(Boolean).join(' · '))}</small></div>
           <div class="bounty-candidate-score"><span>${escapeHtml(formatCompact(candidate.score))}/h</span>${candidate.isSelected ? `<em>${escapeHtml(t('bounty.selectedTag'))}</em>` : ''}</div></div>`;
       }).join('');
       const paths = slot.upgradePaths.map((path) => `${bountyBonusLabel(path.category)} ${'★'.repeat(path.stars)}`).join(' · ');
@@ -2124,6 +2459,7 @@
     const renderKey = [
       currentLocale,
       scoutUi.slotId,
+      slotDisplayName(scoutUi.slotId),
       scoutUi.mode,
       scoutUi.visibleRows,
       scoutUi.loading && !scoutUi.result,
@@ -2138,6 +2474,17 @@
     }
     scoutUi.renderedResult = scoutUi.result;
     scoutUi.renderedKey = renderKey;
+    const context = document.getElementById('scout-context');
+    context.hidden = !scoutUi.result?.ready;
+    if (!context.hidden) {
+      const partner = scoutUi.partnerLists[scoutUi.slotId]?.pokemonList.find(p =>
+        scoutUi.pokemonId ? String(p.id) === scoutUi.pokemonId : p.active);
+      const mode = document.querySelector('#scout-mode-tabs [aria-pressed=true]')?.textContent;
+      const labels = [slotDisplayName(scoutUi.slotId), partner?.name || t('scout.noPartnerOption'), mode];
+      labels.forEach((value, i) => setElText(context.children[i], value));
+      setElTitle(context, labels.join(' · '));
+      setElAttr(context, 'aria-label', t('scout.pokemonLabel') + ' · ' + labels.join(' · '));
+    }
     const awaitingBountyBoard = scoutUi.mode === 'bounties' && scoutUi.result?.ready && !scoutUi.result.bountyBoard;
     if ((scoutUi.loading && !scoutUi.result) || awaitingBountyBoard) {
       renderScoutPartnerDetails(null);
@@ -2166,11 +2513,13 @@
     clearTimeout(scoutUi.catalogRetryTimer);
     const sequence = ++scoutUi.reqSeq;
     if (!hasCurrentScoutPokemonList(scoutUi.slotId)) {
-      scoutUi.loading = true;
-      ensureScoutPokemonList(scoutUi.slotId);
-      renderScoutResults();
+      waitForScoutList();
       return;
     }
+    // Keep a background refresh steady but never present the previous ranking
+    // under a different partner, mode or filter while waiting for the worker.
+    const query = JSON.stringify([scoutUi.slotId, scoutUi.pokemonId, scoutUi.mode, scoutUi.unlockedOnly, scoutUi.region]);
+    if (query !== scoutUi.resultQuery) scoutUi.result = null;
     scoutUi.loading = true;
     if (!scoutUi.result) renderScoutResults();
     try {
@@ -2183,6 +2532,7 @@
       });
       if (sequence !== scoutUi.reqSeq || !hasCurrentScoutPokemonList(scoutUi.slotId) || response?.reason === 'superseded') return;
       scoutUi.loading = false;
+      scoutUi.resultQuery = query;
       scoutUi.result = response;
       renderScoutHeaderAndControls();
       renderScoutResults();
@@ -2222,6 +2572,7 @@
   function selectScoutSlot(slotId) {
     if (!ACCOUNT_IDS.includes(slotId) || scoutUi.slotId === slotId) return false;
     cancelScoutRefresh();
+    scoutUi.listFailure = null;
     scoutUi.slotId = slotId;
     scoutUi.pokemonId = scoutUi.partnerIds[slotId] || '';
     scoutUi.visibleRows = ROWS_PER_PAGE;
@@ -2229,27 +2580,31 @@
     return true;
   }
 
+  let scoutReturnTarget = null;
   function toggleScoutDrawer(forceOpen, targetSlotId) {
     const nextOpen = typeof forceOpen === 'boolean' ? forceOpen : !scoutUi.open;
     if (targetSlotId && ACCOUNT_IDS.includes(targetSlotId)) {
       selectScoutSlot(targetSlotId);
     } else if (nextOpen && !scoutUi.open && !scoutUi.pinned) {
-      const candidate = ACCOUNT_IDS.includes(appState?.viewMode) ? appState.viewMode : (appState?.activeSlot || 'main');
+      const candidate = currentQuickTargetSlot() || appState?.activeSlot || 'main';
       selectScoutSlot(candidate);
+    }
+    if (nextOpen && !scoutUi.open) {
+      scoutUi.listFailure = null;
+      scoutReturnTarget = document.activeElement?.closest('[data-open-scout], #toggle-scout-drawer');
     }
     scoutUi.open = nextOpen;
     renderTopbar(); renderScoutHeaderAndControls(); scheduleViewportBoundsSync(true);
     if (scoutUi.open) {
-      if (hasCurrentScoutPokemonList(scoutUi.slotId)) scheduleScoutRefresh(true);
-      else {
-        scoutUi.loading = true;
-        renderScoutResults();
-        ensureScoutPokemonList(scoutUi.slotId);
-      }
+      scheduleScoutRefresh(true);
     }
     else cancelScoutRefresh();
     if (nextOpen) document.getElementById('scout-close')?.focus({ preventScroll: true });
-    else document.getElementById('toggle-scout-drawer')?.focus({ preventScroll: true });
+    else {
+      const trigger = scoutReturnTarget?.getClientRects().length ? scoutReturnTarget : document.getElementById('toggle-scout-drawer');
+      trigger?.focus({ preventScroll: true });
+      scoutReturnTarget = null;
+    }
   }
   // ---- Stream Farm --------------------------------------------------------------------------
   function platformLabel(platform) {
@@ -2281,9 +2636,9 @@
     return text === key ? String(detail) : text;
   }
 
-  function streamFallbackReasonText(reason) {
+  function streamPauseReasonText(reason) {
     if (!reason) return '';
-    const key = `streams.fallbackReason.${reason}`;
+    const key = `streams.pauseReason.${reason}`;
     const text = t(key);
     return text === key ? String(reason) : text;
   }
@@ -2325,7 +2680,7 @@
     } else {
       const code = (rawType || lowerDesc).toLowerCase();
       label = code === 'security-challenge'
-        ? t('streams.fallbackReason.challenge')
+        ? t('streams.pauseReason.challenge')
         : streamFailureText('popup-action-required');
     }
     if (channel && !label.toLowerCase().startsWith(channel.toLowerCase())) {
@@ -2335,8 +2690,8 @@
   }
 
   function streamStatusClass(status) {
-    if (status === 'watching') return 'running';
-    if (status === 'loading' || status === 'stalled' || status === 'waiting-game') return 'loading';
+    if (status === 'watching' || status === 'earning') return 'running';
+    if (status === 'paused' || status === 'loading' || status === 'stalled' || status === 'waiting-game') return 'loading';
     if (status === 'signed-out' || status === 'not-linked' || status === 'wrong-game' || status === 'crashed' || status === 'error') return 'failed';
     return '';
   }
@@ -2355,7 +2710,7 @@
       minutes: params.retryMinutes != null ? formatInt(params.retryMinutes) : '',
       reason: streamFailureText(params.detail),
       reasonText: stopKey ? (stopText === stopKey ? String(params.reason) : stopText) : '',
-      fallbackReason: streamFallbackReasonText(params.reason || params.fallbackReason),
+      pauseReason: streamPauseReasonText(params.reason),
     };
     const key = `streams.log.${entry.code}`;
     const text = t(key, values);
@@ -2370,11 +2725,16 @@
       const label = bonusLabel(type);
       return `<li class="stream-bonus-row" data-bonus-row="${type}">
         <label class="scout-check"><input type="checkbox" data-stream-bonus="${type}" ${attrs}${enabledBonuses.includes(type) ? ' checked' : ''}><span>${escapeHtml(label)}</span></label>
-        <button class="icon-btn" type="button" data-stream-action="bonus-up" data-bonus="${type}" ${attrs} title="${escapeHtml(t('streams.moveUp', { bonus: label }))}" aria-label="${escapeHtml(t('streams.moveUp', { bonus: label }))}"${index === 0 ? ' disabled' : ''}>${stationGlyph('up')}</button>
+        <button class="icon-btn" type="button" data-stream-action="bonus-up" data-bonus="${type}" ${attrs} title="${escapeHtml(t('streams.moveUp', { bonus: label }))}" aria-label="${escapeHtml(t('streams.moveUp', { bonus: label }))}"${index === 0 || !enabledBonuses.includes(type) ? ' disabled' : ''}>${stationGlyph('up')}</button>
       </li>`;
     }).join('');
-    const number = (option, value, min, max) => `<input type="number" inputmode="numeric" min="${min}" max="${max}" step="1" value="${escapeHtml(value)}" data-stream-option="${option}" ${attrs}>`;
+    const number = (option, value, min, max) => `<input type="number" required inputmode="numeric" min="${min}" max="${max}" step="1" value="${escapeHtml(value)}" data-stream-option="${option}" ${attrs}>`;
     const concurrencyCap = Number.isFinite(Number(prefs.concurrencyCap)) ? Number(prefs.concurrencyCap) : 2;
+    const streamLimits = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24];
+    if (prefs.maxStreams > 0 && !streamLimits.includes(prefs.maxStreams)) {
+      streamLimits.push(prefs.maxStreams);
+      streamLimits.sort((a, b) => a - b);
+    }
     const concurrencyChoices = [1, 2, 3, 4, 6, 8, 12, 24, 0];
     if (!concurrencyChoices.includes(concurrencyCap)) {
       concurrencyChoices.splice(concurrencyChoices.length - 1, 0, concurrencyCap);
@@ -2393,7 +2753,7 @@
             ${concurrencyChoices.map((count) => `<option value="${count}"${concurrencyCap === count ? ' selected' : ''}>${escapeHtml(count ? formatInt(count) : t('streams.maxStreamsAll'))}</option>`).join('')}
           </select><small class="field-hint">${escapeHtml(t('streams.concurrencyCapHint'))}</small></label>
           <label class="field-label"><span>${escapeHtml(t('streams.maxStreams'))}</span><select data-stream-option="maxStreams" ${attrs}>
-            ${[0, 1, 2, 3, 4, 6, 8, 12, 16, 24].map((count) => `<option value="${count}"${prefs.maxStreams === count ? ' selected' : ''}>${escapeHtml(count ? formatInt(count) : t('streams.maxStreamsAll'))}</option>`).join('')}
+            ${streamLimits.map((count) => `<option value="${count}"${prefs.maxStreams === count ? ' selected' : ''}>${escapeHtml(count ? formatInt(count) : t('streams.maxStreamsAll'))}</option>`).join('')}
           </select><small class="field-hint">${escapeHtml(t('streams.maxStreamsHint'))}</small></label>
         </div>
       </div>
@@ -2417,30 +2777,25 @@
       return `<section class="stream-platform" data-stream-platform="${platform}">
         <header class="stream-platform-head">
           <h4>${stationGlyph(platform)}<span></span></h4>
-          <span class="stream-mode-pill" hidden></span>
           <span class="status-badge"><span class="status-dot" aria-hidden="true"></span><span class="status-text"></span></span>
           <label class="stream-enable"><span class="sr-only"></span><input class="switch" type="checkbox" data-stream-option="enabled" ${attrs}></label>
         </header>
         <div class="stream-platform-telemetry"></div>
         <div class="stream-actions">
           <button class="compact-btn" type="button" data-stream-action="viewer" ${attrs}>${stationGlyph('open')}<span></span></button>
-          <button class="icon-btn" type="button" data-stream-action="reload" ${attrs} hidden>${stationGlyph('reload')}</button>
-          <span class="stream-actions-spacer"></span>
-          ${redeemButtons}
+          <button class="compact-btn" type="button" data-stream-action="reload" ${attrs} hidden>${stationGlyph('reload')}<span></span></button>
         </div>
-        <label class="check-row stream-lite-row">
-          <span class="option-copy"><strong class="stream-lite-title"></strong><small class="stream-lite-hint"></small></span>
-          <input class="switch" type="checkbox" data-stream-option="liteMode" ${attrs}>
-        </label>
         <details class="stream-options" data-stream-options="${key}"${streamUi.openOptions.has(key) ? ' open' : ''}>
           <summary class="session-summary-heading"><strong></strong>${stationGlyph('chevron')}</summary>
+          <div class="stream-channel-details"></div>
+          <div class="stream-actions stream-redeem-actions">${redeemButtons}</div>
           <div class="stream-options-body" data-stream-form="${key}"></div>
         </details>
       </section>`;
     }).join('');
     card.innerHTML = `<div class="account-identity">
         <span class="portrait">${slotIconHtml(slotId)}</span>
-        <div class="account-name"><span class="micro"></span><h3></h3></div>
+        <div class="account-name"><span class="sr-only account-role"></span><h3></h3></div>
         <span class="status-badge"><span class="status-dot" aria-hidden="true"></span><span class="status-text"></span></span>
       </div>
       <div class="stream-platforms">${platformsHtml}</div>`;
@@ -2456,7 +2811,6 @@
       platforms[platform] = {
         section: sec,
         titleEl: sec.querySelector('.stream-platform-head h4 > span:last-child'),
-        modePillEl: sec.querySelector('.stream-mode-pill'),
         badgeEl: sec.querySelector('.status-badge'),
         dotEl: sec.querySelector('.status-badge .status-dot'),
         statusTextEl: sec.querySelector('.status-text'),
@@ -2468,9 +2822,8 @@
         viewerLabelEl: sec.querySelector('[data-stream-action="viewer"] > span:last-child'),
         reloadBtn: sec.querySelector('[data-stream-action="reload"]'),
         redeemBtns,
-        liteTitleEl: sec.querySelector('.stream-lite-title'),
-        liteHintEl: sec.querySelector('.stream-lite-hint'),
-        liteInput: sec.querySelector('[data-stream-option="liteMode"]'),
+        channelEl: sec.querySelector('.stream-channel-details'),
+        reloadLabelEl: sec.querySelector('[data-stream-action="reload"] > span:last-child'),
         optionsDetails: sec.querySelector('.stream-options'),
         optionsSummaryEl: sec.querySelector('.stream-options summary strong'),
         optionsBodyEl: sec.querySelector('.stream-options-body'),
@@ -2481,7 +2834,7 @@
 
     ref = {
       card,
-      roleEl: card.querySelector('.account-identity .micro'),
+      roleEl: card.querySelector('.account-role'),
       nameEl: card.querySelector('.account-identity h3'),
       badgeEl: card.querySelector('.account-identity .status-badge'),
       dotEl: card.querySelector('.account-identity .status-dot'),
@@ -2493,15 +2846,41 @@
   }
 
   function buildStreamTelemetryHtml(platform, data) {
-    const now = Date.now();
     const prefs = data.prefs || {};
-    const status = data.status || 'disabled';
     const linkLine = data.linked
       ? t('streams.linkedAs', { login: data.login || '—' })
       : !data.gameConnected
         ? t('streams.gameOffline')
         : data.available ? t('streams.notLinked') : t('streams.unavailable');
 
+    const liveCount = (data.liveChannels || []).length;
+    const streams = data.streams || [];
+    const notes = [];
+    if (prefs.enabled && data.pauseReason) {
+      notes.push(`<p class="stream-note warn">${escapeHtml(streamPauseReasonText(data.pauseReason))}</p>`);
+    }
+    if (data.brokerBusy) {
+      notes.push(`<p class="stream-note">${escapeHtml(t('streams.brokerActive'))}</p>`);
+    }
+    if (prefs.enabled && data.limited) {
+      notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.limited', { watching: formatInt(streams.length), live: formatInt(data.wanted || liveCount) }))}</p>`);
+    }
+    if (data.pending) notes.push(`<p class="stream-note">${escapeHtml(t('streams.pending', { bonus: bonusLabel(data.pending.type), channel: data.pending.channel }))}</p>`);
+    if (prefs.enabled && data.blockingPopup) {
+      notes.push(`<p class="stream-note warn" data-stream-popup-blocked>${escapeHtml(t('streams.popupBlocked', { description: streamPopupDescription(data.blockingPopup, data.lastFailure) }))}</p>`);
+    }
+    if (prefs.enabled && data.blockedUntil) {
+      notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.blocked', { time: formatClock(data.blockedUntil), reason: streamFailureText(data.lastFailure?.detail) }))}</p>`);
+    }
+
+    return `<p class="stream-link${data.linked ? ' linked' : ''}">${escapeHtml(linkLine)}${data.linked && data.gameConnected ? ` · ${escapeHtml(t('streams.liveChannels', { count: formatInt(liveCount) }))}` : ''}</p>
+      ${notes.join('')}`;
+  }
+
+  function buildStreamChannelHtml(data) {
+    const now = Date.now();
+    const prefs = data.prefs || {};
+    const status = data.status || 'disabled';
     const rewards = new Map((data.rewards || []).map((reward) => [reward.type, reward]));
     const bonusChips = STREAM_BONUS_TYPES.filter((type) => rewards.has(type) || Number(data.bonusUntil?.[type]) > now).map((type) => {
       const until = Number(data.bonusUntil?.[type]) || 0;
@@ -2517,16 +2896,8 @@
 
     const streams = data.streams || [];
     const streamRows = streams.map((stream) => {
-      const quality = stream.quality?.height
-        ? t('streams.quality', { height: stream.quality.height })
-        : stream.rendition?.height
-          ? t('streams.quality', { height: stream.rendition.height })
-          : stream.mode === 'lite'
-            ? t('streams.liteTag')
-            : '—';
       const balance = stream.balance != null ? t('streams.balance', { points: formatInt(stream.balance) }) : t('streams.balanceUnknown');
       const meta = [
-        quality,
         stream.ptsPerHour != null ? t('streams.ratePerHour', { rate: formatInt(stream.ptsPerHour) }) : '',
         stream.earned ? t('streams.earned', { points: formatInt(stream.earned) }) : '',
         stream.chests ? t('streams.chests', { count: formatInt(stream.chests) }) : '',
@@ -2536,18 +2907,18 @@
         ? `<span class="stream-counted-badge counted">${escapeHtml(t('streams.counted'))}</span>`
         : stream.counted === false
           ? `<span class="stream-counted-badge uncounted" title="${escapeHtml(t('streams.notCountedHint'))}">${escapeHtml(t('streams.notCounted'))}</span>`
-          : '';
-      const cheapest = STREAM_BONUS_TYPES
-        .map((type) => ({ type, count: stream.affordable?.[type] || 0 }))
-        .filter((entry) => entry.count > 0 && (prefs.bonuses || []).includes(entry.type))[0];
+          : stream.playing ? `<span class="stream-counted-badge">${escapeHtml(t('streams.awaitingPoints'))}</span>` : '';
+      // Balances already account for the reserve. Follow the saved priority order.
+      const affordable = (prefs.bonuses || []).find(type =>
+        STREAM_BONUS_TYPES.includes(type) && stream.affordable?.[type] > 0);
       const streamStatusKey = `streams.status.${stream.status}`;
       const streamStatusText = t(streamStatusKey);
       return `<li class="stream-row">
         <span class="status-dot ${streamStatusClass(stream.status)}" aria-hidden="true"></span>
         <div class="stream-row-main">
           <div class="stream-row-head"><strong>${escapeHtml(stream.name || stream.login)}</strong>${countedBadge}</div>
-          <small>${escapeHtml(`${streamStatusText !== streamStatusKey ? streamStatusText : stream.status} · ${meta}`)}</small>
-          ${cheapest ? `<small class="stream-affordable">${escapeHtml(t('streams.affordable', { count: formatInt(cheapest.count), bonus: bonusLabel(cheapest.type) }))}</small>` : ''}
+          <small>${escapeHtml(`${streamStatusText !== streamStatusKey ? streamStatusText : stream.status}${meta ? ' · ' + meta : ''}`)}</small>
+          ${affordable ? `<small class="stream-affordable">${escapeHtml(t('streams.affordable', { count: formatInt(stream.affordable[affordable]), bonus: bonusLabel(affordable) }))}</small>` : ''}
         </div>
         <span class="stream-balance">${escapeHtml(balance)}</span>
       </li>`;
@@ -2562,49 +2933,41 @@
     const emptyText = prefs.enabled
       ? (status === 'no-live' || status === 'waiting-game' ? t(`streams.status.${status}`) : t('streams.noStreams'))
       : '';
-    const notes = [];
-    if (prefs.mode === 'lite') {
-      notes.push(`<p class="stream-note">${escapeHtml(t('streams.liteTosNotice'))}</p>`);
-      if (prefs.concurrencyCap > 0) {
-        notes.push(`<p class="stream-note">${escapeHtml(t('streams.concurrencyCapInfo', { cap: formatInt(prefs.concurrencyCap) }))}</p>`);
-      }
-    }
-    if (data.fallbackReason) {
-      notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.liteFallbackNote', { reason: streamFallbackReasonText(data.fallbackReason) }))}</p>`);
-    }
-    if (data.brokerBusy) {
-      notes.push(`<p class="stream-note">${escapeHtml(t('streams.brokerActive'))}</p>`);
-    }
-    if (data.limited) {
-      notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.limited', { watching: formatInt(streams.length), live: formatInt(data.wanted || liveCount) }))}</p>`);
-    }
-    if (data.pending) notes.push(`<p class="stream-note">${escapeHtml(t('streams.pending', { bonus: bonusLabel(data.pending.type), channel: data.pending.channel }))}</p>`);
-    if (data.blockingPopup) {
-      notes.push(`<p class="stream-note warn" data-stream-popup-blocked>${escapeHtml(t('streams.popupBlocked', { description: streamPopupDescription(data.blockingPopup, data.lastFailure) }))}</p>`);
-    }
-    if (data.blockedUntil) {
-      notes.push(`<p class="stream-note warn">${escapeHtml(t('streams.blocked', { time: formatClock(data.blockedUntil), reason: streamFailureText(data.lastFailure?.detail) }))}</p>`);
-    }
-
-    return `<p class="stream-link${data.linked ? ' linked' : ''}">${escapeHtml(linkLine)}${data.linked && data.gameConnected ? ` · ${escapeHtml(t('streams.liveChannels', { count: formatInt(liveCount) }))}` : ''}</p>
-      ${bonusChips ? `<div class="stream-bonuses">${bonusChips}</div>` : ''}
+    return `${bonusChips ? `<div class="stream-bonuses">${bonusChips}</div>` : ''}
       ${liveChips}
-      ${streamRows ? `<ul class="stream-rows">${streamRows}</ul>` : (emptyText ? `<p class="stream-empty">${escapeHtml(emptyText)}</p>` : '')}
-      ${notes.join('')}`;
+      ${streamRows ? `<ul class="stream-rows">${streamRows}</ul>` : (emptyText ? `<p class="stream-empty">${escapeHtml(emptyText)}</p>` : '')}`;
+  }
+
+  function updateStreamTelemetry(pRef, telemetryHtml) {
+    if (pRef.telemetryHtml === telemetryHtml) return;
+    const prevRows = pRef.channelEl.querySelector('.stream-rows');
+    const prevScroll = prevRows ? prevRows.scrollTop : 0;
+    pRef.channelEl.innerHTML = telemetryHtml;
+    pRef.telemetryHtml = telemetryHtml;
+    if (prevScroll > 0) {
+      const nextRows = pRef.channelEl.querySelector('.stream-rows');
+      if (nextRows) nextRows.scrollTop = prevScroll;
+    }
   }
 
   function updateStreamPlatform(slotId, platform, pRef, data) {
     const key = `${slotId}:${platform}`;
     const prefs = data.prefs || {};
-    const status = data.status || 'disabled';
-    const statusClass = streamStatusClass(status);
     const streams = data.streams || [];
-    const rewards = new Map((data.rewards || []).map((reward) => [reward.type, reward]));
-
+    const earning = streams.some(stream => stream.playing && stream.counted === true);
+    const status = data.status === 'watching' && earning ? 'earning' : (data.status || 'disabled');
+    const statusClass = streamStatusClass(status);
+    const account = slotDisplayName(slotId);
+    const target = platformLabel(platform) + ' · ' + account;
+    // Only the disclosure needs per-channel rates, balances and countdowns.
+    const summaryKey = JSON.stringify([
+      currentLocale, status, account, data.busy, prefs.enabled, data.linked, data.login, data.available, data.gameConnected,
+      data.liveChannels?.length, streams.length, data.pauseReason, data.brokerBusy, data.limited,
+      data.wanted, data.pending, data.blockingPopup, data.blockedUntil, data.lastFailure?.detail,
+    ]);
+    if (!pRef.optionsDetails.open && summaryKey === pRef.summaryKey && !streamUi.savingForms.has(key)
+        && pRef.enableInput.checked === Boolean(prefs.enabled)) return;
     setElText(pRef.titleEl, platformLabel(platform));
-    const isLiteActive = data.mode === 'lite';
-    pRef.modePillEl.hidden = !isLiteActive;
-    if (isLiteActive) setElText(pRef.modePillEl, t('streams.liteTag'));
     const badgeClass = `status-badge ${statusClass}`.trim();
     if (pRef.badgeEl.className !== badgeClass) pRef.badgeEl.className = badgeClass;
     const dotClass = `status-dot ${statusClass}`.trim();
@@ -2612,57 +2975,71 @@
     setElText(pRef.statusTextEl, t(`streams.status.${status}`));
 
     setElTitle(pRef.enableLabel, t('streams.enable'));
-    setElText(pRef.enableSrText, `${t('streams.enable')} · ${platformLabel(platform)}`);
+    setElText(pRef.enableSrText, `${t('streams.enable')} · ${target}`);
     if (!streamUi.savingForms.has(key) && pRef.enableInput.checked !== Boolean(prefs.enabled)) {
       pRef.enableInput.checked = Boolean(prefs.enabled);
     }
 
-    setElText(pRef.liteTitleEl, t('streams.liteMode'));
-    setElText(pRef.liteHintEl, t('streams.liteModeHint'));
-    const wantLite = prefs.mode === 'lite';
-    if (!streamUi.savingForms.has(key) && pRef.liteInput.checked !== wantLite) {
-      pRef.liteInput.checked = wantLite;
+    if (summaryKey !== pRef.summaryKey) {
+      pRef.telemetryEl.innerHTML = buildStreamTelemetryHtml(platform, data);
+      pRef.summaryKey = summaryKey;
     }
-
-    const telemetryHtml = buildStreamTelemetryHtml(platform, data);
-    if (pRef.telemetryHtml !== telemetryHtml) {
-      const prevRows = pRef.telemetryEl.querySelector('.stream-rows');
-      const prevScroll = prevRows ? prevRows.scrollTop : 0;
-      pRef.telemetryEl.innerHTML = telemetryHtml;
-      pRef.telemetryHtml = telemetryHtml;
-      if (prevScroll > 0) {
-        const nextRows = pRef.telemetryEl.querySelector('.stream-rows');
-        if (nextRows) nextRows.scrollTop = prevScroll;
-      }
-    }
-
-    setElText(pRef.viewerLabelEl, t('streams.showStream'));
-    pRef.reloadBtn.hidden = !(streams.length > 0 || Boolean(data.fallbackReason) || (prefs.enabled && prefs.mode === 'lite'));
-    const reloadTitle = t('streams.reload');
-    setElTitle(pRef.reloadBtn, reloadTitle);
-    setElAttr(pRef.reloadBtn, 'aria-label', `${reloadTitle} · ${platformLabel(platform)}`);
-
+    const signIn = status === 'signed-out' || data.pauseReason === 'challenge' || Boolean(data.blockingPopup);
+    const retry = !signIn && Boolean(data.pauseReason || status === 'stalled' || status === 'error');
+    const viewerLabel = t(signIn ? 'streams.signIn' : 'streams.checkAccount');
+    setElText(pRef.viewerLabelEl, viewerLabel);
+    setElAttr(pRef.viewerBtn, 'aria-label', viewerLabel + ' · ' + target);
+    pRef.viewerBtn.classList.toggle('primary-btn', signIn);
     const busy = Boolean(data.busy || data.brokerBusy || data.pending);
+    setHidden(pRef.reloadBtn, !prefs.enabled || signIn || (!retry && !streams.length));
+    const reloadTitle = t('streams.reload');
+    setElText(pRef.reloadLabelEl, retry ? reloadTitle : '');
+    pRef.reloadBtn.classList.toggle('primary-btn', retry);
+    const retryBusy = Boolean(data.busy || data.brokerBusy || (data.pending && !data.pauseReason));
+    if (pRef.reloadBtn.disabled !== retryBusy) pRef.reloadBtn.disabled = retryBusy;
+    setElTitle(pRef.reloadBtn, reloadTitle);
+    setElAttr(pRef.reloadBtn, 'aria-label', reloadTitle + ' · ' + target);
+    setElText(pRef.optionsSummaryEl, t('streams.redeemOptions'));
+    setElAttr(pRef.optionsSummaryEl.parentElement, 'aria-label', t('streams.redeemOptions') + ' · ' + target);
+    if (!pRef.optionsDetails.open) return;
+
+    const channelKey = JSON.stringify([
+      currentLocale, Math.floor(Date.now() / 1000), status, prefs.enabled, prefs.bonuses,
+      data.linked, data.pct, data.minutes, data.rewards, data.bonusUntil, data.liveChannels, streams,
+    ]);
+    if (pRef.channelKey !== channelKey) {
+      updateStreamTelemetry(pRef, buildStreamChannelHtml(data));
+      pRef.channelKey = channelKey;
+    }
+    const rewards = new Map((data.rewards || []).map(reward => [reward.type, reward]));
     for (const type of STREAM_BONUS_TYPES) {
       const btn = pRef.redeemBtns[type];
       const hasReward = rewards.has(type);
-      btn.hidden = !hasReward;
+      setHidden(btn, !hasReward);
       if (hasReward) {
         setElText(btn, t('streams.redeem', { bonus: bonusLabel(type) }));
-        btn.disabled = busy || !streams.length;
+        setElAttr(btn, 'aria-label', btn.textContent + ' · ' + target);
+        const disabled = busy || signIn || !prefs.enabled || status === 'paused' || Boolean(data.pauseReason) ||
+          Boolean(data.blockedUntil) || !streams.length || streamUi.redeeming.has(key);
+        if (btn.disabled !== disabled) btn.disabled = disabled;
       }
     }
 
-    setElText(pRef.optionsSummaryEl, t('streams.redeemOptions'));
-    const shouldOpen = streamUi.openOptions.has(key);
-    if (pRef.optionsDetails.open !== shouldOpen) pRef.optionsDetails.open = shouldOpen;
-
-    const optionsSig = JSON.stringify([currentLocale, prefs]);
-    const isEditing = pRef.optionsBodyEl.contains(document.activeElement) &&
-      document.activeElement.matches('input[type="number"], input[type="text"], select');
-    if (pRef.optionsSig !== optionsSig && !isEditing && !streamUi.savingForms.has(key)) {
-      pRef.optionsBodyEl.innerHTML = renderStreamOptionsBody(slotId, platform, prefs);
+    const optionsSig = JSON.stringify([currentLocale, account, prefs]);
+    const body = pRef.optionsBodyEl;
+    const focused = body.contains(document.activeElement) ? document.activeElement : null;
+    if (pRef.optionsSig !== optionsSig && !streamUi.savingForms.has(key) &&
+        !focused?.matches('input[type="number"], input[type="text"], select')) {
+      body.innerHTML = `<strong class="stream-editor-target">${escapeHtml(target)}</strong>` +
+        renderStreamOptionsBody(slotId, platform, prefs);
       pRef.optionsSig = optionsSig;
+      if (focused) {
+        const { streamOption, streamBonus, bonus } = focused.dataset;
+        const next = streamOption ? body.querySelector(`[data-stream-option="${streamOption}"]`)
+          : body.querySelector(`[data-bonus="${bonus}"]:enabled`) ||
+            body.querySelector(`[data-stream-bonus="${streamBonus || bonus}"]`);
+        next?.focus({ preventScroll: true });
+      }
     }
   }
 
@@ -2696,12 +3073,10 @@
     }));
     setElText(document.getElementById('streams-summary-redeemed'), formatInt(redemptions));
     setElText(document.getElementById('streams-summary-redeemed-sub'), t('streams.summaryRedeemedSub', {
-      mb: formatInt(appState?.memory?.streamsMB || 0),
+      mb: memoryNumber(appState?.memory?.streamsMB),
     }));
-    const hideChat = document.getElementById('streams-hide-chat');
-    if (hideChat && document.activeElement !== hideChat) hideChat.checked = farm.hideChat !== false;
     const totalLimit = document.getElementById('streams-max-total');
-    if (totalLimit && document.activeElement !== totalLimit) {
+    if (totalLimit && !streamUi.savingLimit) {
       const value = String(farm.maxTotalStreams ?? 12);
       if (![...totalLimit.options].some((option) => option.value === value)) {
         totalLimit.add(new Option(value === '0' ? t('streams.maxTotalNoLimit') : formatInt(value), value));
@@ -2731,39 +3106,59 @@
     const logHost = document.getElementById('stream-log');
     if (logHost) {
       const entries = farm.log || [];
-      const html = entries.length
-        ? entries.map((entry) => `<li class="stream-log-entry ${entry.level === 'warn' ? 'warn' : ''}">
+      const logKey = JSON.stringify([currentLocale, ACCOUNT_IDS.map(id => slotDisplayName(id)), entries]);
+      if (logKey === streamUi.logKey) return;
+      streamUi.logKey = logKey;
+      const rows = entries.map((entry) => `<li class="stream-log-entry ${entry.level === 'warn' ? 'warn' : ''}">
             <time>${escapeHtml(formatClock(entry.at))}</time>
-            <span class="stream-log-who">${stationGlyph(entry.platform)}${escapeHtml(slotDisplayName(entry.slotId))}</span>
+            <span class="stream-log-who">${stationGlyph(entry.platform)}<span>${escapeHtml(platformLabel(entry.platform))} · ${escapeHtml(slotDisplayName(entry.slotId))}</span></span>
             <span>${escapeHtml(streamLogText(entry))}</span>
-          </li>`).join('')
-        : `<li class="stream-log-empty">${escapeHtml(t('streams.activityEmpty'))}</li>`;
-      if (html !== streamUi.logHtml) {
-        logHost.innerHTML = html;
-        streamUi.logHtml = html;
+          </li>`);
+      // The newest items arrive first. Retain the reader's scroll anchor and
+      // measured row heights when the history rolls over at forty entries.
+      const previous = streamUi.logRows;
+      streamUi.logRows = rows;
+      const added = rows.indexOf(previous[0]);
+      if (added > 0 && rows.slice(added).every((row, i) => row === previous[i])) {
+        logHost.insertAdjacentHTML('afterbegin', rows.slice(0, added).join(''));
+        while (logHost.childElementCount > rows.length) logHost.lastElementChild.remove();
+      } else {
+        logHost.innerHTML = rows.length ? rows.join('')
+          : `<li class="stream-log-empty">${escapeHtml(t('streams.activityEmpty'))}</li>`;
       }
     }
   }
 
   function renderStreamViewerStage(gridSubbar, viewportStage) {
     const viewer = appState?.streamFarm?.viewer || appState?.streamSummary?.viewer;
+    const identity = viewer && escapeHtml(`${platformLabel(viewer.platform)} · ${slotDisplayName(viewer.slotId)}`);
     if (gridSubbar) {
       gridSubbar.hidden = false;
-      const html = `<div class="grid-subbar-slots"><span class="grid-bar-label">${escapeHtml(viewer
-        ? t('streams.viewerHint', { platform: platformLabel(viewer.platform), account: slotDisplayName(viewer.slotId) })
+      const html = `<div class="grid-subbar-slots">${viewer ? slotIconHtml(viewer.slotId, 'mini-portrait') : ''}<span class="grid-bar-label">${escapeHtml(viewer
+        ? (viewer.status === 'loading' ? t('streams.status.loading') + ' · ' : '') +
+          t('streams.viewerHint', { platform: platformLabel(viewer.platform), account: slotDisplayName(viewer.slotId) })
         : t('streams.noStreams'))}</span></div>
         <div class="grid-subbar-actions"><button class="grid-mini-btn" type="button" data-stream-action="close-viewer">${escapeHtml(t('streams.viewerBack'))}</button></div>`;
-      if (html !== lastGridSubbarHtml) {
+      if (html !== lastGridSubbarKey) {
+        const returnFocused = gridSubbar.contains(document.activeElement);
         gridSubbar.innerHTML = html;
-        lastGridSubbarHtml = html;
+        lastGridSubbarKey = html;
+        if (returnFocused) gridSubbar.querySelector('[data-stream-action="close-viewer"]').focus();
       }
     }
     if (viewportStage) {
       viewportStage.classList.remove('grid-mode', 'layout-2x2', 'layout-focus', 'layout-1x2');
-      const html = viewer && isBrowserPreview
+      const html = viewer?.status === 'failed'
+        ? `<div class="stage-placeholder"><div class="placeholder-card">
+            ${slotIconHtml(viewer.slotId, 'placeholder-avatar')}
+            <h3>${identity}</h3>
+            <p class="placeholder-status failure" role="alert">${stationGlyph('alert')}${escapeHtml(t('streams.status.error'))}</p>
+            <button type="button" class="primary-btn" data-stream-action="viewer" data-slot-id="${viewer.slotId}" data-platform="${viewer.platform}">${escapeHtml(t('streams.reload'))}</button>
+          </div></div>`
+        : viewer && isBrowserPreview
         ? `<div class="stage-placeholder preview-stage"><div class="placeholder-card">
             ${slotIconHtml(viewer.slotId, 'placeholder-avatar')}
-            <h3>${escapeHtml(`${platformLabel(viewer.platform)} · ${slotDisplayName(viewer.slotId)}`)}</h3>
+            <h3>${identity}</h3>
             <p class="placeholder-status">${escapeHtml(t('station.previewGame'))}</p>
             <p>${escapeHtml(t('streams.viewerHint', { platform: platformLabel(viewer.platform), account: slotDisplayName(viewer.slotId) }))}</p>
           </div></div>`
@@ -2775,36 +3170,38 @@
     }
   }
 
-  function collectStreamOptions(slotId, platform) {
-    const form = document.querySelector(`[data-stream-form="${slotId}:${platform}"]`);
-    if (!form) return null;
-    const value = (option) => form.querySelector(`[data-stream-option="${option}"]`);
-    const bonuses = [...form.querySelectorAll('[data-bonus-row]')]
-      .map((row) => row.dataset.bonusRow)
-      .filter((type) => form.querySelector(`[data-stream-bonus="${type}"]`)?.checked);
-    return {
-      autoRedeem: Boolean(value('autoRedeem')?.checked),
-      redeemMode: value('redeemMode')?.value,
-      topUpMinutes: Number(value('topUpMinutes')?.value),
-      maxStackHours: Number(value('maxStackHours')?.value),
-      reservePoints: Number(value('reservePoints')?.value),
-      concurrencyCap: Number(value('concurrencyCap')?.value),
-      maxStreams: Number(value('maxStreams')?.value),
-      saveForPriority: Boolean(value('saveForPriority')?.checked),
-      preferredChannels: String(value('preferredChannels')?.value || '').split(/[\s,;]+/).filter(Boolean),
-      bonuses,
-    };
+  function selectedBonuses(control) {
+    return [...control.closest('[data-stream-form]').querySelectorAll('[data-stream-bonus]:checked')]
+      .map(input => input.dataset.streamBonus);
   }
 
-  async function saveStreamOptions(slotId, platform, options, successMessage = null) {
+  async function saveStreamLimit(input) {
+    const request = Symbol();
+    streamUi.savingLimit = request;
+    const maxTotalStreams = Number(input.value);
+    try {
+      await client.setStreamFarmGlobal({ maxTotalStreams });
+      if (streamUi.savingLimit === request && appState?.streamFarm) appState.streamFarm.maxTotalStreams = maxTotalStreams;
+    } catch (error) {
+      if (streamUi.savingLimit === request) showToast(error?.message || t('error.requestFailed'), true);
+    } finally {
+      if (streamUi.savingLimit === request) {
+        streamUi.savingLimit = null;
+        if (appState?.viewMode === 'streams') renderStreamFarm();
+      }
+    }
+  }
+
+  async function saveStreamOptions(slotId, platform, options, successMessage = null, input = null) {
     if (!client.setStreamFarmOptions) return;
     const key = `${slotId}:${platform}`;
-    streamUi.savingForms.add(key);
-    let reverted = false;
+    const submitted = input?.value;
+    const request = Symbol(key);
+    streamUi.savingForms.set(key, request);
     try {
       const result = await client.setStreamFarmOptions(slotId, platform, options);
+      if (streamUi.savingForms.get(key) !== request) return;
       if (result?.status === 'wrong-game') {
-        reverted = true;
         showToast(t('automation.streamErrorWrongGame'), true);
       } else {
         if (result?.options) {
@@ -2818,11 +3215,16 @@
         }
       }
     } catch (error) {
-      reverted = true;
+      if (streamUi.savingForms.get(key) !== request) return;
+      const ref = streamUi.cards.get(slotId)?.platforms[platform];
+      if (ref) ref.optionsSig = null;
+      if (input && input.value === submitted && input.type !== 'checkbox') {
+        restoreStreamField(input);
+      }
       showToast(error?.message || t('error.requestFailed'), true);
     } finally {
-      streamUi.savingForms.delete(key);
-      if (reverted || appState?.viewMode === 'streams' || appState?.viewMode === 'automation') {
+      if (streamUi.savingForms.get(key) === request) {
+        streamUi.savingForms.delete(key);
         if (appState?.viewMode === 'streams') renderStreamFarm();
         else if (appState?.viewMode === 'automation') renderAutomationPanel();
       }
@@ -2842,21 +3244,35 @@
     const platform = btn.dataset.platform;
     try {
       if (action === 'close-viewer') {
+        const viewer = appState.streamFarm?.viewer || appState.streamSummary?.viewer;
         applyIncomingState(await client.closeStreamViewer());
+        if (appState.viewMode === 'streams') {
+          const target = streamUi.cards.get(viewer?.slotId)?.platforms[viewer?.platform]?.viewerBtn;
+          target?.scrollIntoView({ block: 'nearest' });
+          target?.focus({ preventScroll: true });
+        }
         scheduleViewportBoundsSync(true);
         return;
       }
       if (!ACCOUNT_IDS.includes(slotId) || !STREAM_PLATFORMS.includes(platform)) return;
       if (action === 'viewer') {
         applyIncomingState(await client.openStreamViewer(slotId, platform));
+        const viewer = appState.streamFarm?.viewer || appState.streamSummary?.viewer;
+        if (appState.viewMode === 'stream' && viewer?.slotId === slotId && viewer.platform === platform) {
+          document.querySelector('[data-stream-action="close-viewer"]')?.focus();
+        }
         scheduleViewportBoundsSync(true);
       } else if (action === 'reload') {
-        await client.reloadStreamFarm(slotId, platform);
-        showToast(t('streams.reload'));
+        const result = await client.reloadStreamFarm(slotId, platform);
+        if (result?.status === 'busy') showToast(t('streams.redeemResult.busy'));
+        if (result?.status === 'sign-in-required') showToast(t('streams.signIn'));
       } else if (action === 'redeem') {
         const type = btn.dataset.bonus;
-        btn.disabled = true;
+        const key = `${slotId}:${platform}`;
+        if (btn.disabled || streamUi.redeeming.has(key)) return;
+        streamUi.redeeming.add(key);
         try {
+          renderStreamFarm();
           const result = await client.redeemStreamBonus(slotId, platform, type);
           const status = result?.status || 'failed';
           const message = t(`streams.redeemResult.${status}`, {
@@ -2865,18 +3281,17 @@
             balance: formatInt(result?.balance ?? 0),
             cost: formatInt(result?.cost ?? 0),
           });
-          showToast(message, status !== 'sent');
+          showToast(`${slotDisplayName(slotId)} · ${platformLabel(platform)} · ${message}`, status !== 'sent');
         } finally {
-          const acct = appState?.streamFarm?.accounts?.[slotId]?.[platform];
-          btn.disabled = Boolean(acct?.busy || acct?.brokerBusy || acct?.pending || !(acct?.streams?.length));
+          streamUi.redeeming.delete(key);
+          if (appState?.viewMode === 'streams') renderStreamFarm();
         }
       } else if (action === 'bonus-up') {
-        const row = btn.closest('[data-bonus-row]');
-        const previous = row?.previousElementSibling;
-        if (row && previous) {
-          row.parentElement.insertBefore(row, previous);
-          const options = collectStreamOptions(slotId, platform);
-          if (options) await saveStreamOptions(slotId, platform, { bonuses: options.bonuses });
+        const bonuses = selectedBonuses(btn);
+        const index = bonuses.indexOf(btn.dataset.bonus);
+        if (index > 0) {
+          [bonuses[index - 1], bonuses[index]] = [bonuses[index], bonuses[index - 1]];
+          await saveStreamOptions(slotId, platform, { bonuses });
         }
       }
     } catch (error) {
@@ -2884,19 +3299,33 @@
     }
   }
 
+  function restoreStreamField(input) {
+    const { slotId, platform, streamOption } = input.dataset;
+    const saved = appState?.streamFarm?.accounts?.[slotId]?.[platform]?.prefs?.[streamOption];
+    input.value = Array.isArray(saved) ? saved.join(', ') : saved ?? input.defaultValue;
+  }
+
   function handleStreamOptionChange(input) {
     const slotId = input.dataset.slotId;
     const platform = input.dataset.platform;
     if (!ACCOUNT_IDS.includes(slotId) || !STREAM_PLATFORMS.includes(platform)) return;
-    if (input.dataset.streamOption === 'enabled') {
+    const option = input.dataset.streamOption;
+    if (option === 'enabled') {
       void setStreamFarmEnabled(slotId, platform, input.checked);
       return;
     }
-    if (input.dataset.streamOption === 'liteMode') {
-      void saveStreamOptions(slotId, platform, { mode: input.checked ? 'lite' : 'browser' });
+    if (input.dataset.streamBonus) {
+      void saveStreamOptions(slotId, platform, { bonuses: selectedBonuses(input) });
       return;
     }
-    if (input.dataset.streamOption === 'redeemMode') {
+    if (input.type === 'number' && !input.validity.valid) {
+      restoreStreamField(input);
+      showToast(t('streams.invalidNumber', {
+        field: t(`streams.${option}`), min: formatInt(input.min), max: formatInt(input.max),
+      }), true);
+      return;
+    }
+    if (option === 'redeemMode') {
       const form = input.closest('[data-stream-form]');
       const stack = input.value === 'stack';
       const topUp = form?.querySelector('[data-stream-option="topUpMinutes"]')?.closest('label');
@@ -2904,8 +3333,11 @@
       if (topUp) topUp.hidden = stack;
       if (maxStack) maxStack.hidden = !stack;
     }
-    const options = collectStreamOptions(slotId, platform);
-    if (options) void saveStreamOptions(slotId, platform, options);
+    // Saving a cap or a checkbox must never submit a draft from another field.
+    const value = input.type === 'checkbox' ? input.checked
+      : option === 'preferredChannels' ? input.value.split(/[\s,;]+/).filter(Boolean)
+        : option === 'redeemMode' ? input.value : Number(input.value);
+    void saveStreamOptions(slotId, platform, { [option]: value }, null, input);
   }
 
   // ---- Master Render & State Updates --------------------------------------------------------
@@ -2940,7 +3372,6 @@
     syncEnvironmentVisuals();
     if (scoutUi.open) {
       const pokemonListReady = hasCurrentScoutPokemonList(scoutUi.slotId);
-      if (!pokemonListReady) ensureScoutPokemonList(scoutUi.slotId);
       renderScoutHeaderAndControls();
       if (pokemonListReady) {
         const nextSig = computeScoutAutoSignature();
@@ -2950,34 +3381,58 @@
           renderScoutResults();
         }
       } else {
-        scoutUi.result = null;
-        scoutUi.loading = true;
-        renderScoutResults();
+        waitForScoutList();
       }
     }
   }
 
   function applyIncomingState(nextState) {
     if (!nextState || typeof nextState !== 'object') return;
+    // IPC command replies can arrive after a newer broadcast or navigation.
+    // Config revisions alone don't advance on a reconnect or a view change.
+    if (nextState.stateRevision < appState?.stateRevision) return false;
     if (nextState.config === undefined && appState?.config) {
       nextState = { ...nextState, config: appState.config };
     }
     if (nextState.update) {
       updateStatusState = nextState.update;
     }
-    const prevView = appState?.viewMode;
     const scoutSlotBeforeUpdate = scoutUi.slotId;
     const activePokemonBeforeUpdate = appState?.slots?.[scoutSlotBeforeUpdate]?.activePokemon?.id;
+    const target = nextState.notificationTarget;
+    const alertSlot = ACCOUNT_IDS.includes(target?.slotId) ? target.slotId : null;
+    // Choosing the current destination from the tray or a notification still
+    // needs to reveal it. Ordinary broadcasts must leave an open dialog alone.
+    const changedView = nextState.viewMode !== appState?.viewMode;
+    if (target || nextState.trayNavigation || changedView) {
+      if (pendingModal) cancelPendingModal();
+      document.querySelectorAll('dialog[open]').forEach(closeModalDialog);
+    }
+    // Tray actions and alerts bypass switchView. Follow the accepted view
+    // change in both directions, including a return to an unsubmitted draft.
+    const previewChanged = changedView && settingsDirty &&
+      (appState?.viewMode === 'settings' || nextState.viewMode === 'settings');
+    const previousTheme = previewChanged && document.documentElement.dataset.theme;
+    if (alertSlot && nextState.viewMode === 'automation') automationUi.slotId = alertSlot;
     appState = nextState;
+    marketFeed?.sync(nextState);
 
-    if (ACCOUNT_IDS.includes(nextState.viewMode)) {
-      gridFocusedSlot = nextState.viewMode;
-      if (!scoutUi.pinned && nextState.viewMode !== prevView && scoutUi.slotId !== nextState.viewMode) {
-        selectScoutSlot(nextState.viewMode);
-      }
+    if (ACCOUNT_IDS.includes(nextState.viewMode)) gridFocusedSlot = nextState.viewMode;
+    // A selector may have changed gridFocusedSlot before its IPC reply.
+    // Compare with the last rendered owner so ticks preserve manual Scout tabs.
+    if (!scoutUi.pinned) {
+      const owner = currentQuickTargetSlot();
+      if (owner && owner !== displayedQuickTarget) selectScoutSlot(owner);
     }
 
     renderAll();
+    if (previewChanged && previousTheme !== document.documentElement.dataset.theme) {
+      Promise.resolve(client.setThemeOverlay?.(document.documentElement.dataset.theme)).catch(() => {});
+    }
+    if (target) focusNotification(nextState.viewMode, alertSlot, target.platform);
+    if (nextState.trayNavigation) {
+      document.querySelector(`#topbar-nav [data-view="${nextState.viewMode}"]`)?.focus();
+    }
     const activePokemonAfterUpdate = appState.slots?.[scoutUi.slotId]?.activePokemon?.id;
     if (scoutSlotBeforeUpdate === scoutUi.slotId &&
         activePokemonBeforeUpdate !== activePokemonAfterUpdate &&
@@ -2986,11 +3441,23 @@
     }
   }
 
+  function focusNotification(mode, slotId, platform) {
+    let control;
+    if (mode === 'automation') control = document.getElementById('automation-account');
+    else if (mode === 'streams') control = streamUi.cards.get(slotId)?.platforms[platform]?.viewerBtn;
+    else if (mode === 'dashboard') control = document.getElementById('open-resource-monitor');
+    else if (mode === 'settings') control = document.getElementById('settings-update-status');
+    else if (mode === slotId) {
+      control = document.querySelector(`#viewport-stage [data-slot-id="${slotId}"][data-slot-action="reload"]`)
+        || document.querySelector(`#topbar-nav [data-view="${slotId}"]`);
+    }
+    control?.scrollIntoView({ block: 'center' });
+    control?.focus({ preventScroll: true });
+  }
+
   // ---- Actions & Event Wiring ---------------------------------------------------------------
   async function switchView(mode) {
-    if (appState?.viewMode === 'settings' && mode !== 'settings' && settingsDirty) {
-      revertUnsavedVisualPreview();
-    }
+    if (pendingModal && mode !== appState?.viewMode) cancelPendingModal();
     try {
       const nextState = await client.setViewMode(mode);
       applyIncomingState(nextState);
@@ -3042,7 +3509,8 @@
     try {
       const nextState = await client.setGridLayout?.(payload);
       if (nextState) applyIncomingState(nextState);
-      scheduleViewportBoundsSync(true);
+      // The main process already applied the layout. Only resend changed stage bounds.
+      scheduleViewportBoundsSync();
     } catch (err) {
       showToast(err?.message || t('error.requestFailed'), true);
     }
@@ -3092,8 +3560,42 @@
     }
   }
 
+  async function installUpdateAction() {
+    if (installingUpdate) return;
+    installingUpdate = true;
+    renderUpdateUi();
+    try {
+      const result = await client.installUpdate?.();
+      if (!result?.ok) showToast(t('update.installFailed'), true);
+    } catch (error) {
+      showToast(error?.message || t('update.installFailed'), true);
+    } finally {
+      installingUpdate = false;
+      renderUpdateUi();
+    }
+  }
+
+  function setSettingsSaving(saving) {
+    settingsSaving = saving;
+    for (const id of ['save-settings', 'discard-settings', 'reset-settings']) {
+      const button = document.getElementById(id);
+      if (saving && document.activeElement === button) settingsReturnFocus = button;
+      if (button) button.disabled = saving;
+    }
+    setElText(document.getElementById('save-settings'), t(saving ? 'automation.saving' : 'settings.save'));
+    // Disabling a focused control blurs it across a slow write. A subsequent
+    // edit or navigation takes precedence over returning to the submitter.
+    if (!saving) {
+      if (document.activeElement === document.body && appState?.viewMode === 'settings') {
+        settingsReturnFocus?.focus({ preventScroll: true });
+      }
+      settingsReturnFocus = null;
+    }
+  }
+
   async function saveSettingsForm(event) {
     if (event) event.preventDefault();
+    if (settingsSaving) return;
     const urlInput = document.getElementById('game-url');
     const rawUrl = (urlInput?.value || '').trim();
     try {
@@ -3130,8 +3632,12 @@
     const unfocusedFpsCap = unfocusedRaw !== undefined ? Number(unfocusedRaw) : (prevConfig.unfocusedFpsCap ?? 5);
     const hardwareAcceleration = document.getElementById('setting-hardware-accel')?.checked !== false;
     const theme = document.getElementById('setting-theme')?.value || prevConfig.theme || 'lookout';
-    const thresholdRaw = Number(document.getElementById('setting-ram-guard-threshold')?.value);
-    const thresholdMB = Number.isFinite(thresholdRaw) ? Math.min(32768, Math.max(512, Math.round(thresholdRaw))) : 2500;
+    const threshold = document.getElementById('setting-ram-guard-threshold');
+    if (threshold?.validity && !threshold.validity.valid) {
+      threshold.reportValidity();
+      return;
+    }
+    const thresholdMB = Number(threshold?.value || prevConfig.ramGuard?.thresholdMB || 2500);
 
     const payload = {
       gameUrl: rawUrl,
@@ -3169,31 +3675,41 @@
       accounts,
     };
 
+    const submitted = settingsEditRevision;
+    setSettingsSaving(true);
     try {
       const hwChanged = prevConfig.hardwareAcceleration !== undefined && hardwareAcceleration !== prevConfig.hardwareAcceleration;
       await Promise.resolve(client.setThemeOverlay?.(theme)).catch(() => {});
       const nextState = await client.saveConfig(payload);
-      // Only discard the edited form once the save succeeded; a rejected URL keeps the edits.
-      setSettingsDirty(false);
+      // The form stays editable while the bridge writes the submitted snapshot.
+      if (settingsEditRevision === submitted) setSettingsDirty(false);
       lastSettingsSignature = '';
       applyIncomingState(nextState);
-      showToast(t(hwChanged ? 'toast.hardwareAccelRestart' : 'toast.settingsSaved'));
+      showToast(t(hwChanged ? 'toast.hardwareAccelRestart' : 'toast.settingsSaved') +
+        (settingsDirty ? ' ' + t('toast.unsavedChanges') : ''));
     } catch (err) {
       showToast(err?.message || t('error.requestFailed'), true);
+    } finally {
+      setSettingsSaving(false);
     }
   }
 
   async function confirmResetSettings() {
+    if (settingsSaving) return;
     closeModalDialog(document.getElementById('reset-confirm-dialog'));
+    const submitted = settingsEditRevision;
+    setSettingsSaving(true);
     try {
       const nextState = await client.resetConfig();
-      setSettingsDirty(false);
+      if (settingsEditRevision === submitted) setSettingsDirty(false);
       lastSettingsSignature = '';
-      await Promise.resolve(client.setThemeOverlay?.(nextState?.config?.theme || 'lookout')).catch(() => {});
+      if (!settingsDirty) await Promise.resolve(client.setThemeOverlay?.(nextState?.config?.theme || 'lookout')).catch(() => {});
       applyIncomingState(nextState);
-      showToast(t('toast.settingsReset'));
+      showToast(t('toast.settingsReset') + (settingsDirty ? ' ' + t('toast.unsavedChanges') : ''));
     } catch (err) {
       showToast(err?.message || t('error.requestFailed'), true);
+    } finally {
+      setSettingsSaving(false);
     }
   }
 
@@ -3202,6 +3718,7 @@
       { id: 'view-dashboard', title: t('palette.cmdView', { name: t('nav.dashboard') }), subtitle: t('palette.catViews'), icon: 'dashboard', shortcut: 'Mod+0', keywords: ['dashboard', 'home'], run: () => switchView('dashboard') },
       { id: 'view-grid', title: t('palette.cmdView', { name: t('nav.grid') }), subtitle: t('palette.catViews'), icon: 'grid', shortcut: 'Mod+G', keywords: ['grid', '2x2'], run: () => switchView('grid') },
       { id: 'view-automation', title: t('palette.cmdView', { name: t('nav.automation') }), subtitle: t('palette.catViews'), icon: 'automation', shortcut: 'Mod+Shift+A', keywords: ['automation'], run: () => switchView('automation') },
+      { id: 'view-market', title: t('palette.cmdView', { name: t('nav.market') }), subtitle: t('palette.catViews'), icon: 'market', keywords: ['market', 'ask', 'sniping', 'RMT'], run: () => switchView('market') },
       { id: 'view-streams', title: t('palette.cmdView', { name: t('nav.streams') }), subtitle: t('palette.catViews'), icon: 'broadcast', shortcut: 'Mod+Shift+S', keywords: ['twitch', 'kick', 'streams'], run: () => switchView('streams') },
       { id: 'view-settings', title: t('palette.cmdView', { name: t('nav.settings') }), subtitle: t('palette.catViews'), icon: 'settings', shortcut: 'Mod+,', keywords: ['settings', 'preferences'], run: () => switchView('settings') },
     ];
@@ -3326,8 +3843,15 @@
   }
 
   function handleShortcutCommand(id) {
+    if (id !== 'open-palette' && id !== 'close-modal' && (pendingModal || document.querySelector('dialog[open]'))) {
+      return;
+    }
     switch (id) {
       case 'open-palette': {
+        if (pendingModal?.dialogEl.id === 'command-palette') {
+          cancelPendingModal();
+          break;
+        }
         const openDialogs = [...document.querySelectorAll('dialog[open]')];
         const paletteEl = document.getElementById('command-palette');
         if (openDialogs.length > 0 && !paletteEl?.open) {
@@ -3380,6 +3904,10 @@
         void hibernateFarmSlotsAction();
         break;
       case 'close-modal': {
+        if (pendingModal) {
+          cancelPendingModal();
+          break;
+        }
         const openDialogs = [...document.querySelectorAll('dialog[open]')];
         if (openDialogs.length > 0) {
           closeModalDialog(openDialogs[openDialogs.length - 1]);
@@ -3487,7 +4015,18 @@
     });
 
     // Game-backed automation options use the isolated game preload bridge.
-    document.getElementById('automation-panel')?.addEventListener('change', (event) => {
+    document.getElementById('market-account').addEventListener('change', event => {
+      if (!ACCOUNT_IDS.includes(event.target.value)) return;
+      automationUi.slotId = event.target.value;
+      persistAutomationPreferences();
+      renderAutomationPanel();
+    });
+    const automationPanel = document.getElementById('automation-panel');
+    automationPanel.addEventListener('click', event => {
+      // Keep focus on the switch while a request is pending.
+      if (event.target.matches('[data-automation-option][aria-busy="true"]')) event.preventDefault();
+    });
+    automationPanel.addEventListener('change', async (event) => {
       const accountSelect = event.target.closest('#automation-account');
       if (accountSelect) {
         if (!ACCOUNT_IDS.includes(accountSelect.value)) return;
@@ -3500,47 +4039,30 @@
       const input = event.target.closest('[data-automation-option]');
       const key = input?.dataset.automationOption;
       if (!input || !AUTOMATION_OPTION_KEYS.includes(key)) return;
-      if (UNAVAILABLE_AUTOMATION_OPTIONS.has(key)) {
-        input.checked = false;
-        return;
+      const id = automationUi.slotId;
+      const ticket = id + ':' + key;
+      if (input.disabled || pendingOptions.has(ticket)) return;
+      const enabled = input.checked;
+      pendingOptions.set(ticket, enabled);
+      renderAutomationPanel();
+      try {
+        const platform = STREAM_AUTOMATION_OPTIONS[key];
+        if (platform) await setStreamFarmEnabled(id, platform, enabled);
+        else if (key === 'autoCapture') await handleAutoCaptureToggle(id, enabled);
+        else if (key === 'autoSwitchXp') await handleAutoSwitchXpToggle(id, enabled);
+        else if (key === 'autoRedeemPass') await handleAutoRedeemPassToggle(id, enabled);
+        else await handleAutoRestockToggle(id, key, enabled);
+      } finally {
+        pendingOptions.delete(ticket);
+        if (appState.viewMode === 'automation' && automationUi.slotId === id) renderAutomationPanel();
       }
-      if (STREAM_AUTOMATION_OPTIONS[key]) {
-        void setStreamFarmEnabled(automationUi.slotId, STREAM_AUTOMATION_OPTIONS[key], input.checked);
-        return;
-      }
-      if (key === 'autoCapture') {
-        void handleAutoCaptureToggle(automationUi.slotId, input, input.checked);
-        return;
-      }
-      if (key === 'autoSwitchXp') {
-        void handleAutoSwitchXpToggle(automationUi.slotId, input, input.checked);
-        return;
-      }
-      if (key === 'autoRedeemPass') {
-        void handleAutoRedeemPassToggle(automationUi.slotId, input, input.checked);
-        return;
-      }
-      if (['refillPotions', 'refillPokeballs', 'refillRevives'].includes(key)) {
-        void handleAutoRestockToggle(automationUi.slotId, key, input, input.checked);
-        return;
-      }
-      automationUi.accounts[automationUi.slotId][key] = input.checked;
-      persistAutomationPreferences();
     });
 
     // Route Scout partner selection and route accessibility filter
     const streamsPanel = document.getElementById('streams-panel');
     streamsPanel?.addEventListener('change', (event) => {
-      if (event.target.id === 'streams-hide-chat') {
-        void Promise.resolve(client.setStreamFarmGlobal?.({ hideChat: event.target.checked })).catch((error) => {
-          showToast(error?.message || t('error.requestFailed'), true);
-        });
-        return;
-      }
       if (event.target.id === 'streams-max-total') {
-        void Promise.resolve(client.setStreamFarmGlobal?.({ maxTotalStreams: Number(event.target.value) })).catch((error) => {
-          showToast(error?.message || t('error.requestFailed'), true);
-        });
+        void saveStreamLimit(event.target);
         return;
       }
       const input = event.target.closest('[data-stream-option], [data-stream-bonus]');
@@ -3550,8 +4072,10 @@
     streamsPanel?.addEventListener('toggle', (event) => {
       const key = event.target?.dataset?.streamOptions;
       if (!key) return;
-      if (event.target.open) streamUi.openOptions.add(key);
-      else streamUi.openOptions.delete(key);
+      if (event.target.open) {
+        streamUi.openOptions.add(key);
+        renderStreamFarm();
+      } else streamUi.openOptions.delete(key);
     }, true);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden && scoutUi.open && !scoutUi.result?.ready && !scoutUi.catalogRetryTimer) {
@@ -3624,12 +4148,15 @@
       // Grid sub-bar slot focus
       if (btn.dataset.gridFocus) {
         gridFocusedSlot = btn.dataset.gridFocus;
-        renderTopbar();
-        renderStageAndPanels();
-        if (scoutUi.open && !scoutUi.pinned && scoutUi.slotId !== gridFocusedSlot) {
-          selectScoutSlot(gridFocusedSlot);
-          renderScoutHeaderAndControls();
-          scheduleScoutRefresh(true);
+        if (appState.config.gridLayout === 'focus' && appState.config.gridFocusSlot !== gridFocusedSlot) {
+          await setGridLayoutAction({ gridFocusSlot: gridFocusedSlot });
+        } else {
+          renderTopbar();
+          renderStageAndPanels();
+          if (scoutUi.open && !scoutUi.pinned && selectScoutSlot(currentQuickTargetSlot())) {
+            renderScoutHeaderAndControls();
+            scheduleScoutRefresh(true);
+          }
         }
         return;
       }
@@ -3686,16 +4213,33 @@
           break;
         case 'scout-pin-slot':
           scoutUi.pinned = !scoutUi.pinned;
+          if (!scoutUi.pinned && selectScoutSlot(currentQuickTargetSlot() || appState?.activeSlot)) {
+            scheduleScoutRefresh(true);
+          }
           renderScoutHeaderAndControls();
           break;
         case 'scout-refresh':
         case 'scout-retry-btn':
+          scoutUi.listFailure = null;
+          if (btn.id === 'scout-retry-btn') document.getElementById('scout-refresh').focus();
           scheduleScoutRefresh(true);
           break;
-        case 'scout-show-more':
+        case 'scout-context':
+          document.getElementById('scout-drawer').scrollTop = 0;
+          (document.querySelector('#scout-pokemon-select:enabled') || document.getElementById('scout-close')).focus({ preventScroll: true });
+          break;
+        case 'scout-show-more': {
+          const firstNew = scoutUi.visibleRows;
           scoutUi.visibleRows += ROWS_PER_PAGE;
           renderScoutResults();
+          const next = document.querySelectorAll('.scout-route-card')[firstNew];
+          if (next) {
+            next.tabIndex = -1;
+            next.focus({ preventScroll: true });
+            next.scrollIntoView({ block: 'nearest' });
+          }
           break;
+        }
         case 'quick-reload': {
           const slotId = currentQuickTargetSlot();
           if (slotId) await performSlotAction(slotId, 'reload');
@@ -3740,19 +4284,10 @@
           await resourceMonitorCtrl?.clearAllCaches();
           break;
         case 'settings-check-updates':
-          if (getEffectiveUpdateState().status === 'downloaded') {
-            await Promise.resolve(client.installUpdate?.()).catch((e) => showToast(e?.message || t('error.requestFailed'), true));
-          } else {
-            await checkUpdatesAction();
-          }
-          break;
         case 'update-pill': {
-          const uStatus = getEffectiveUpdateState().status;
-          if (uStatus === 'downloaded') {
-            await Promise.resolve(client.installUpdate?.()).catch((e) => showToast(e?.message || t('error.requestFailed'), true));
-          } else {
-            await switchView('settings');
-          }
+          if (getEffectiveUpdateState().status === 'downloaded') await installUpdateAction();
+          else if (btn.id === 'settings-check-updates') await checkUpdatesAction();
+          else await switchView('settings');
           break;
         }
         case 'open-data-folder':
@@ -3762,6 +4297,13 @@
           } catch (err) {
             showToast(err?.message || t('error.requestFailed'), true);
           }
+          break;
+        case 'discard-settings':
+          setSettingsDirty(false);
+          lastSettingsSignature = '';
+          revertUnsavedVisualPreview();
+          renderSettings();
+          document.getElementById('save-settings').focus();
           break;
         case 'reset-settings':
           await openModalDialog(resetDialog);
@@ -3788,6 +4330,15 @@
   // ---- Initialization -----------------------------------------------------------------------
   function initModules() {
     const fs = window.FieldStation || {};
+    marketFeed = fs.marketFeed.create(client, renderMarketBook);
+    gameAutomationPanel = fs.gameAutomation.init({
+      client: {
+        getMarketItems: marketFeed.getMarketItems,
+        watchMarket: marketFeed.watchMarket,
+        setGameAutomation: client.setGameAutomation,
+      },
+      t, escapeHtml, formatInt, showToast, applyIncomingState,
+    });
     if (fs.motion?.init) {
       motionCtrl = fs.motion.init({
         document,
@@ -3805,7 +4356,7 @@
       stageOverlayCtrl = fs.stageOverlay.init({
         canvas: document.getElementById('stage-overlay-canvas'),
         client,
-        stageEl: document.getElementById('stage-view'),
+        stageEl: document.getElementById('viewport-stage'),
         isStageActive: () => STAGE_VIEWS.has(appState?.viewMode),
       });
     }

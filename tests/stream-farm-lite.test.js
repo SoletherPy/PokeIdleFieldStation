@@ -25,7 +25,7 @@ const {
   RETENTION_MS,
   MAX_CHANNELS_PER_PLATFORM,
   COUNTED_WARMUP_MS,
-  RATE_DROP_FALLBACK_MS,
+  RATE_DROP_PAUSE_MS,
   createBalanceHistory,
 } = require('../electron/stream-farm/lite/balance-history');
 const {
@@ -585,7 +585,38 @@ test('RedemptionBroker serializes jobs per slotId across platforms, tracks listW
   broker.dispose();
 });
 
-test('RedemptionBroker clicks gate/consent targets, aborts on signed-out, enforces maxOpenMs deadline, and always destroys windows', async () => {
+for (const platform of ['twitch', 'kick']) {
+  for (const reason of ['hibernated', 'timeout']) {
+    test(`RedemptionBroker releases a late ${platform} page after ${reason}`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
+      const latePage = { wc: { isDestroyed: () => false } };
+      const closed = [];
+      let finishOpening;
+      const broker = createRedemptionBroker({
+        maxOpenMs: 200,
+        openChannelWindow: () => new Promise(resolve => { finishOpening = resolve; }),
+        probeChannelWindow: () => assert.fail('abandoned page must not be used'),
+        runRedeemSteps: () => assert.fail('abandoned redemption must not be sent'),
+        destroyChannelWindow: stream => closed.push(stream),
+      });
+      const result = broker.redeem({ slotId: 'main', platform, login: 'alpha', plan: { type: 'xp' } });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(finishOpening);
+      if (reason === 'hibernated') broker.cancelSlot('main', reason);
+      else t.mock.timers.tick(201);
+      assert.deepEqual(await result, { ok: false, detail: reason });
+      finishOpening(latePage);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(closed, [latePage]);
+      assert.equal(broker.isBusy('main'), false);
+      assert.deepEqual(broker.listWebContents(), []);
+      broker.dispose();
+    });
+  }
+}
+
+test('RedemptionBroker clicks gate/consent targets, aborts on signed-out, enforces maxOpenMs deadline, and always destroys windows', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const clickedReasons = [];
   let destroyedCount = 0;
   let mode = 'gates-then-signed-out';
@@ -639,30 +670,30 @@ test('RedemptionBroker clicks gate/consent targets, aborts on signed-out, enforc
   });
 
   // 1. Clicks gate & consent, then aborts when loggedIn === false.
-  const signedOutRes = await broker.redeem({
+  const signedOutRes = await settleWithFakeTimers(t, broker.redeem({
     slotId: 'main',
     platform: 'twitch',
     login: 'alpha',
     plan: { type: 'xp', login: 'alpha', cost: 500 },
-  });
+  }), 5);
   assert.deepEqual(signedOutRes, { ok: false, detail: 'signed-out' });
   assert.deepEqual(clickedReasons, ['gate', 'consent']);
   assert.equal(destroyedCount, 1);
 
   // 2. Enforces maxOpenMs hard deadline when probe/redeem hangs and still destroys the window.
   mode = 'hang';
-  const timeoutRes = await broker.claimChest({ slotId: 'main', platform: 'twitch', login: 'alpha' });
+  const timeoutRes = await settleWithFakeTimers(t, broker.claimChest({ slotId: 'main', platform: 'twitch', login: 'alpha' }), 5);
   assert.equal(timeoutRes.ok, false);
   assert.equal(destroyedCount, 2);
 
   // 3. Destroys window even when runRedeemSteps throws.
   mode = 'throw';
-  const errRes = await broker.redeem({
+  const errRes = await settleWithFakeTimers(t, broker.redeem({
     slotId: 'main',
     platform: 'twitch',
     login: 'alpha',
     plan: { type: 'xp', login: 'alpha', cost: 500 },
-  });
+  }), 5);
   assert.deepEqual(errRes, { ok: false, detail: 'dom-exploded' });
   assert.equal(destroyedCount, 3);
   assert.deepEqual(broker.listWebContents(), []);
@@ -750,6 +781,120 @@ test('RedemptionBroker waits for hasPointsButton after loggedIn becomes true and
 // 4. BalanceHistory, planner.js & Per-Channel +N Counter Reset
 // ============================================================================
 
+test('BalanceHistory keeps the redemption offset through a delayed pre-spend balance and an unchanged poll', () => {
+  const start = 100_000_000;
+  const history = createBalanceHistory({ now: () => start });
+  const target = ['main', 'twitch', 'alpha'];
+  history.recordBalance(...target, 900, start);
+  history.recordSpend(...target, 300, start + 240_000);
+  history.recordBalance(...target, 890, start - 1000);
+  history.recordBalance(...target, 900, start + 300_000);
+  history.recordBalance(...target, 610, start + 360_000);
+  const metrics = history.getChannelMetrics(...target, { now: start + 360_000, watchingSince: start });
+  assert.equal(metrics.gainedWindow, 10);
+  assert.equal(metrics.ptsPerHour, 100);
+  assert.deepEqual(history.getSamples(...target).at(-1), [start + 360_000, 610, 300]);
+  history.dispose();
+});
+
+test('BalanceHistory waits through a points gain before applying a confirmed spend', () => {
+  const start = 100_000_000;
+  const history = createBalanceHistory({ now: () => start + 360_000 });
+  const target = ['main', 'twitch', 'alpha'];
+  history.recordBalance(...target, 900, start);
+  history.recordSpend(...target, 300, start + 240_000);
+  history.recordBalance(...target, 910, start + 300_000);
+  history.recordBalance(...target, 620, start + 360_000);
+  assert.equal(history.getChannelMetrics(...target).gainedWindow, 20);
+  assert.deepEqual(history.getSamples(...target).map(s => s[2]), [0, 0, 300]);
+  history.dispose();
+});
+
+test('BalanceHistory settles queued spends separately or together across restart', () => {
+  const start = 100_000_000;
+  const options = { dataDir: makeTempDir(), now: () => start + 360_000 };
+  const history = createBalanceHistory(options);
+  for (const id of ['alpha', 'beta']) {
+    const target = ['main', 'twitch', id];
+    history.recordBalance(...target, 2500, start);
+    history.recordSpend(...target, 1000, start + 1000);
+    history.recordSpend(...target, 300, start + 2000);
+    history.recordBalance(...target, 2499, start + 3000);
+  }
+  history.dispose();
+  const reopened = createBalanceHistory(options);
+  const alpha = ['main', 'twitch', 'alpha'];
+  const beta = ['main', 'twitch', 'beta'];
+  assert.equal(reopened.getPendingSpend(...alpha), 1300);
+  reopened.recordBalance(...alpha, 1510, start + 300_000);
+  assert.equal(reopened.getPendingSpend(...alpha), 300);
+  reopened.recordBalance(...alpha, 1220, start + 360_000);
+  reopened.recordBalance(...beta, 1220, start + 360_000);
+  for (const target of [alpha, beta]) {
+    assert.equal(reopened.getPendingSpend(...target), 0);
+    assert.equal(reopened.getChannelMetrics(...target).gainedWindow, 20);
+  }
+  reopened.dispose();
+});
+
+test('BalanceHistory credits a drop already observed when the reward is confirmed', () => {
+  const start = 100_000_000;
+  const history = createBalanceHistory({ now: () => start });
+  const target = ['main', 'twitch', 'alpha'];
+  history.recordBalance(...target, 900, start);
+  history.recordBalance(...target, 610, start + 300_000);
+  history.recordSpend(...target, 300, start + 305_000, { balanceBefore: 900, submittedAt: start + 290_000 });
+  history.recordBalance(...target, 620, start + 360_000);
+  const metrics = history.getChannelMetrics(...target, { now: start + 360_000, watchingSince: start });
+  assert.equal(metrics.gainedWindow, 20);
+  assert.equal(metrics.ptsPerHour, 200);
+  assert.deepEqual(history.getSamples(...target).slice(1), [[start + 300_000, 610, 300], [start + 360_000, 620, 0]]);
+  history.dispose();
+});
+
+test('BalanceHistory isolates consecutive rewards across restart and accounts on the same channel', () => {
+  const start = 100_000_000;
+  const options = { dataDir: makeTempDir(), now: () => start + 360_000 };
+  const main = ['main', 'twitch', 'alpha'];
+  const farm = ['farm-1', 'twitch', 'alpha'];
+  const history = createBalanceHistory(options);
+  for (const account of [main, farm]) history.recordBalance(...account, 2500, start);
+  history.recordBalance(...main, 1510, start + 300_000);
+  history.recordSpend(...main, 1000, start + 301_000, { balanceBefore: 2500, submittedAt: start + 280_000 });
+  history.recordSpend(...main, 1000, start + 325_000, { balanceBefore: 1510, submittedAt: start + 320_000 });
+  history.recordBalance(...main, 1510, start + 330_000);
+  history.dispose();
+
+  const reopened = createBalanceHistory(options);
+  reopened.recordBalance(...farm, 2550, start + 360_000);
+  reopened.recordBalance(...main, 530, start + 360_000);
+  reopened.recordBalance(...main, 530, start + 360_000);
+  assert.equal(reopened.getChannelMetrics(...main).gainedWindow, 30);
+  assert.equal(reopened.getChannelMetrics(...farm).gainedWindow, 50);
+  assert.deepEqual(reopened.getSamples(...main).map(sample => sample[2]), [0, 1000, 1000]);
+  assert.deepEqual(reopened.getSamples(...farm).map(sample => sample[2]), [0, 0]);
+  reopened.dispose();
+});
+
+test('BalanceHistory starts at the watch baseline without importing gains from an earlier session', t => {
+  const start = 100_000_000;
+  const history = createBalanceHistory({ dataDir: makeTempDir('watch-window-'), now: () => start });
+  t.after(() => history.dispose());
+  const target = ['main', 'twitch', 'alpha'];
+  const minute = 60_000;
+  history.recordBalance(...target, 100, start - 4 * minute);
+  for (const [min, value] of [[0, 115], [5, 115], [10, 115], [12, 115], [15, 120], [30, 130], [45, 130]]) {
+    history.recordBalance(...target, value, start + min * minute, { force: true });
+  }
+  const read = min => history.getChannelMetrics(...target, { watchingSince: start, now: start + min * minute });
+  assert.equal(read(12).counted, false);
+  assert.equal(read(12).gainedWindow, 0);
+  assert.equal(read(15).ptsPerHour, 20);
+  assert.equal(read(30).gainedWindow, 15);
+  assert.equal(read(45).gainedWindow, 10);
+  assert.equal(read(45).ptsPerHour, 20);
+});
+
 test('BalanceHistory handles 5m sampling, 7d pruning, LRU cap, persistence, recordSpend offset, counted badge, and 25m rate-drop', () => {
   const dataDir = makeTempDir('balance-history-');
   let now = 100_000_000;
@@ -806,7 +951,7 @@ test('BalanceHistory handles 5m sampling, 7d pruning, LRU cap, persistence, reco
 
   // Rate-drop fallback: false before 25m, false if at least one live channel is earning, true at >= 25m when all live channels earn 0.
   assert.equal(
-    history.shouldTriggerRateDropFallback(
+    history.shouldPauseForRateDrop(
       'main',
       'twitch',
       [{ login: 'stagnant_a', live: true, watchingSince: flatStart }],
@@ -815,14 +960,14 @@ test('BalanceHistory handles 5m sampling, 7d pruning, LRU cap, persistence, reco
     false,
   );
   assert.equal(
-    history.shouldTriggerRateDropFallback(
+    history.shouldPauseForRateDrop(
       'main',
       'twitch',
       [
         { login: 'stagnant_a', live: true, watchingSince: flatStart },
         { login: 'stagnant_b', live: true, watchingSince: flatStart },
       ],
-      { now: flatStart + RATE_DROP_FALLBACK_MS },
+      { now: flatStart + RATE_DROP_PAUSE_MS },
     ),
     true,
   );
@@ -856,8 +1001,8 @@ test('BalanceHistory handles 5m sampling, 7d pruning, LRU cap, persistence, reco
 });
 
 test('planner effectiveChannelBudget and filterFreshBalances enforce lite concurrencyCap and drop >1h stale balances', () => {
-  assert.equal(effectiveChannelBudget({ mode: 'browser', maxStreams: 0, concurrencyCap: 2 }, 'twitch'), Infinity);
-  assert.equal(effectiveChannelBudget({ mode: 'browser', maxStreams: 3, concurrencyCap: 2 }, 'twitch'), 3);
+  assert.equal(effectiveChannelBudget({ mode: 'browser', maxStreams: 0, concurrencyCap: 2 }, 'twitch'), 2);
+  assert.equal(effectiveChannelBudget({ mode: 'browser', maxStreams: 3, concurrencyCap: 2 }, 'twitch'), 2);
   assert.equal(effectiveChannelBudget({ mode: 'lite', maxStreams: 0, concurrencyCap: 2 }, 'twitch'), 2);
   assert.equal(effectiveChannelBudget({ mode: 'lite', maxStreams: 1, concurrencyCap: 2 }, 'twitch'), 1);
   assert.equal(effectiveChannelBudget({ mode: 'lite', maxStreams: 0, concurrencyCap: 0 }, 'kick'), Infinity);
@@ -1012,24 +1157,19 @@ function sampleTwitchPlayer(channels, overrides = {}) {
   };
 }
 
-test('Browser mode retargetStream resets per-channel stream.earned and stream.chests while preserving lifetime totals', async () => {
+test('Migrated Lite worker rotates channels and resets per-channel stream.earned and stream.chests while preserving lifetime totals', async () => {
   let now = 1_000_000;
-  let videoTime = 0;
   const channelBalances = { alpha: 100, beta: 300 };
   let giveChest = true;
-
   const fake = createHybridFakeElectron({
-    probe: (_opts, wc) => {
-      videoTime += 20;
-      const url = wc.urls.at(-1) || '';
-      const login = url.endsWith('/beta') ? 'beta' : 'alpha';
-      return {
-        video: { width: 284, height: 160, paused: false, currentTime: videoTime, readyState: 4 },
-        loggedIn: true,
-        balance: channelBalances[login],
-        clicks: giveChest ? [{ x: 12, y: 18, reason: 'chest' }] : [],
-      };
-    },
+    liteSync: ({ channels }) => ({
+      ok: true, loggedIn: true, events: [],
+      channels: Object.fromEntries(channels.map(login => [login, {
+        live: true, watching: true, balance: channelBalances[login],
+        availableClaimId: giveChest ? 'chest-1' : null,
+      }])),
+    }),
+    liteClaim: () => ({ ok: true }),
   });
 
   let config = { accounts: { main: { twitch: { enabled: true, mode: 'browser', autoRedeem: false } } } };
@@ -1045,6 +1185,7 @@ test('Browser mode retargetStream resets per-channel stream.earned and stream.ch
     updateConfig: (next) => { config = next; },
     now: () => now,
     logger: { info() {}, warn() {} },
+    liteOptions: { workerBuilders: TEST_LITE_WORKER_BUILDERS },
   });
 
   await farm.tick(); // initial balance 100 + 1 chest
@@ -1060,7 +1201,7 @@ test('Browser mode retargetStream resets per-channel stream.earned and stream.ch
   assert.equal(twitchState.totals.earned, 50);
   assert.equal(twitchState.totals.chests, 1);
 
-  // Alpha goes offline, Beta comes online -> single player window retargets to Beta.
+  // Alpha goes offline, Beta comes online -> one worker switches to Beta.
   player = sampleTwitchPlayer([
     { login: 'alpha', nome: 'Alpha', aoVivo: false, ativo: true },
     { login: 'beta', nome: 'Beta', aoVivo: true, ativo: true },
@@ -1068,7 +1209,7 @@ test('Browser mode retargetStream resets per-channel stream.earned and stream.ch
   now += 20_000;
   await farm.tick();
 
-  assert.equal(fake.windows.length, 1, 'reused same BrowserWindow via retargetStream');
+  assert.equal(fake.windows.length, 1, 'reused the Lite worker');
   twitchState = farm.getPublicState().accounts.main.twitch;
   assert.equal(twitchState.streams[0].login, 'beta');
   assert.equal(twitchState.streams[0].earned, 0, 'stream.earned reset to 0 on channel B');
@@ -1986,21 +2127,11 @@ async function settleWithFakeTimers(t, promise, stepMs = 250, maxSteps = 50) {
   return tracked;
 }
 
-test('createStreamFarm defaults to Lite mode, switches cleanly to Browser mode and back to Lite mode (concurrencyCap: 2, limited, ptsPerHour, counted)', async () => {
+test('createStreamFarm defaults to Lite mode, ignores legacy Browser selection (concurrencyCap: 2, limited, ptsPerHour, counted)', async () => {
   let now = 10_000_000;
-  let videoTime = 0;
   const liteBalances = { a1: 400, a2: 300, a3: 200, a4: 100 };
 
   const fake = createHybridFakeElectron({
-    probe: () => {
-      videoTime += 20;
-      return {
-        video: { width: 284, height: 160, paused: false, currentTime: videoTime, readyState: 4 },
-        loggedIn: true,
-        balance: 100,
-        clicks: [],
-      };
-    },
     liteSync: (command) => {
       const channels = {};
       for (const slug of command.channels || []) {
@@ -2058,33 +2189,16 @@ test('createStreamFarm defaults to Lite mode, switches cleanly to Browser mode a
   assert.equal(tw.liveChannels.length, 4);
   assert.equal(tw.liveChannels.filter((c) => c.watched).length, 2);
 
-  // Switch to Browser mode: tears down Lite worker and opens 4 full-page 960x540 offscreen windows (3 + 1 staggered).
+  // A stale renderer still sending the removed option cannot launch players or bypass caps.
   farm.setOptions('main', 'twitch', { enabled: true, mode: 'browser' });
   await farm.tick();
   await farm.tick();
-  assert.equal(liteHostWindowsInitial.every((w) => w.isDestroyed()), true, 'Lite origin-host window destroyed');
-  state = farm.getPublicState();
-  assert.equal(state.accounts.main.twitch.mode, 'browser');
-  assert.equal(state.accounts.main.twitch.streams.length, 4);
-  const fullWindowsBefore = fake.windows.filter((w) => w.options.width === 960 && !w.isDestroyed());
-  assert.equal(fullWindowsBefore.length, 4);
-
-  // Switch back to Lite mode: destroys all 4 full-page windows, logs lite-enabled, enforces concurrencyCap: 2.
-  farm.setOptions('main', 'twitch', { enabled: true, mode: 'lite' });
-  await farm.tick();
-
-  assert.equal(fullWindowsBefore.every((w) => w.isDestroyed()), true, 'all full-page browser windows destroyed');
-  const liteHostWindows = fake.windows.filter((w) => w.options.width === 64 && !w.isDestroyed());
-  assert.equal(liteHostWindows.length, 1, 'only 1 tiny 64x64 origin-host window open');
-
-  state = farm.getPublicState();
-  tw = state.accounts.main.twitch;
+  tw = farm.getPublicState().accounts.main.twitch;
   assert.equal(tw.mode, 'lite');
-  assert.equal(tw.prefs.concurrencyCap, 2);
-  assert.equal(tw.streams.length, 2, 'watching 2 of 4 live partner channels');
-  assert.equal(tw.liveChannels.length, 4);
-  assert.equal(tw.liveChannels.filter((c) => c.watched).length, 2);
-  assert.ok(state.log.some((entry) => entry.code === 'lite-enabled'));
+  assert.equal(tw.prefs.mode, 'lite');
+  assert.equal(tw.streams.length, 2);
+  assert.deepEqual(fake.windows, liteHostWindowsInitial);
+  assert.equal(fake.windows[0].isDestroyed(), false);
 
   // Farm-wide cap below wanted (maxTotalStreams: 1 < wanted: 2) sets limited: true.
   farm.setGlobalOptions({ maxTotalStreams: 1 });
@@ -2330,7 +2444,47 @@ test('Lite mode delegates integrity-gated chests and auto-redemptions to Redempt
   farm.dispose();
 });
 
-test('Lite mode auto-falls back to Browser mode on challenge, 25m rate-drop, and 4th worker crash, and reloadStreams clears fallbackReason', async () => {
+test('Lite ignores older balances without rewinding the account or double counting points', async t => {
+  let now = 40_000_000;
+  const alpha = { live: true, watching: true, channelId: '1', balance: 500, balanceAt: now };
+  const fake = createHybridFakeElectron({
+    liteSync: () => ({ ok: true, loggedIn: true, channels: { alpha }, events: [] }),
+  });
+  const player = sampleTwitchPlayer([{ login: 'alpha', nome: 'Alpha', aoVivo: true, ativo: true }]);
+  const farm = createStreamFarm({
+    BrowserWindow: fake.BrowserWindow, WebContentsView: fake.WebContentsView, accountIds: ['main'],
+    prepareSession: s => 'persist:pokeidle-' + s,
+    getPlayer: () => player,
+    getConfig: () => ({ accounts: { main: { twitch: { enabled: true, autoRedeem: false } } } }),
+    now: () => now, logger: { info() {}, warn() {} },
+    liteOptions: { workerBuilders: TEST_LITE_WORKER_BUILDERS },
+  });
+  t.after(() => farm.dispose());
+  const balances = [];
+  for (const [balance, offset] of [[500, 0], [520, 0], [450, -90_000], [520, 0], [470, 0]]) {
+    now += 60_000;
+    Object.assign(alpha, { balance, balanceAt: now + offset });
+    await farm.tick();
+    const { streams, totals } = farm.getPublicState().accounts.main.twitch;
+    balances.push([streams[0].balance, streams[0].earned, totals.earned]);
+  }
+  assert.deepEqual(balances, [[500, 0, 0], [520, 20, 20], [520, 20, 20], [520, 20, 20], [470, 20, 20]]);
+  farm.hibernateSlot('main');
+  Object.assign(alpha, { balance: 390, balanceAt: now - 60_000 });
+  now += 60_000;
+  await farm.tick();
+  const restarted = farm.getPublicState().accounts.main.twitch;
+  assert.equal(restarted.knownBalances[0].balance, 470);
+  assert.equal(restarted.streams[0].balance, null, 'wait for a fresh reading after hibernation');
+  now += 60_000;
+  Object.assign(alpha, { balance: 470, balanceAt: now });
+  await farm.tick();
+  const resumed = farm.getPublicState().accounts.main.twitch;
+  assert.equal(resumed.streams[0].balance, 470);
+  assert.equal(resumed.totals.earned, 20);
+});
+
+test('Lite pauses without players after challenge, 25m rate drop or repeated crashes and resumes on user action', async () => {
   let now = 40_000_000;
   let simulateChallenge = false;
   let balanceAlpha = 500;
@@ -2382,7 +2536,7 @@ test('Lite mode auto-falls back to Browser mode on challenge, 25m rate-drop, and
     liteOptions: { workerBuilders: TEST_LITE_WORKER_BUILDERS },
   });
 
-  // 1. Challenge fallback -> Browser mode -> reloadStreams clears fallbackReason.
+  // 1. Verification waits for the account viewer.
   await farm.tick();
   assert.equal(farm.getPublicState().accounts.main.twitch.mode, 'lite');
 
@@ -2390,52 +2544,66 @@ test('Lite mode auto-falls back to Browser mode on challenge, 25m rate-drop, and
   now += 20_000;
   await farm.tick();
   let tw = farm.getPublicState().accounts.main.twitch;
-  assert.equal(tw.fallbackReason, 'challenge');
-  assert.equal(tw.mode, 'browser');
-  assert.ok(farm.getPublicState().log.some((e) => e.code === 'lite-fallback' && e.params.reason === 'challenge'));
+  assert.equal(tw.pauseReason, 'challenge');
+  assert.equal(tw.mode, 'lite');
+  assert.equal(tw.status, 'paused');
+  assert.equal(tw.streams.length, 0);
+  assert.equal(farm.getSummaryState().accounts.main.twitch.hasError, true);
+  assert.ok(fake.windows.every(w => w.options.width === 64 && w.isDestroyed()));
+  assert.ok(farm.getPublicState().log.some((e) => e.code === 'watch-paused' && e.params.reason === 'challenge'));
 
-  // Next tick opens Browser-mode 960x540 window.
-  await farm.tick();
-  assert.equal(fake.windows.some((w) => w.options.width === 960 && !w.isDestroyed()), true);
-
-  // reloadStreams clears fallbackReason and restores Lite mode.
   simulateChallenge = false;
-  farm.reloadStreams('main', 'twitch');
-  assert.equal(farm.getPublicState().accounts.main.twitch.fallbackReason, null);
+  assert.equal(farm.reloadStreams('main', 'twitch').status, 'sign-in-required');
+  farm.setOptions('main', 'twitch', { enabled: true, mode: 'browser' });
+  farm.openViewer('main', 'kick');
+  farm.closeViewer();
+  await farm.tick();
+  assert.equal(farm.getPublicState().accounts.main.twitch.pauseReason, 'challenge');
+  assert.equal(farm.listWebContents().length, 0);
+  farm.openViewer('main', 'twitch');
+  const viewer = farm.getViewer().view;
+  assert.equal(viewer.options.webPreferences.partition, 'persist:pokeidle-main');
+  farm.closeViewer();
+  assert.ok(viewer.webContents.isDestroyed());
+  assert.equal(farm.getPublicState().accounts.main.twitch.pauseReason, null);
   assert.equal(farm.getPublicState().accounts.main.twitch.mode, 'lite');
   await farm.tick();
   assert.equal(fake.windows.some((w) => w.options.width === 960 && !w.isDestroyed()), false);
 
-  // 2. Rate-drop fallback after 25+ minutes of 0 points on all live watched channels.
+  // 2. Rate-drop pause after 25+ minutes of 0 points on all live watched channels.
   const rateWatchStart = now;
   for (let min = 5; min <= 20; min += 5) {
     now = rateWatchStart + min * 60_000;
     await farm.tick();
   }
-  assert.equal(farm.getPublicState().accounts.main.twitch.fallbackReason, null, 'no fallback at 20m');
+  assert.equal(farm.getPublicState().accounts.main.twitch.pauseReason, null, 'no fallback at 20m');
 
-  now = rateWatchStart + RATE_DROP_FALLBACK_MS; // 25m with 0 points earned
+  now = rateWatchStart + RATE_DROP_PAUSE_MS; // 25m with 0 points earned
   await farm.tick();
   tw = farm.getPublicState().accounts.main.twitch;
-  assert.equal(tw.fallbackReason, 'rate-drop');
-  assert.equal(tw.mode, 'browser');
-  assert.ok(farm.getPublicState().log.some((e) => e.code === 'lite-fallback' && e.params.reason === 'rate-drop'));
+  assert.equal(tw.pauseReason, 'rate-drop');
+  assert.equal(tw.mode, 'lite');
+  assert.equal(tw.status, 'paused');
+  assert.equal(tw.streams.length, 0);
+  assert.equal(farm.getSummaryState().accounts.main.twitch.hasError, true);
+  assert.ok(fake.windows.every(w => w.options.width === 64 && w.isDestroyed()));
+  assert.ok(farm.getPublicState().log.some((e) => e.code === 'watch-paused' && e.params.reason === 'rate-drop'));
 
-  // Clear fallbackReason via reloadStreams and resume Lite mode.
+  // Retry via reloadStreams and resume Lite mode.
   balanceAlpha = 520;
   now += 60_000;
   farm.reloadStreams('main', 'twitch');
   await farm.tick();
   assert.equal(farm.getPublicState().accounts.main.twitch.mode, 'lite');
-  assert.equal(farm.getPublicState().accounts.main.twitch.fallbackReason, null);
+  assert.equal(farm.getPublicState().accounts.main.twitch.pauseReason, null);
 
-  // 3. 4th worker crash within 10 minutes triggers worker-crashed fallback to Browser mode.
+  // 3. 4th worker crash within 10 minutes pauses the worker.
   const backoffs = [5_000, 15_000, 45_000];
   for (let i = 0; i < 3; i += 1) {
     const hostWin = fake.windows.find((w) => w.options.width === 64 && !w.isDestroyed());
     assert.ok(hostWin);
     hostWin.webContents.handlers['render-process-gone']({}, { reason: 'crashed' });
-    assert.equal(farm.getPublicState().accounts.main.twitch.fallbackReason, null);
+    assert.equal(farm.getPublicState().accounts.main.twitch.pauseReason, null);
     now += backoffs[i] + 100;
     await farm.tick();
   }
@@ -2444,15 +2612,19 @@ test('Lite mode auto-falls back to Browser mode on challenge, 25m rate-drop, and
   fourthHostWin.webContents.handlers['render-process-gone']({}, { reason: 'crashed-4th' });
 
   tw = farm.getPublicState().accounts.main.twitch;
-  assert.equal(tw.fallbackReason, 'worker-crashed');
-  assert.equal(tw.mode, 'browser');
-  assert.ok(farm.getPublicState().log.some((e) => e.code === 'lite-fallback' && e.params.reason === 'worker-crashed'));
+  assert.equal(tw.pauseReason, 'worker-crashed');
+  assert.equal(tw.mode, 'lite');
+  assert.equal(tw.status, 'paused');
+  assert.equal(tw.streams.length, 0);
+  assert.equal(farm.getSummaryState().accounts.main.twitch.hasError, true);
+  assert.ok(fake.windows.every(w => w.options.width === 64 && w.isDestroyed()));
+  assert.ok(farm.getPublicState().log.some((e) => e.code === 'watch-paused' && e.params.reason === 'worker-crashed'));
 
   await farm.tick();
-  assert.equal(fake.windows.some((w) => w.options.width === 960 && !w.isDestroyed()), true);
+  assert.ok(fake.windows.every(w => w.options.width === 64 && w.isDestroyed()));
 
   farm.reloadStreams('main', 'twitch');
-  assert.equal(farm.getPublicState().accounts.main.twitch.fallbackReason, null);
+  assert.equal(farm.getPublicState().accounts.main.twitch.pauseReason, null);
   assert.equal(farm.getPublicState().accounts.main.twitch.mode, 'lite');
 
   farm.dispose();
@@ -3812,47 +3984,39 @@ test('popup-action-required triggers exponential recordFailure backoff (preventi
   assert.equal(windowsAfterTick2, 1, 'backoff stops the 20s infinite Chromium window spawn loop');
   assert.equal(notifications.length, 1, 'notification not spammed during backoff');
 
-  // Recovery via closeViewer clears blockingPopup AND popup-action-required backoff.
+  // Viewer recovery clears the warning while preserving backoff.
   farm.openViewer('main', 'twitch');
   farm.closeViewer({ reload: true });
   twitchState = farm.getPublicState().accounts.main.twitch;
   assert.equal(twitchState.blockingPopup, null, 'closeViewer clears blockingPopup');
-  assert.equal(twitchState.blockedUntil, null, 'closeViewer clears popup-action-required backoff');
-
-  // Re-trigger via manual redeemNow, then verify reloadStreams clears blockingPopup.
-  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
-  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
+  assert.ok(twitchState.blockedUntil > Date.now());
+  const until = twitchState.blockedUntil;
   farm.reloadStreams('main', 'twitch');
-  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'reloadStreams clears blockingPopup');
-
-  // Re-trigger, then verify setOptions clears blockingPopup.
-  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
-  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
   farm.setOptions('main', 'twitch', { autoRedeem: true });
-  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'setOptions clears blockingPopup');
-
-  // Re-trigger, then verify pause clears blockingPopup.
-  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockedUntil, until);
+  assert.equal((await farm.redeemNow('main', 'twitch', 'xp')).status, 'busy');
+  farm.setOptions('main', 'twitch', { autoRedeem: false });
+  t.mock.timers.tick(until - Date.now() + 1);
+  // A fresh manual attempt after the cooldown can still encounter verification.
+  const second = await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
+  assert.equal(second.detail, 'popup-action-required');
   assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
-  farm.pause();
-  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'pause clears blockingPopup');
-  farm.resume();
+  const rewardPages = () => fake.windows.filter(w => w.options.width === 960).length;
+  const pages = rewardPages();
+  farm.setOptions('main', 'twitch', { autoRedeem: true });
+  assert.equal(farm.reloadStreams('main', 'twitch').status, 'sign-in-required');
+  assert.ok(farm.getPublicState().accounts.main.twitch.blockingPopup);
+  t.mock.timers.tick(12 * 60_000);
   await settleWithFakeTimers(t, farm.tick(), 250, 120);
+  assert.equal(rewardPages(), pages);
 
-  // Re-trigger, then verify stopAll clears blockingPopup.
-  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
-  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
-  farm.stopAll();
-  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'stopAll clears blockingPopup');
-  await settleWithFakeTimers(t, farm.tick(), 250, 120);
-
-  // Re-trigger, then clear blocker and verify clean probe + recordSuccess clear blockingPopup.
-  await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
-  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup?.type, 'security-challenge');
+  farm.setOptions('main', 'twitch', { autoRedeem: false });
+  farm.openViewer('main', 'twitch');
+  farm.closeViewer();
   probeBlocked = false;
   const recovered = await settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120);
   assert.equal(recovered.status, 'sent');
-  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'clean probe clears blockingPopup');
+  assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null);
   farm.handleGameEvents('main', [{ k: 'twitchBonus', tipo: 'xp', canal: 'Rodil', ate: Date.now() + 3_600_000 }]);
   assert.equal(farm.getPublicState().accounts.main.twitch.blockingPopup, null, 'recordSuccess keeps blockingPopup cleared');
 
@@ -3880,15 +4044,15 @@ test('main.js formatPopupActionDescription localizes raw popup slugs across all 
       fallback: 'a popup or verification challenge requires manual action',
     },
     'pt-BR': {
-      challenge: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'pt-BR.json'))['streams.fallbackReason.challenge'],
+      challenge: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'pt-BR.json'))['streams.pauseReason.challenge'],
       fallback: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'pt-BR.json'))['streams.fail.popup-action-required'],
     },
     'es-ES': {
-      challenge: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'es.json'))['streams.fallbackReason.challenge'],
+      challenge: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'es.json'))['streams.pauseReason.challenge'],
       fallback: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'es.json'))['streams.fail.popup-action-required'],
     },
     'it-IT': {
-      challenge: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'it.json'))['streams.fallbackReason.challenge'],
+      challenge: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'it.json'))['streams.pauseReason.challenge'],
       fallback: require(path.join(REPO_ROOT, 'electron', 'ui', 'locales', 'it.json'))['streams.fail.popup-action-required'],
     },
   };
@@ -4352,9 +4516,310 @@ test('RedemptionBroker cancelSlot resolves both active and queued coalesced prom
   broker.dispose();
 });
 
-test('createStreamFarm Lite mode coalesces same-channel integrity-gated chest + auto-redeem in the same tick into 1 broker window', async (t) => {
+function rewardRaceFixture(t, { autoRedeem = false, reservePoints = 500, slots = ['main'] } = {}) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 92_000_000 });
+  const reads = Object.fromEntries(slots.map(id => [id, { worker: 1500, broker: 1500 }]));
+  const slot = wc => wc.win.options.webPreferences.partition.split(':').at(-1);
+  const fake = createHybridFakeElectron({
+    liteSync: async (_, wc) => {
+      const read = reads[slot(wc)];
+      await read.holdWorker?.();
+      return { ok: true, loggedIn: true, events: read.events || [], channels: {
+        alpha: { live: true, watching: true, channelId: '111', balance: read.worker, balanceAt: read.at ?? Date.now() },
+      } };
+    },
+    probe: async (_, wc) => {
+      const read = reads[slot(wc)];
+      const balance = read.broker;
+      await read.holdProbe?.();
+      return { loggedIn: true, balance, balanceStep: read.step, hasPointsButton: true, clicks: [] };
+    },
+    locate: ({ mode }, wc) => {
+      const read = reads[slot(wc)];
+      if (mode === 'opener') return { found: true, panelOpen: true };
+      if (mode === 'reward') return { found: true, point: { x: 22, y: 33 }, title: 'PokeIdle +25% XP' };
+      if (mode === 'confirm') {
+        read.beforeClick?.();
+        return { found: true, point: { x: 33, y: 44 } };
+      }
+      if (mode === 'result') read.afterClick?.();
+      return { found: true, errorText: null };
+    },
+  });
+  let config = { accounts: Object.fromEntries(slots.map(id => [id, {
+    twitch: { enabled: true, autoRedeem, reservePoints, bonuses: ['xp'] },
+  }])) };
+  const player = sampleTwitchPlayer([{ login: 'alpha', nome: 'Alpha', aoVivo: true, ativo: true }]);
+  const farm = createStreamFarm({
+    BrowserWindow: fake.BrowserWindow, WebContentsView: fake.WebContentsView, accountIds: slots,
+    prepareSession: id => 'persist:' + id, getPlayer: () => player,
+    getConfig: () => config, updateConfig: next => { config = next; },
+    logger: { info() {}, warn() {} },
+    liteOptions: { workerBuilders: TEST_LITE_WORKER_BUILDERS, brokerOptions: { pollIntervalMs: 10, cooldownMs: 10 } },
+  });
+  t.after(() => farm.dispose());
+  return {
+    farm, reads, player,
+    state: (id = 'main') => farm.getPublicState().accounts[id].twitch,
+    clicks: (id = 'main') => fake.windows.filter(w => slot(w.webContents) === id)
+      .flatMap(w => w.webContents.inputs).filter(e => e.type === 'mouseDown' && e.x === 33).length,
+    tick: () => settleWithFakeTimers(t, farm.tick(), 250, 120),
+    redeem: () => settleWithFakeTimers(t, farm.redeemNow('main', 'twitch', 'xp'), 250, 120),
+  };
+}
+
+test('Lite compact balance cannot manufacture earnings or change a pending reward baseline', async t => {
+  const { reads, tick, redeem, state, clicks } = rewardRaceFixture(t);
+  Object.assign(reads.main, { worker: 10360, broker: 10300, step: 100 });
+  await tick();
+  assert.equal((await redeem()).status, 'sent');
+  assert.equal(state().pending.type, 'xp');
+  assert.equal((await redeem()).status, 'busy');
+  assert.equal(clicks(), 1);
+  await tick();
+  assert.equal(state().totals.earned, 0, 'the exact balance did not rise');
+  reads.main.worker = 9370;
+  t.mock.timers.tick(125_000);
+  await tick();
+  assert.equal(state().totals.redemptions, 1);
+  assert.equal(state().totals.earned, 10);
+  assert.equal(clicks(), 1);
+});
+
+test('Lite compact balance cannot increase spendable points or override the reserve', async t => {
+  const { reads, tick, redeem, state, clicks } = rewardRaceFixture(t);
+  Object.assign(reads.main, { worker: 1520, broker: 1400, step: 100 });
+  await tick();
+  assert.deepEqual(await redeem(), { status: 'failed', detail: 'balance-uncertain' });
+  assert.equal(clicks(), 0);
+  assert.equal(state().knownBalances[0].balance, 1520);
+  Object.assign(reads.main, { broker: 1520, step: 1 });
+  await tick();
+  assert.equal((await redeem()).status, 'sent');
+  assert.equal(clicks(), 1);
+});
+
+test('Lite compact balance cannot round up a shortfall after the reserve changes', async t => {
+  const { farm, reads, tick, redeem, state, clicks } = rewardRaceFixture(t);
+  Object.assign(reads.main, { worker: 1590, broker: 1600, step: 100 });
+  reads.main.beforeClick = () => farm.setOptions('main', 'twitch', { reservePoints: 600 });
+  await tick();
+  assert.equal((await redeem()).status, 'not-enough');
+  assert.equal(clicks(), 0);
+  assert.equal(state().streams[0].balance, 1590);
+  assert.equal(state().totals.earned, 0);
+});
+
+test('Lite manual redemption leaves the reserve intact and accepts its exact boundary', async t => {
+  const { reads, tick, redeem, state, clicks } = rewardRaceFixture(t);
+  reads.main.worker = 1499;
+  await tick();
+  assert.equal(state().streams[0].affordable.xp, 0);
+  assert.equal((await redeem()).status, 'not-enough');
+  assert.equal(clicks(), 0);
+  reads.main.worker = 1500;
+  await tick();
+  assert.equal((await redeem()).status, 'sent');
+  assert.equal(clicks(), 1);
+});
+
+test('Lite broker balance overrides stale worker funds before auto confirmation', async t => {
+  const { reads, tick, state, clicks } = rewardRaceFixture(t, { autoRedeem: true });
+  reads.main.broker = 1499;
+  await tick();
+  assert.equal(clicks(), 0);
+  assert.equal(state().pending, null);
+  assert.equal(state().streams[0].balance, 1499);
+  assert.equal(state().knownBalances[0].balance, 1499);
+  reads.main.at = state().knownBalances[0].at - 1;
+  await tick();
+  assert.equal(state().streams[0].balance, 1499);
+  assert.equal(clicks(), 0);
+});
+
+for (const patch of [{ reservePoints: 501 }, { autoRedeem: false }, { enabled: false }]) {
+  test('Lite rechecks ' + Object.keys(patch)[0] + ' just before auto confirmation', async t => {
+    const { farm, reads, tick, state, clicks } = rewardRaceFixture(t, { autoRedeem: true });
+    reads.main.beforeClick = () => farm.setOptions('main', 'twitch', patch);
+    await tick();
+    assert.equal(clicks(), 0);
+    assert.equal(state().pending, null);
+    assert.equal(state().blockedUntil, null);
+    assert.equal(farm.listWebContents().some(entry => entry.broker), false);
+  });
+}
+
+test('Lite broker cannot overwrite a newer worker reading even when both jobs are active', async t => {
+  const { farm, reads, tick, clicks, state } = rewardRaceFixture(t);
+  await tick();
+  const worker = Promise.withResolvers();
+  const polling = Promise.withResolvers();
+  const broker = Promise.withResolvers();
+  const probing = Promise.withResolvers();
+  reads.main.holdWorker = () => { polling.resolve(); return worker.promise; };
+  reads.main.holdProbe = () => { probing.resolve(); return broker.promise; };
+  const update = farm.tick();
+  await polling.promise;
+  const job = farm.redeemNow('main', 'twitch', 'xp');
+  await probing.promise;
+  t.mock.timers.tick(100);
+  reads.main.worker = 1490;
+  worker.resolve();
+  await update;
+  broker.resolve();
+  assert.equal((await settleWithFakeTimers(t, job)).status, 'not-enough');
+  assert.equal(state().knownBalances[0].balance, 1490);
+  assert.equal(state().streams[0].balance, 1490);
+  assert.equal(clicks(), 0);
+});
+
+for (const manual of [true, false]) {
+  test('Lite rechecks the linked account before a ' + (manual ? 'manual' : 'planned') + ' reward', async t => {
+    const { reads, player, tick, redeem, state, clicks } = rewardRaceFixture(t, { autoRedeem: !manual });
+    reads.main.beforeClick = () => { player.twitch = { ...player.twitch, login: 'replacement' }; };
+    await tick();
+    if (manual) await redeem();
+    assert.equal(clicks(), 0);
+    assert.equal(state().pending, null);
+    assert.equal(state().blockedUntil, null);
+  });
+}
+
+test('Lite discards a late broker balance after cancellation and worker restart', async t => {
+  const { farm, reads, tick, state, clicks } = rewardRaceFixture(t);
+  await tick();
+  const started = Promise.withResolvers();
+  const held = Promise.withResolvers();
+  reads.main.holdProbe = () => { started.resolve(); return held.promise; };
+  const job = farm.redeemNow('main', 'twitch', 'xp');
+  await started.promise;
+  farm.hibernateSlot('main');
+  assert.equal((await job).status, 'aborted');
+  reads.main.worker = 490;
+  await tick();
+  t.mock.timers.tick(1);
+  held.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(clicks(), 0);
+  assert.equal(state().streams[0].balance, 490);
+  assert.equal(state().knownBalances[0].balance, 490);
+});
+
+test('Lite ignores a delayed points event with no channel balance', async t => {
+  const { reads, tick, state } = rewardRaceFixture(t);
+  await tick();
+  reads.main.worker = null;
+  reads.main.events = [{ kind: 'points-earned', channel: 'alpha', balance: 1100, at: Date.now() - 10 }];
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(state().streams[0].balance, 1500);
+  reads.main.events.push({ kind: 'points-earned', channel: 'alpha', balance: 1520, at: Date.now() });
+  reads.main.events.reverse();
+  await tick();
+  assert.equal(state().streams[0].balance, 1520);
+  assert.equal(state().totals.earned, 20);
+});
+
+test('Lite confirmed spend cannot reuse the same points while waiting for the balance drop', async t => {
+  const { farm, reads, tick, redeem, state, clicks } = rewardRaceFixture(t);
+  await tick();
+  assert.equal((await redeem()).status, 'sent');
+  farm.handleGameEvents('main', [{ k: 'twitchBonus', tipo: 'xp', canal: 'alpha' }]);
+  reads.main.worker = 1510;
+  t.mock.timers.tick(60_000);
+  await tick();
+  assert.equal(state().streams[0].affordable.xp, 0);
+  assert.equal((await redeem()).status, 'not-enough');
+  assert.equal(clicks(), 1);
+  reads.main.worker = 520;
+  await tick();
+  assert.equal(state().totals.earned, 20, 'ten points on each side of the debit');
+  assert.equal(state().streams[0].earned, 20);
+  reads.main.worker = reads.main.broker = 1500;
+  await tick();
+  assert.equal((await redeem()).status, 'sent');
+  assert.equal(clicks(), 2);
+});
+
+test('Lite pending reward ignores other channels and a duplicate event during the next purchase', async t => {
+  const { farm, reads, tick, redeem, state } = rewardRaceFixture(t);
+  reads.main.worker = reads.main.broker = 2500;
+  await tick();
+  await redeem();
+  const event = { k: 'twitchBonus', tipo: 'xp', canal: 'alpha', ate: Date.now() + 3_600_000 };
+  farm.handleGameEvents('main', [{ ...event, canal: 'beta' }, { k: 'twitchRecusa', tipo: 'shiny' }]);
+  assert.equal(state().pending?.type, 'xp');
+  farm.handleGameEvents('main', [event]);
+  reads.main.worker = reads.main.broker = 1500;
+  await tick();
+  assert.equal((await redeem()).status, 'sent');
+  farm.handleGameEvents('main', [event]);
+  assert.equal(state().pending?.type, 'xp');
+  assert.equal(state().totals.redemptions, 1);
+  farm.handleGameEvents('main', [{ ...event, ate: event.ate + 3_600_000 }]);
+  assert.equal(state().pending, null);
+  assert.equal(state().totals.redemptions, 2);
+});
+
+for (const both of [false, true]) {
+  test('Lite pending reward accounts for ' + (both ? 'a combined debit' : 'an earlier debit alone'), async t => {
+    const { farm, reads, tick, redeem, state, clicks } = rewardRaceFixture(t);
+    reads.main.worker = reads.main.broker = 2500;
+    await tick();
+    assert.equal((await redeem()).status, 'sent');
+    farm.handleGameEvents('main', [{ k: 'twitchBonus', tipo: 'xp', canal: 'alpha' }]);
+    // Both purchases fit, but the platform has not shown the first debit yet.
+    assert.equal((await redeem()).status, 'sent');
+    assert.equal(clicks(), 2);
+    reads.main.worker = both ? 510 : 1510;
+    t.mock.timers.tick(125_000);
+    await tick();
+    assert.equal(state().totals.redemptions, both ? 2 : 1);
+    assert.equal(state().totals.earned, 10);
+    if (both) {
+      reads.main.worker = 1500;
+      await tick();
+      assert.equal(state().streams[0].affordable.xp, 1, 'neither debit is counted twice');
+    } else {
+      assert.equal(state().lastFailure?.detail, 'unconfirmed');
+    }
+  });
+}
+
+test('Lite cancellation after submission settles one reward using the final broker balance for that account', async t => {
+  const { farm, reads, state, clicks, tick, redeem } = rewardRaceFixture(t, { slots: ['main', 'farm-1'] });
+  reads.main.broker = 1700;
+  reads.main.afterClick = () => farm.hibernateSlot('main');
+  await tick();
+  assert.equal((await redeem()).status, 'sent');
+  const submitted = state().pending.at;
+  assert.equal((await redeem()).status, 'busy');
+  assert.equal(clicks(), 1);
+  reads.main.worker = 710;
+  reads.main.at = submitted + 100;
+  reads['farm-1'].worker = 1520;
+  t.mock.timers.tick(125_000);
+  await tick();
+  assert.equal(state().redemptions[0]?.how, 'balance');
+  farm.handleGameEvents('main', [{ k: 'twitchBonus', tipo: 'xp', canal: 'alpha' }]);
+  assert.equal(state().totals.redemptions, 1);
+  assert.equal(state().totals.earned, 210, '200 before submission plus 10 with the drop');
+  assert.equal(state('farm-1').totals.redemptions, 0);
+  assert.equal(state('farm-1').totals.earned, 20);
+  assert.equal(clicks('farm-1'), 0);
+});
+
+test('createStreamFarm Lite mode coalesces same-channel integrity-gated chest + auto-redeem in the same tick into 1 broker window',
+  t => checkCoalescedReward(t, false));
+
+test('Lite rejects a delayed pre-click balance as confirmation for a later reward',
+  t => checkCoalescedReward(t, true));
+
+async function checkCoalescedReward(t, preClick) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 92_000_000 });
   let pendingClaimId = 'claim-coalesce-1';
+  let workerBalance = 1500;
+  let workerBalanceAt;
   const observedProbeAutoplay = [];
 
   const fake = createHybridFakeElectron({
@@ -4368,8 +4833,8 @@ test('createStreamFarm Lite mode coalesces same-channel integrity-gated chest + 
           watching: true,
           channelId: '111',
           broadcastId: 'b1',
-          balance: 1500,
-          balanceAt: Date.now(),
+          balance: workerBalance,
+          balanceAt: workerBalanceAt ?? Date.now(),
           availableClaimId: pendingClaimId,
           heartbeats: 2,
           lastHeartbeatAt: Date.now(),
@@ -4433,8 +4898,23 @@ test('createStreamFarm Lite mode coalesces same-channel integrity-gated chest + 
   assert.ok(state.log.some((e) => e.code === 'chest'));
   assert.ok(observedProbeAutoplay.length >= 2);
   assert.ok(observedProbeAutoplay.every((flag) => flag === false), 'brokerOnly probes disable autoplay');
+  // Only a reading taken after submission can corroborate this reward.
+  workerBalance = 570;
+  if (preClick) workerBalanceAt = tw.pending.at - 1;
+  t.mock.timers.tick(5 * 60_000);
+  await settleWithFakeTimers(t, farm.tick());
+  const settled = farm.getPublicState().accounts.main.twitch;
   farm.dispose();
-});
+  assert.equal(settled.pending, null);
+  if (preClick) {
+    assert.equal(settled.totals.redemptions, 0);
+    assert.equal(settled.lastFailure?.detail, 'unconfirmed');
+  } else {
+    assert.equal(settled.redemptions[0].how, 'balance');
+    assert.equal(settled.totals.redemptions, 1);
+    assert.ok(settled.streams[0].ptsPerHour > 0, 'include points earned before the observed drop');
+  }
+}
 
 // ============================================================================
 // 9. brokerOnly Mode, Per-WebContents HLS Segment Blocking & Window Preferences
@@ -4511,7 +4991,7 @@ test('brokerOnly mode blocks only verified HLS media segments per-webContents (i
   }
 
   // 2. End-to-end session isolation: same slot 'main' (shared partition persist:pokeidle-main)
-  //    runs Lite Twitch (opens brokerOnly window), Browser Kick (non-broker window), and openViewer.
+  //    runs Lite Twitch (opens brokerOnly window), migrated Kick, and openViewer.
   const autoplayByUrl = new Map();
   let workerEventDispatched = false;
   let kickVideoTime = 0;
@@ -4622,7 +5102,7 @@ test('brokerOnly mode blocks only verified HLS media segments per-webContents (i
   const viewerObj = farm.getViewer();
 
   assert.ok(brokerWin, 'brokerOnly window was created for Twitch redemption');
-  assert.ok(browserKickWin, 'Browser-mode window was created for Kick in the same slot');
+  assert.equal(browserKickWin, undefined, 'legacy Kick preferences never create a player');
   assert.ok(originHostWin, 'OriginHost window exists in the same slot');
   assert.ok(viewerObj, 'openViewer exists in the same slot');
 
@@ -4672,23 +5152,9 @@ test('brokerOnly mode blocks only verified HLS media segments per-webContents (i
     'brokerOnly leaves .m3u8 manifests untouched without Fetch.enable',
   );
 
-  // Browser-mode window in the SAME slot partition is 100% unaffected!
-  assert.equal(browserKickWin.options.webPreferences.partition, 'persist:pokeidle-main');
-  assert.equal(browserKickWin.options.webPreferences.offscreen, true);
-  assert.equal(browserKickWin.options.webPreferences.autoplayPolicy, 'no-user-gesture-required');
-  assert.equal(browserKickWin.webContents.fps, 1);
-  assert.equal(autoplayByUrl.get('https://kick.com/kick_live'), true, 'Browser-mode stream keeps autoplay: true');
-  const browserBlock = browserKickWin.webContents.debuggerCommands.find((c) => c.method === 'Network.setBlockedURLs');
-  assert.deepEqual(browserBlock?.params?.urls, [...STREAM_BLOCKED_URLS], 'Browser-mode never blocks HLS media segments');
-  assert.equal(
-    browserKickWin.webContents.debuggerCommands.some((c) => c.method === 'Target.setAutoAttach'),
-    false,
-  );
-  assert.equal(
-    browserKickWin.webContents.debuggerCommands.some((c) => c.method === 'Fetch.enable'),
-    true,
-    'Browser-mode keeps 160p Fetch.enable quality guard',
-  );
+  for (const worker of fake.windows.filter(w => w.options.width === 64)) {
+    assert.equal(worker.webContents.debuggerCommands.some(c => c.method === 'Network.setBlockedURLs'), false);
+  }
 
   // openViewer in the SAME slot partition has no debugger/blocking attached!
   assert.equal(viewerObj.view.options.webPreferences.partition, 'persist:pokeidle-main');

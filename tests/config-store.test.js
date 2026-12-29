@@ -310,11 +310,51 @@ test('createConfigStore.reset preserves windowBounds and streamFarm while resett
     assert.deepEqual(reset.notifications, defaults.notifications);
 
     assert.deepEqual(reset.windowBounds, { width: 1720, height: 1000, x: 80, y: 90 });
-    assert.equal(reset.streamFarm.hideChat, false);
+    assert.equal('hideChat' in reset.streamFarm, false);
     assert.equal(reset.streamFarm.maxTotalStreams, 16);
     assert.equal(reset.streamFarm.accounts.main.twitch.enabled, true);
     assert.equal(reset.streamFarm.accounts.main.twitch.mode, 'lite');
     assert.equal(reset.streamFarm.accounts.main.twitch.concurrencyCap, 3);
+  });
+});
+
+test('Grid saves, two restarts and reset preserve per-account purchases without enabling malformed preferences', () => {
+  withTempDir(dir => {
+    let store = createConfigStore(dir);
+    const defaults = store.get();
+    const rule = { itemId: 7, currency: 'gold', maxPrice: 42, qty: 6, bought: 2, enabled: true };
+    const gameAutomation = Object.fromEntries(ACCOUNT_IDS.map((id, i) => [id, {
+      submitted: [700 + i, -1, null], lastBuy: 2000 + i,
+      chase: { enabled: 'true', target: 'bad' },
+      market: { enabled: i === 1 ? true : 'false', rules: [null, { ...rule, itemId: 7 + i }] },
+    }]));
+    const accounts = defaults.accounts.map(account => ({ ...account, name: account.id + ' test' }));
+    const initial = store.update({ gameAutomation, accounts, notifications: { enabled: 'yes' } });
+    for (let i = 0; i < ACCOUNT_IDS.length; i++) {
+      const saved = initial.gameAutomation[ACCOUNT_IDS[i]];
+      assert.equal(saved.chase.enabled, false);
+      assert.equal(saved.market.enabled, i === 1);
+      assert.deepEqual(saved.market.rules, [{ ...rule, itemId: 7 + i }]);
+      assert.deepEqual(saved.submitted, [700 + i]);
+    }
+    for (const gridLayout of ['focus', '1x2', '2x2', 'focus', '1x2']) {
+      store.update({ gridLayout, gridFocusSlot: 'farm-3', gridPairSlots: ['farm-2', 'main'] });
+    }
+    for (let i = 0; i < 2; i++) {
+      store = createConfigStore(dir);
+      const saved = store.get();
+      assert.equal(saved.gridLayout, '1x2');
+      assert.equal(saved.gridFocusSlot, 'farm-3');
+      assert.deepEqual(saved.gridPairSlots, ['farm-2', 'main']);
+      assert.deepEqual(saved.gameAutomation, initial.gameAutomation);
+      assert.deepEqual(saved.accounts, accounts);
+      assert.equal(saved.notifications.enabled, false);
+    }
+    store.reset();
+    const reset = createConfigStore(dir).get();
+    assert.deepEqual(reset.accounts, defaults.accounts);
+    assert.deepEqual(reset.gameAutomation, initial.gameAutomation);
+    assert.equal(reset.gridLayout, defaults.gridLayout);
   });
 });
 

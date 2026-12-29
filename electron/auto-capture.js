@@ -40,7 +40,7 @@ function createAutoCaptureState() {
   };
 }
 
-function resetAutoCaptureGameState(state) {
+function resetAutoCaptureGameState(state, { keepStats = false } = {}) {
   state.player = null;
   state.ballCatalog = [];
   state.mobs.clear();
@@ -50,7 +50,7 @@ function resetAutoCaptureGameState(state) {
   state.reservedBalls.clear();
   state.unaccountedConfirmations.clear();
   state.inventorySnapshot = {};
-  state.stats = createAutoCaptureStats();
+  if (!keepStats) state.stats = createAutoCaptureStats();
 }
 
 function parseSlot(raw) {
@@ -83,6 +83,7 @@ function newMob(slot) {
 
 // A body appears on the ground: a new encounter starts.
 function startEncounter(state, mob, expiresAt) {
+  mob.finished = false;
   mob.encounterId = ++state.nextEncounterId;
   mob.expiresAt = expiresAt;
   mob.attempts = 0;
@@ -119,27 +120,32 @@ function releaseReservation(state, ballId) {
   state.reservedBalls.set(ballId, Math.max(0, reserved - 1));
 }
 
+function recentConfirmations(state, ballId, now) {
+  const list = state.unaccountedConfirmations.get(ballId);
+  if (!list) return null;
+  let expired = 0;
+  while (expired < list.length && now - list[expired] >= UNACCOUNTED_CONFIRM_TTL_MS) expired++;
+  if (expired) list.splice(0, expired);
+  if (list.length) return list;
+  state.unaccountedConfirmations.delete(ballId);
+  return null;
+}
+
 function recordUnaccountedConfirmation(state, ballId, now) {
-  let list = state.unaccountedConfirmations.get(ballId);
-  if (!list) {
-    list = [];
-    state.unaccountedConfirmations.set(ballId, list);
-  } else {
-    let firstFresh = 0;
-    while (firstFresh < list.length && now - list[firstFresh] >= UNACCOUNTED_CONFIRM_TTL_MS) {
-      firstFresh += 1;
-    }
-    if (firstFresh > 0) list.splice(0, firstFresh);
-  }
+  const list = recentConfirmations(state, ballId, now) ?? [];
+  if (!list.length) state.unaccountedConfirmations.set(ballId, list);
   list.push(now);
 }
 
 function recordExternalAutoCaptureBall(state, slot, ballId, { now = Date.now() } = {}) {
+  const normalizedSlot = parseSlot(slot);
+  const mob = state.mobs.get(normalizedSlot);
+  // The inventory or an earlier event may have settled this exact body.
+  if (mob?.settled && state.processed.has(identityOf(mob))) return false;
   const normalizedBallId = Number(ballId);
   if (Number.isSafeInteger(normalizedBallId) && normalizedBallId > 0) {
     recordUnaccountedConfirmation(state, normalizedBallId, now);
   }
-  const normalizedSlot = parseSlot(slot);
   if (normalizedSlot === null) return false;
 
   for (const [requestId, pending] of state.pending) {
@@ -150,7 +156,6 @@ function recordExternalAutoCaptureBall(state, slot, ballId, { now = Date.now() }
     }
   }
 
-  const mob = state.mobs.get(normalizedSlot);
   if (!mob?.dead) return false;
   const identity = identityOf(mob);
   if (identity) {
@@ -166,13 +171,11 @@ function recordExternalAutoCaptureBall(state, slot, ballId, { now = Date.now() }
 }
 
 function consumeUnaccountedConfirmations(state, ballId, consumed, now) {
-  const list = state.unaccountedConfirmations.get(ballId);
-  if (!list || !list.length) return consumed;
-  const fresh = list.filter((timestamp) => now - timestamp < UNACCOUNTED_CONFIRM_TTL_MS);
-  const absorbed = Math.min(consumed, fresh.length);
-  const remainingList = fresh.slice(absorbed);
-  if (remainingList.length) state.unaccountedConfirmations.set(ballId, remainingList);
-  else state.unaccountedConfirmations.delete(ballId);
+  const list = recentConfirmations(state, ballId, now);
+  if (!list) return consumed;
+  const absorbed = Math.min(consumed, list.length);
+  list.splice(0, absorbed);
+  if (!list.length) state.unaccountedConfirmations.delete(ballId);
   return consumed - absorbed;
 }
 
@@ -252,7 +255,11 @@ function handleDeadSlotTimerUpdate(state, mob, rawMob, previousName, previousLev
     rawMob.mhp !== undefined || rawMob.c !== undefined || rawMob.r !== undefined;
   const differentPokemon = (previousName != null && mob.name !== previousName) ||
     (previousLevel != null && mob.level !== previousLevel);
-  if (expiresAt > mob.expiresAt + 2000 && (differentPokemon || (!mob.fromBattle && (spawnData || !touched)))) {
+  const fastRespawn = Boolean(
+    mob.settled && spawnData && !mob.fromBattle && expiresAt > mob.expiresAt + 500,
+  );
+  if (differentPokemon || fastRespawn ||
+      (expiresAt > mob.expiresAt + 2000 && !mob.fromBattle && (spawnData || !touched))) {
     endEncounter(state, mob);
     endedSlots.push(mob.slot);
     startEncounter(state, mob, expiresAt);
@@ -266,7 +273,7 @@ function handleDeadSlotTimerUpdate(state, mob, rawMob, previousName, previousLev
  * Applies a field packet. Returns the slots whose body left the ground (removed, revived or
  * replaced), so in-flight throws at them can be settled.
  */
-function updateAutoCaptureField(state, packet, { reset = false, now = Date.now() } = {}) {
+function updateAutoCaptureField(state, packet, { reset = false, refresh = false, now = Date.now() } = {}) {
   const endedSlots = [];
   if (reset) {
     for (const mob of state.mobs.values()) {
@@ -277,6 +284,25 @@ function updateAutoCaptureField(state, packet, { reset = false, now = Date.now()
     state.pending.clear();
     state.pendingEncounters.clear();
     state.reservedBalls.clear();
+  } else if (refresh) {
+    // A second full snapshot of a tagged scene replaces the roster. Keep
+    // encounter IDs and pending throws only for bodies still on the ground.
+    const bodies = new Map();
+    for (const raw of packet.mobs ?? []) {
+      if (raw?.x) bodies.set(parseSlot(raw.s), raw);
+    }
+    for (const [slot, mob] of state.mobs) {
+      const body = bodies.get(slot);
+      const species = body?.pokeId ?? body?.speciesId;
+      if (mob.dead && body && (species == null || mob.pokeId == null || Number(species) === mob.pokeId) &&
+          (body.n == null || mob.name == null || body.n === mob.name) &&
+          (body.nv == null || mob.level == null || body.nv === mob.level)) continue;
+      if (mob.dead) {
+        endEncounter(state, mob);
+        endedSlots.push(slot);
+      }
+      state.mobs.delete(slot);
+    }
   }
 
   for (const rawMob of packet?.mobs ?? []) {
@@ -285,6 +311,12 @@ function updateAutoCaptureField(state, packet, { reset = false, now = Date.now()
     const mob = state.mobs.get(slot) || newMob(slot);
     const previousName = mob.name;
     const previousLevel = mob.level;
+    if (rawMob.n !== undefined && rawMob.n !== previousName) {
+      mob.pokeId = null;
+      mob.looktype = null;
+    }
+    if (rawMob.lt !== undefined) mob.looktype = rawMob.lt;
+    if (rawMob.pokeId != null || rawMob.speciesId != null) mob.pokeId = Number(rawMob.pokeId ?? rawMob.speciesId);
     if (rawMob.n !== undefined) mob.name = rawMob.n;
     if (rawMob.nv !== undefined) mob.level = rawMob.nv;
     if (rawMob.ch !== undefined) {
@@ -317,7 +349,7 @@ function updateAutoCaptureField(state, packet, { reset = false, now = Date.now()
     state.mobs.set(slot, mob);
   }
 
-  for (const rawSlot of packet?.fora ?? []) {
+  for (const rawSlot of packet?.removedSlots ?? packet?.fora ?? []) {
     const slot = parseSlot(rawSlot);
     if (slot === null) continue;
     const mob = state.mobs.get(slot);
@@ -338,6 +370,12 @@ function updateAutoCaptureBattle(state, packet, { now = Date.now() } = {}) {
 
     const mob = state.mobs.get(slot) || newMob(slot);
     const isBossEvent = Boolean(event.chefeTorre || event.boss || event.ch);
+    if (typeof event.nome === 'string' && event.nome.trim() && event.nome !== mob.name) {
+      mob.name = event.nome;
+      mob.looktype = null;
+      mob.pokeId = null;
+    }
+    if (event.pokeId != null || event.speciesId != null) mob.pokeId = Number(event.pokeId ?? event.speciesId);
     const hasXr = event.xr !== undefined && event.xr !== null && Number.isFinite(Number(event.xr));
     const expiresAt = now + (hasXr ? Number(event.xr) : DEFAULT_GROUND_MS);
     const identity = identityOf(mob);
@@ -358,6 +396,23 @@ function updateAutoCaptureBattle(state, packet, { now = Date.now() } = {}) {
     }
     state.mobs.set(slot, mob);
   }
+}
+
+function availableBalls(state, now, sentOnly = false) {
+  const available = {};
+  for (const ball of state.ballCatalog) {
+    const id = Number(ball.id);
+    // A field or battle confirmation can precede the matching inventory drop.
+    const spent = recentConfirmations(state, id, now)?.length ?? 0;
+    const reserved = sentOnly ? 0 : (state.reservedBalls.get(id) || 0);
+    available[id] = (Number(state.player?.balls?.[id]) || 0) - spent - reserved;
+  }
+  if (sentOnly) {
+    for (const pending of state.pending.values()) {
+      if (pending.sent) available[pending.ballId]--;
+    }
+  }
+  return available;
 }
 
 function collectAutoCaptureThrows(state, now = Date.now()) {
@@ -390,15 +445,8 @@ function collectAutoCaptureThrows(state, now = Date.now()) {
     if (!activeIdentities.has(identity)) state.processed.delete(identity);
   }
 
-  const playerBalls = state.player.balls ?? {};
-  const available = {};
-  for (const ball of state.ballCatalog) {
-    const id = Number(ball.id);
-    available[id] = Math.max(
-      0,
-      (Number(playerBalls[id]) || 0) - (Number(state.reservedBalls.get(id)) || 0),
-    );
-  }
+  if (!bodies.length) return [];
+  const available = availableBalls(state, now);
 
   const selectedIds = new Set(
     (state.player.automation?.ballIds ?? []).map(Number).filter(Number.isFinite),
@@ -412,15 +460,25 @@ function collectAutoCaptureThrows(state, now = Date.now()) {
   const candidates = bodies
     .filter((mob) => {
       const identity = identityOf(mob);
-      return !state.processed.has(identity) &&
+      return (!state.shouldThrow || state.shouldThrow(mob)) &&
+        !state.processed.has(identity) &&
         !state.pendingEncounters.has(identity) &&
         mob.attempts < MAX_THROW_ATTEMPTS;
     })
     .sort((left, right) => left.attempts - right.attempts || left.expiresAt - right.expiresAt);
 
+  const budget = speciesBudget(state);
+
   const requests = [];
   for (let index = 0; index < candidates.length; index += 1) {
+    // Generic filter hooks without a species budget serialize one throw at a time.
+    if (state.shouldThrow && !budget && state.pending.size) break;
     const mob = candidates[index];
+    let throwKey = null;
+    if (budget) {
+      throwKey = state.getThrowKey(mob);
+      if (!budget.allows(throwKey)) continue;
+    }
     const identity = identityOf(mob);
     const ball = firstAvailableBall(sortedSelectedBalls) || firstAvailableBall(sortedAllBalls);
     if (!ball) {
@@ -441,12 +499,14 @@ function collectAutoCaptureThrows(state, now = Date.now()) {
       ballId,
       slot: mob.slot,
       mob,
+      throwKey,
       sent: false,
       accepted: false,
       confirmedEarly: false,
       confirmedEarlyFromInventory: false,
       sentAt: 0,
     });
+    if (budget) budget.keys.add(throwKey);
     state.pendingEncounters.add(identity);
     state.reservedBalls.set(ballId, (Number(state.reservedBalls.get(ballId)) || 0) + 1);
     available[ballId] -= 1;
@@ -456,17 +516,24 @@ function collectAutoCaptureThrows(state, now = Date.now()) {
 }
 
 /**
- * Returns how many ms until the earliest "confirmed" body that has not yet left the field
- * should be rechecked (or null if none are waiting on the ground).
+ * Wake up for bodies still present after confirmation or a missing inventory update.
  */
 function nextAutoCaptureRecheckDelay(state, now = Date.now()) {
-  if (!state.enabled || !state.processed.size) return null;
+  if (!state.enabled || (!state.processed.size && !state.unaccountedConfirmations.size)) return null;
   let earliest = Infinity;
+  let stockCheck = Infinity;
+  for (const list of state.unaccountedConfirmations.values()) {
+    const due = list[0] + UNACCOUNTED_CONFIRM_TTL_MS;
+    if (due > now) stockCheck = Math.min(stockCheck, due);
+  }
   for (const mob of state.mobs.values()) {
     if (!mob.dead || mob.boss || mob.encounterId == null || mob.expiresAt <= now) continue;
     if (mob.attempts >= MAX_THROW_ATTEMPTS) continue;
     const identity = identityOf(mob);
     const confirmedAt = identity ? state.processed.get(identity) : undefined;
+    if (mob.noBallCounted && !state.pendingEncounters.has(identity) && stockCheck < mob.expiresAt) {
+      earliest = Math.min(earliest, stockCheck);
+    }
     if (confirmedAt === undefined) continue;
     const dueAt = confirmedAt + PROCESSED_STILL_ON_GROUND_MS;
     if (dueAt < mob.expiresAt && dueAt < earliest) earliest = dueAt;
@@ -477,7 +544,42 @@ function nextAutoCaptureRecheckDelay(state, now = Date.now()) {
 function isAutoCaptureThrowCurrent(state, request, now) {
   const mob = state.mobs.get(request.slot);
   return Boolean(mob?.dead && !mob.boss && mob.expiresAt > now &&
+    (!state.shouldThrow || state.shouldThrow(mob)) &&
     state.pending.get(request.requestId)?.identity === identityOf(mob));
+}
+
+function speciesBudget(state, sentOnly = false) {
+  if (typeof state.getThrowKey !== 'function' || typeof state.getMaxDistinctKeys !== 'function') return null;
+  const limit = Math.max(0, Number(state.getMaxDistinctKeys()) || 0);
+  const keys = new Set();
+  for (const pending of state.pending.values()) {
+    if (sentOnly && !pending.sent) continue;
+    // A throw can predate the change from general capture to Chase.
+    const key = pending.throwKey ?? state.getThrowKey(pending.mob);
+    if (key != null) keys.add(key);
+  }
+  return { keys, allows: key => key != null && (keys.has(key) || keys.size < limit) };
+}
+
+function filterAutoCaptureQueue(state, queue, now) {
+  // Goals and weekly progress can change between sends. In-flight throws
+  // count first, then admit queued species in the original dispatch order.
+  const budget = speciesBudget(state, true);
+  const available = availableBalls(state, now, true);
+  return queue.filter(request => {
+    if (available[request.ballId] > 0 && isAutoCaptureThrowCurrent(state, request, now)) {
+      const pending = state.pending.get(request.requestId);
+      const key = budget ? state.getThrowKey(pending.mob) : null;
+      if (!budget || budget.allows(key)) {
+        pending.throwKey = key;
+        budget?.keys.add(key);
+        available[request.ballId]--;
+        return true;
+      }
+    }
+    resolveAutoCaptureThrow(state, request.requestId, false);
+    return false;
+  });
 }
 
 function findAutoCaptureThrowBySlot(state, slot) {
@@ -604,6 +706,7 @@ module.exports = {
   collectAutoCaptureThrows,
   nextAutoCaptureRecheckDelay,
   isAutoCaptureThrowCurrent,
+  filterAutoCaptureQueue,
   findAutoCaptureThrowBySlot,
   markAutoCaptureThrowSent,
   reportAutoCaptureSendResult,

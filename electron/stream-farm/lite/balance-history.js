@@ -15,13 +15,32 @@ const MAX_SAMPLES_PER_CHANNEL = 2016;
 const MAX_CHANNELS_PER_PLATFORM = 60;
 const RATE_WINDOW_MS = 30 * 60_000;
 const COUNTED_WARMUP_MS = 12 * 60_000;
-const RATE_DROP_FALLBACK_MS = 25 * 60_000;
+const RATE_DROP_PAUSE_MS = 25 * 60_000;
 const STALE_BALANCE_MAX_AGE_MS = 60 * 60_000;
 
 const CHANGE_SAMPLE_MIN_INTERVAL_MS = 60_000;
 const MIN_RATE_SPAN_MS = 4 * 60_000;
 const MIN_COUNTED_SPAN_MS = 8 * 60_000;
 const MAX_STEP_GAIN = 600;
+
+function matchesRedemptionDrop(before, after, cost) {
+  return Number.isFinite(before) && Number.isFinite(after) && after <= before - cost * 0.9;
+}
+
+// Earlier histories have only the total. Preserve it when there is no
+// trustworthy breakdown of consecutive confirmed purchases.
+function pendingCostsFor(entry) {
+  const costs = entry.pendingCosts;
+  if (Array.isArray(costs) && costs.every(cost => Number.isSafeInteger(cost) && cost > 0) &&
+      costs.reduce((sum, cost) => sum + cost, 0) === entry.pendingSpend) return costs;
+  return entry.pendingSpend ? [entry.pendingSpend] : [];
+}
+
+function clearPendingSpend(entry) {
+  entry.pendingSpend = 0;
+  entry.pendingSpendAt = 0;
+  delete entry.pendingCosts;
+}
 
 function cleanKey(value) {
   return String(value ?? '').trim();
@@ -142,6 +161,7 @@ function createBalanceHistory({
               samples,
               pendingSpend,
               pendingSpendAt,
+              ...(pendingSpend && { pendingCosts: pendingCostsFor({ pendingSpend, pendingCosts: rawEntry.pendingCosts }) }),
               updatedAt,
             };
           }
@@ -294,20 +314,19 @@ function createBalanceHistory({
       created = true;
     }
 
-    let mutated = pruneEntrySamples(entry, sampleAt);
     const samples = entry.samples;
+    if (samples.length && sampleAt < samples[samples.length - 1][0]) return false;
+    let mutated = pruneEntrySamples(entry, sampleAt);
 
     if (entry.pendingSpend > 0 && entry.pendingSpendAt > 0 && (sampleAt - entry.pendingSpendAt) > STALE_BALANCE_MAX_AGE_MS) {
-      entry.pendingSpend = 0;
-      entry.pendingSpendAt = 0;
+      clearPendingSpend(entry);
       mutated = true;
     }
 
     let recorded = false;
     if (samples.length === 0) {
       // Without a prior baseline sample there is no pre-spend balance to diff against.
-      entry.pendingSpend = 0;
-      entry.pendingSpendAt = 0;
+      clearPendingSpend(entry);
       samples.push([sampleAt, roundedBalance, 0]);
       recorded = true;
     } else {
@@ -316,31 +335,34 @@ function createBalanceHistory({
       const lastBalance = last[1];
       const elapsed = sampleAt - lastAt;
       const balanceChanged = roundedBalance !== lastBalance;
-      const hasPendingSpend = entry.pendingSpend > 0;
+      // Earnings can arrive before a debit. Settle only the purchases
+      // accounted for by this drop, in confirmation order.
+      let spentOffset = 0;
+      if (entry.pendingSpend > 0 && sampleAt >= entry.pendingSpendAt && roundedBalance < lastBalance) {
+        const costs = pendingCostsFor(entry);
+        let settled = 0;
+        for (const cost of costs) {
+          if (!matchesRedemptionDrop(lastBalance - spentOffset, roundedBalance, cost)) break;
+          spentOffset += cost;
+          settled += 1;
+        }
+        if (spentOffset === entry.pendingSpend) {
+          clearPendingSpend(entry);
+        } else if (spentOffset > 0) {
+          entry.pendingSpend -= spentOffset;
+          entry.pendingCosts = costs.slice(settled);
+        }
+      }
 
       const shouldRecord = (
         force === true ||
         elapsed >= SAMPLE_INTERVAL_MS ||
         (balanceChanged && elapsed >= CHANGE_SAMPLE_MIN_INTERVAL_MS) ||
-        (balanceChanged && hasPendingSpend)
+        spentOffset > 0
       );
 
       if (shouldRecord) {
-        const shouldFoldSpend = hasPendingSpend && (balanceChanged || elapsed >= CHANGE_SAMPLE_MIN_INTERVAL_MS);
-        const spentOffset = shouldFoldSpend ? entry.pendingSpend : 0;
-        if (shouldFoldSpend) {
-          entry.pendingSpend = 0;
-          entry.pendingSpendAt = 0;
-        }
-
-        if (balanceChanged && hasPendingSpend && sampleAt <= lastAt) {
-          samples.push([lastAt, roundedBalance, spentOffset]);
-        } else {
-          samples.push([sampleAt, roundedBalance, spentOffset]);
-          if (sampleAt < lastAt) {
-            samples.sort((left, right) => left[0] - right[0]);
-          }
-        }
+        samples.push([sampleAt, roundedBalance, spentOffset]);
 
         if (samples.length > MAX_SAMPLES_PER_CHANNEL) {
           samples.splice(0, samples.length - MAX_SAMPLES_PER_CHANNEL);
@@ -358,7 +380,7 @@ function createBalanceHistory({
     return recorded;
   }
 
-  function recordSpend(slotId, platform, login, cost, at = now()) {
+  function recordSpend(slotId, platform, login, cost, at = now(), { submittedAt, balanceBefore, priorSpend = 0 } = {}) {
     const channel = cleanLogin(login);
     const amount = Math.max(0, Math.round(Number(cost) || 0));
     if (!channel || amount <= 0) return false;
@@ -380,10 +402,20 @@ function createBalanceHistory({
     }
 
     if (entry.pendingSpend > 0 && entry.pendingSpendAt > 0 && (spendAt - entry.pendingSpendAt) > STALE_BALANCE_MAX_AGE_MS) {
-      entry.pendingSpend = 0;
+      clearPendingSpend(entry);
     }
-    entry.pendingSpend = (entry.pendingSpend || 0) + amount;
-    entry.pendingSpendAt = spendAt;
+    // A single reading can cover an older confirmed debit and this reward.
+    // balanceBefore already excludes the older purchase.
+    const observed = Number.isFinite(submittedAt) &&
+      entry.samples.find(([time, value, offset]) => time >= submittedAt && time <= spendAt &&
+        offset <= priorSpend && matchesRedemptionDrop(balanceBefore, value, amount));
+    if (observed) {
+      observed[2] += amount;
+    } else {
+      if (entry.pendingSpend) entry.pendingCosts = [...pendingCostsFor(entry), amount];
+      entry.pendingSpend = (entry.pendingSpend || 0) + amount;
+      entry.pendingSpendAt = spendAt;
+    }
     entry.updatedAt = Math.max(entry.updatedAt || 0, spendAt);
 
     if (created) {
@@ -391,6 +423,12 @@ function createBalanceHistory({
     }
     scheduleSave();
     return true;
+  }
+
+  function getPendingSpend(slotId, platform, login, at = now()) {
+    const entry = platformMapFor(slotId, platform)?.[cleanLogin(login)];
+    if (!entry?.pendingSpend || at - entry.pendingSpendAt > STALE_BALANCE_MAX_AGE_MS) return 0;
+    return entry.pendingSpend;
   }
 
   function getSamples(slotId, platform, login) {
@@ -448,27 +486,13 @@ function createBalanceHistory({
       watchAt !== null ? watchAt - SAMPLE_INTERVAL_MS : -Infinity,
     );
 
-    let windowSamples;
-    if (watchAt !== null && watchAt > windowStart) {
-      const inSession = eligible.filter((sample) => sample[0] >= watchAt);
-      if (inSession.length > 0) {
-        const baseline = findMostRecentBefore(eligible, watchAt);
-        windowSamples = baseline && baseline[0] >= minBaselineAt
-          ? [baseline, ...inSession]
-          : inSession;
-      } else {
-        windowSamples = [];
-      }
-    } else {
-      const inWindow = eligible.filter((sample) => sample[0] >= windowStart);
-      if (inWindow.length > 0 && inWindow[0][0] > windowStart) {
-        const baseline = findMostRecentBefore(eligible, windowStart);
-        windowSamples = baseline && baseline[0] >= minBaselineAt
-          ? [baseline, ...inWindow]
-          : inWindow;
-      } else {
-        windowSamples = inWindow;
-      }
+    // A reading at the boundary is already the baseline. Adding one before
+    // it would count earnings from the previous watch and lengthen the rate.
+    const start = Math.max(windowStart, watchAt ?? -Infinity);
+    const windowSamples = eligible.filter(sample => sample[0] >= start);
+    if (windowSamples.length && windowSamples[0][0] > start) {
+      const baseline = findMostRecentBefore(eligible, start);
+      if (baseline && baseline[0] >= minBaselineAt) windowSamples.unshift(baseline);
     }
 
     let gainedWindow = 0;
@@ -506,20 +530,20 @@ function createBalanceHistory({
     };
   }
 
-  function shouldTriggerRateDropFallback(slotId, platform, watchedStreams, { now: currentNow = now() } = {}) {
+  function shouldPauseForRateDrop(slotId, platform, watchedStreams, { now: currentNow = now() } = {}) {
     if (!Array.isArray(watchedStreams) || !watchedStreams.length) return false;
     const evalNow = Number.isFinite(Number(currentNow)) ? Math.round(Number(currentNow)) : Math.round(now());
     const qualifying = watchedStreams.filter((stream) => {
       if (!stream || stream.live !== true || !cleanLogin(stream.login)) return false;
       const watchAt = Number(stream.watchingSince);
-      return Number.isFinite(watchAt) && watchAt > 0 && (evalNow - watchAt) >= RATE_DROP_FALLBACK_MS;
+      return Number.isFinite(watchAt) && watchAt > 0 && (evalNow - watchAt) >= RATE_DROP_PAUSE_MS;
     });
     if (!qualifying.length) return false;
     return qualifying.every((stream) => (
       getChannelMetrics(slotId, platform, stream.login, {
         now: evalNow,
         watchingSince: stream.watchingSince,
-        windowMs: RATE_DROP_FALLBACK_MS,
+        windowMs: RATE_DROP_PAUSE_MS,
       }).counted === false
     ));
   }
@@ -527,8 +551,9 @@ function createBalanceHistory({
   return {
     recordBalance,
     recordSpend,
+    getPendingSpend,
     getChannelMetrics,
-    shouldTriggerRateDropFallback,
+    shouldPauseForRateDrop,
     getSamples,
     flush,
     dispose,
@@ -543,7 +568,9 @@ module.exports = {
   MAX_CHANNELS_PER_PLATFORM,
   RATE_WINDOW_MS,
   COUNTED_WARMUP_MS,
-  RATE_DROP_FALLBACK_MS,
+  RATE_DROP_PAUSE_MS,
   STALE_BALANCE_MAX_AGE_MS,
+  MAX_STEP_GAIN,
+  matchesRedemptionDrop,
   createBalanceHistory,
 };

@@ -35,7 +35,7 @@
     const root = getRoot(docOverride);
     if (!root) return 'lookout';
     const next = normalizeTheme(theme ?? activeState.getTheme?.());
-    root.dataset.theme = next;
+    if (root.dataset.theme !== next) root.dataset.theme = next;
     return next;
   }
 
@@ -43,7 +43,7 @@
     const root = getRoot(docOverride);
     if (!root) return 'full';
     const next = normalizeMotionMode(mode ?? activeState.getMotionMode?.());
-    root.dataset.motion = next;
+    if (root.dataset.motion !== next) root.dataset.motion = next;
     return next;
   }
 
@@ -52,7 +52,7 @@
     if (!root) return 'preview';
     const raw = platform ?? activeState.getPlatform?.();
     const next = typeof raw === 'string' && raw.trim() ? raw.trim() : 'preview';
-    root.dataset.platform = next;
+    if (root.dataset.platform !== next) root.dataset.platform = next;
     return next;
   }
 

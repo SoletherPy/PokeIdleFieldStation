@@ -107,8 +107,8 @@ function formatTrayTooltip({ labels = {}, activeCount = 0, totalSlots = 4, total
     : 'active';
   const active = Math.max(0, Math.round(Number(activeCount) || 0));
   const total = Math.max(0, Math.round(Number(totalSlots) || 0));
-  const mb = Math.max(0, Math.round(Number(totalMB) || 0));
-  return `${title} — ${active}/${total} ${activeWord} · ${mb} MB`;
+  const memory = Number.isFinite(totalMB) ? ` · ${Math.max(0, Math.round(totalMB))} MB` : '';
+  return `${title} — ${active}/${total} ${activeWord}${memory}`;
 }
 
 function createTrayController({
@@ -182,6 +182,10 @@ function createTrayController({
     });
   }
 
+  // Layout changes and telemetry call update frequently. Only the tooltip depends
+  // on the live counters. Keep the native menu intact until a label changes.
+  let menuLabels = null;
+  let lastTooltip = null;
   function update({ labels = {}, activeCount = 0, totalSlots = 4, totalMB = 0 } = {}) {
     if (!tray || tray.isDestroyed?.()) return;
 
@@ -195,7 +199,8 @@ function createTrayController({
       quit: labels.quit || 'Quit',
     };
 
-    if (Menu && typeof Menu.buildFromTemplate === 'function' && typeof tray.setContextMenu === 'function') {
+    if (Menu && typeof Menu.buildFromTemplate === 'function' && typeof tray.setContextMenu === 'function' &&
+        (!menuLabels || Object.keys(text).some(key => text[key] !== menuLabels[key]))) {
       const template = [
         { label: text.showHide, click: () => onToggleWindow?.() },
         { type: 'separator' },
@@ -209,10 +214,15 @@ function createTrayController({
         { label: text.quit, click: () => onQuit?.() },
       ];
       tray.setContextMenu(Menu.buildFromTemplate(template));
+      menuLabels = text;
     }
 
     if (typeof tray.setToolTip === 'function') {
-      tray.setToolTip(formatTrayTooltip({ labels, activeCount, totalSlots, totalMB }));
+      const tooltip = formatTrayTooltip({ labels, activeCount, totalSlots, totalMB });
+      if (tooltip !== lastTooltip) {
+        tray.setToolTip(tooltip);
+        lastTooltip = tooltip;
+      }
     }
   }
 

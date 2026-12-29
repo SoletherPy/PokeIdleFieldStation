@@ -20,9 +20,9 @@ No. It unloads the renderer while preserving the account partition on disk.
 
 **Balanced** is the default for a typical desktop. Choose **Ultra Eco** for low-memory or background farming and **Performance** for visual responsiveness or a strong desktop.
 
-## Which Stream Farm mode should I use?
+## How do I check a Stream Farm account?
 
-Lite is the default and recommended for memory efficiency. Browser mode is useful for manual sign-in, platform inspection, or automatic Lite fallback.
+Choose **Check account** or **Sign in** under the corresponding platform. Return to Stream Farm to close the viewer and refresh that watcher.
 
 ## Does Lite use one browser per stream?
 
@@ -30,7 +30,7 @@ No. Lite uses one lightweight same-origin worker per active account/platform and
 
 ## Why does a channel show "Not counted"?
 
-The platform may not credit watch time for that player, the stream page may not confirm live playback, or Twitch/Kick may have changed counting behavior. Field Station may rotate channels or rely on fallback.
+The platform has not credited points during the measured interval. Check your login and the channel limits. After 25 minutes without points on qualifying live channels the watcher pauses until you choose **Retry**.
 
 ## Can Route Scout control the game?
 

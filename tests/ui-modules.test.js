@@ -361,6 +361,7 @@ test('shortcuts.js matches platform modifiers, blocks reload, ignores text input
   const beforeCount = triggered.length;
   const evInInput = doc.dispatchEvent({ type: 'keydown', key: 'g', ctrlKey: true, target: inputTarget });
   assert.equal(evInInput.defaultPrevented, false);
+  doc.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: true, target: inputTarget });
   assert.equal(triggered.length, beforeCount);
 
   doc.dispatchEvent({ type: 'keydown', key: 'Escape', target: inputTarget });
@@ -444,6 +445,255 @@ test('command-palette.js filters, scores, navigates with keyboard, and executes 
   palette.destroy();
 });
 
+test('Command Palette ignores a delayed close after reopen and Enter during text composition', () => {
+  const { commandPalette } = loadModuleInVm('command-palette.js');
+  const doc = createMockDocument();
+  const dialogEl = doc.createElement('dialog');
+  const inputEl = doc.createElement('input');
+  const listEl = doc.createElement('ul');
+  let executed = 0;
+  const palette = commandPalette.init({
+    dialogEl, inputEl, listEl,
+    getCommands: () => [{ id: 'hibernate', title: 'Hibernate', run: () => executed++ }],
+  });
+  palette.open();
+  palette.close();
+  palette.open();
+  dialogEl.dispatchEvent({ type: 'close' });
+  const expanded = inputEl.getAttribute('aria-expanded');
+  inputEl.dispatchEvent({ type: 'keydown', key: 'Enter', isComposing: true });
+  assert.deepEqual([expanded, executed, palette.isOpen()], ['true', 0, true]);
+  inputEl.dispatchEvent({ type: 'keydown', key: 'Enter' });
+  assert.equal(executed, 1);
+  palette.destroy();
+});
+
+test('Resource Monitor ignores late polls and disk reads across close and reopen', async () => {
+  const { resourceMonitor } = loadModuleInVm('resource-monitor.js');
+  const doc = createMockDocument();
+  const dialogEl = doc.createElement('dialog');
+  const totalRamEl = doc.createElement('strong');
+  const reports = [];
+  const oldPoll = Promise.withResolvers();
+  const oldDiskRead = Promise.withResolvers();
+  let totalMB = 100;
+  const monitor = resourceMonitor.init({
+    dialogEl, totalRamEl, pollIntervalMs: 0,
+    client: {
+      getDiagnostics: () => totalMB === 200 ? oldPoll.promise : { memory: { totalMB } },
+      getStorageUsage: () => totalMB === 200 ? oldDiskRead.promise : { totalBytes: totalMB },
+    },
+    onDiagnostics: diag => reports.push(diag.memory.totalMB),
+  });
+  await monitor.open();
+  totalMB = 200;
+  const poll = monitor.refreshDiagnostics();
+  const diskRead = monitor.refreshStorage();
+  dialogEl.close();
+  totalMB = 300;
+  await monitor.open();
+  oldPoll.resolve({ memory: { totalMB: 200 } });
+  oldDiskRead.resolve({ totalBytes: 200 });
+  await Promise.all([poll, diskRead]);
+  assert.deepEqual(reports, [100, 300]);
+  assert.equal(totalRamEl.textContent, '300 MB');
+  assert.equal(monitor.getLastStorage().totalBytes, 300);
+  monitor.destroy();
+});
+
+test('Resource Monitor survives a deferred close event while awaiting overlay IPC on reopen', async () => {
+  const { resourceMonitor } = loadModuleInVm('resource-monitor.js');
+  const dialogEl = createMockDocument().createElement('dialog');
+  const overlay = Promise.withResolvers();
+  let calls = 0;
+  const monitor = resourceMonitor.init({
+    dialogEl, pollIntervalMs: 0,
+    openDialog: async el => {
+      if (calls) await overlay.promise;
+      el.showModal();
+    },
+    client: {
+      getDiagnostics: () => ({ memory: { totalMB: ++calls } }),
+      getStorageUsage: () => ({ totalBytes: 120 }),
+    },
+  });
+  await monitor.open();
+  monitor.close();
+  const reopening = monitor.open();
+  // Chromium queues the previous dialog's close event until a later frame.
+  dialogEl.dispatchEvent({ type: 'close' });
+  overlay.resolve();
+  await reopening;
+  assert.equal(monitor.isOpen(), true);
+  assert.equal(calls, 2);
+  assert.equal(monitor.getLastDiagnostics().memory.totalMB, 2);
+  monitor.destroy();
+});
+
+test('Resource Monitor ignores actions from a previous opening and clears readings on failed reopen', async () => {
+  const { resourceMonitor } = loadModuleInVm('resource-monitor.js');
+  const doc = createMockDocument();
+  const trim = Promise.withResolvers();
+  const clear = Promise.withResolvers();
+  const totalRamEl = doc.createElement('strong');
+  const storageTotalEl = doc.createElement('span');
+  const toasts = [];
+  let reads = 0;
+  let offline = false;
+  const monitor = resourceMonitor.init({
+    dialogEl: doc.createElement('dialog'), totalRamEl, storageTotalEl, pollIntervalMs: 0,
+    onToast: (...args) => toasts.push(args),
+    client: {
+      trimMemory: () => trim.promise, clearAllCaches: () => clear.promise,
+      getDiagnostics: async () => { reads++; if (offline) throw Error('offline'); return { memory: { totalMB: 321 } }; },
+      getStorageUsage: async () => { reads++; if (offline) throw Error('offline'); return { totalBytes: 123 }; },
+    },
+  });
+  await monitor.open();
+  const actions = [monitor.trimMemory(), monitor.clearAllCaches()];
+  monitor.close();
+  offline = true;
+  await monitor.open();
+  trim.resolve({ freedMB: 50 });
+  clear.resolve({ ok: true });
+  await Promise.all(actions);
+  assert.equal(reads, 4, 'late actions issued requests in the new dialog');
+  assert.equal(toasts.length, 0);
+  assert.equal(totalRamEl.textContent, '—');
+  assert.equal(storageTotalEl.textContent, '—');
+  assert.equal(monitor.getLastStorage(), null);
+  monitor.destroy();
+});
+
+test('Resource Monitor suspends hidden polls and refreshes once on restore without reviving old reads', async () => {
+  const timers = new Set();
+  const { resourceMonitor } = loadModuleInVm('resource-monitor.js', {
+    setInterval(callback) { timers.add(callback); return callback; },
+    clearInterval(callback) { timers.delete(callback); },
+  });
+  const doc = createMockDocument();
+  const visibility = hidden => {
+    doc.hidden = hidden;
+    doc.dispatchEvent({ type: 'visibilitychange' });
+  };
+  let reads = 0;
+  const delayed = Promise.withResolvers();
+  const monitor = resourceMonitor.init({
+    dialogEl: doc.createElement('dialog'),
+    client: { getDiagnostics: () => ++reads === 2 ? delayed.promise : { memory: { totalMB: reads } } },
+  });
+  await monitor.open();
+  const [poll] = timers;
+  const old = poll();
+  visibility(true);
+  assert.equal(timers.size, 0);
+  visibility(false);
+  visibility(false);
+  assert.equal(timers.size, 1);
+  assert.equal(reads, 3);
+  delayed.resolve({ memory: { totalMB: 2 } });
+  await old;
+  assert.equal(monitor.getLastDiagnostics().memory.totalMB, 3);
+  visibility(true);
+  monitor.close();
+  visibility(false);
+  assert.equal(timers.size, 0);
+  assert.equal(reads, 3);
+  await monitor.open();
+  assert.equal(timers.size, 1);
+  visibility(true);
+  monitor.destroy();
+  visibility(false);
+  assert.equal(timers.size, 0);
+  assert.equal(reads, 4);
+});
+
+test('Resource Monitor cannot restart polling after closing during the initial read', async () => {
+  const timers = new Set();
+  const { resourceMonitor } = loadModuleInVm('resource-monitor.js', {
+    setInterval(callback) { timers.add(callback); return callback; },
+    clearInterval(callback) { timers.delete(callback); },
+  });
+  const firstRead = Promise.withResolvers();
+  const monitor = resourceMonitor.init({
+    dialogEl: createMockDocument().createElement('dialog'),
+    client: { getDiagnostics: () => firstRead.promise },
+  });
+  const opening = monitor.open();
+  monitor.close();
+  firstRead.resolve({ memory: { totalMB: 128 } });
+  await opening;
+  assert.equal(timers.size, 0);
+  assert.equal(monitor.getLastDiagnostics(), null);
+  await monitor.open();
+  assert.equal(timers.size, 1);
+  monitor.destroy();
+  assert.equal(timers.size, 0);
+});
+
+test('monitor does not invent totals, partial stream sums, history or trim savings', async () => {
+  const doc = createMockDocument();
+  const { resourceMonitor } = loadModuleInVm('resource-monitor.js', { window: {} });
+  const els = Object.fromEntries(['totalRamEl', 'ramBarEl', 'ramLegendEl', 'sparklineEl', 'processesBodyEl',
+    'streamsBodyEl', 'storageBodyEl', 'storageTotalEl'].map(key => [key, doc.createElement('div')]));
+  let samples, bar, feedback;
+  const diag = {
+    memory: { totalMB: null, streamsMB: null, slotsMB: 0, history: [{ totalMB: null }, { totalMB: 57 }] },
+    processes: [
+      { platform: 'kick', mode: 'lite', memoryMB: 12, cpuPercent: 0.1 },
+      { platform: 'kick', mode: 'lite', memoryMB: null, cpuPercent: null },
+    ],
+  };
+  const monitor = resourceMonitor.init({
+    ...els,
+    client: { getDiagnostics: () => diag, trimMemory: () => ({ beforeMB: 50, afterMB: null, freedMB: null }) },
+    sparkline: {
+      renderSparkline: (_, values) => { samples = Array.from(values); },
+      renderStackedBar: (_, segments) => { bar = segments; },
+    },
+    onToast: msg => { feedback = msg; },
+  });
+  await monitor.trimMemory();
+  assert.equal(els.totalRamEl.textContent, '—');
+  assert.match(els.ramLegendEl.innerHTML, /Sessions<\/span><strong>0 MB/);
+  assert.match(els.ramLegendEl.innerHTML, /Stream Farm<\/span><strong>—/);
+  assert.equal(bar.length, 0);
+  assert.deepEqual(samples, [57]);
+  assert.doesNotMatch(els.streamsBodyEl.innerHTML, /12 MB|0\.1%/);
+  assert.doesNotMatch(feedback, /0 MB freed|→ 0 MB/);
+  monitor.renderAll({ memory: {}, slots: { main: { status: 'running' } } }, {
+    bySlot: { main: { totalBytes: null, cacheBytes: null }, 'farm-1': { totalBytes: 0, cacheBytes: 0 } },
+  });
+  assert.doesNotMatch(els.processesBodyEl.innerHTML, /0 MB|hibernated/);
+  assert.match(els.storageBodyEl.innerHTML, /0 B/);
+  assert.doesNotMatch(els.storageTotalEl.textContent, /Cache: 0 B/);
+  monitor.renderAll({ streams: [{ platform: 'kick' }] });
+  assert.doesNotMatch(els.streamsBodyEl.innerHTML, /0 MB|>0</);
+  monitor.destroy();
+});
+
+test('monitor identifies each stream process and keeps invalid storage readings separate from zero', () => {
+  const doc = createMockDocument();
+  const { resourceMonitor } = loadModuleInVm('resource-monitor.js', { window: {} });
+  const processesBodyEl = doc.createElement('tbody');
+  const storageBodyEl = doc.createElement('tbody');
+  const storageTotalEl = doc.createElement('span');
+  const monitor = resourceMonitor.init({
+    processesBodyEl, storageBodyEl, storageTotalEl,
+    t: key => ({ 'diagnostics.stream.viewer': 'Account viewer', 'diagnostics.stream.broker': 'Rewards page' })[key],
+  });
+  monitor.renderAll({ processes: ['viewer', 'broker'].map((mode, i) => ({
+    pid: 24 + i, role: 'stream', mode, platform: 'kick', slotId: 'main',
+  })) }, {
+    cacheBytes: NaN, logsBytes: Infinity, telemetryBytes: 'missing',
+    bySlot: { main: { cacheBytes: NaN, totalBytes: 4242 }, 'farm-1': { cacheBytes: 0, totalBytes: 256 } },
+  });
+  assert.doesNotMatch(storageTotalEl.textContent, /0 B|Infinity|NaN/);
+  assert.equal(storageBodyEl.innerHTML.match(/>0 B</g)?.length, 1);
+  assert.match(processesBodyEl.innerHTML, /Kick[\s\S]*Account viewer[\s\S]*24[\s\S]*Kick[\s\S]*Rewards page[\s\S]*25/);
+  monitor.destroy();
+});
+
 test('resource-monitor.js fetches diagnostics and storage, updates sparkline/stacked bar, and wires Trim/Clear', async () => {
   const doc = createMockDocument();
   const win = {};
@@ -485,7 +735,8 @@ test('resource-monitor.js fetches diagnostics and storage, updates sparkline/sta
           { pid: 1001, type: 'Browser', role: 'shell', memoryMB: 50, cpuPercent: 0.5 },
           { pid: 1002, type: 'GPU', role: 'gpu', memoryMB: 60, cpuPercent: 1.2 },
           { pid: 1003, type: 'Tab', slotId: 'main', memoryMB: 180, cpuPercent: 4.0 },
-          { pid: 1004, type: 'Worker', platform: 'twitch', mode: 'lite', memoryMB: 90, cpuPercent: 0.8 },
+          { pid: 1004, type: 'Worker', platform: 'twitch', mode: 'lite', memoryMB: 22, cpuPercent: 0.8 },
+          { pid: 1005, type: 'Tab', platform: 'twitch', mode: 'broker', memoryMB: 68, cpuPercent: 0.3 },
         ],
       };
     },
@@ -537,6 +788,8 @@ test('resource-monitor.js fetches diagnostics and storage, updates sparkline/sta
   assert.equal(ramBarEl.children.length, 5);
   assert.match(processesBodyEl.innerHTML, /1003/);
   assert.match(streamsBodyEl.innerHTML, /Twitch/);
+  assert.match(streamsBodyEl.innerHTML, /lite[\s\S]*22 MB/);
+  assert.match(streamsBodyEl.innerHTML, /broker[\s\S]*68 MB/);
   assert.match(storageBodyEl.innerHTML, /Main/);
   assert.match(storageTotalEl.textContent, /Logs/);
 

@@ -13,18 +13,13 @@ The dashboard combines session controls and live information:
 - **Start all sessions** — starts Main and all three farms.
 - **Hibernate farms** — unloads idle farm renderers while keeping logins on disk.
 
-Account cards show telemetry when the game is active, including XP progress and small automation badges.
+On each connected account, **Trainer XP** appears above **Pokémon XP**. Each percentage tracks the current level. Hover over a bar for its exact values. A bar disappears if that reading is missing and returns when the game supplies it. A new level can start at 0%.
+
+**Waiting for game data** means the game page is open but Field Station is waiting for a fresh reading. An exclamation mark beside **Stream Farm** means a platform needs attention, even if another channel is earning points. Hover over the entry for the account and platform, or open it to find the affected row.
 
 ## Account tabs
 
-Use the left sidebar to open:
-
-- one of the four account tabs;
-- the dashboard;
-- the `2×2` Grid;
-- Automation;
-- Stream Farm;
-- Settings.
+The sidebar opens Dashboard, Grid, Automation, Market, Stream Farm, Settings and the four account tabs. At compact widths, use Tab to reveal the name of each destination. Check the account name on the quick controls before acting in Grid.
 
 Opening an account simply changes the active shell view. Its partition remains persistent.
 
@@ -38,7 +33,7 @@ Opening an account simply changes the active shell view. Its partition remains p
 | `Focus` | One selected account receives the main pane and the rest form a strip or compact view. |
 | `1×2` | Places two selected account panes side by side. |
 
-Each pane can be opened in a full tab, started, or hibernated without changing the other panes. Grid-specific controls can be used to select the focused slot or 1×2 pair.
+Choose the layout in the Grid toolbar. Select the large account in **Focus** or the two accounts in **1×2**. Each pane can be opened in a full tab, started or hibernated without changing the other panes.
 
 ## Instant navigation
 

@@ -40,16 +40,16 @@ The system tray includes the active-account state and quick actions. OS shutdown
 
 ## Notifications
 
-Notifications can be enabled per category once desktop notifications are turned on:
+Turn on desktop notifications and choose which alerts you want to receive.
 
-- slot crash or load failure;
-- unrecoverable Stream Farm popups or security challenges blocking automation (enabled by default; safe cookie banners, mature-content gates, and onboarding modals are dismissed automatically without alerting, while unrecoverable challenges alert with retry backoff);
-- Stream Farm sign-out or challenge fallback alerts;
-- low restock funds;
-- update ready;
-- passive shiny catch alerts (opt-in).
+- Repeated crashes that pause automatic recovery
+- Stream Farm popups or verification prompts that require your attention
+- Stream Farm sign-out or challenge alerts
+- Insufficient gold for a basic Revive or missing item data
+- An update ready to install
+- Shiny catches, if you opt in
 
-Notification clicks route to the affected account or relevant page. Categories include cooldowns to avoid repeated alerts.
+Alerts use the language selected in Field Station. A crash alert takes you to **Reload Session** on the affected account. A restock warning selects the account in **Automation**. A Stream Farm alert takes you to the account and platform that need attention. Opening the alert leaves the decision to sign in or change a setting to you. Categories have cooldowns to limit repeated alerts.
 
 ## Account storage
 

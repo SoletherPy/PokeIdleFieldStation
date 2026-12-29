@@ -20,6 +20,7 @@ function streamPageProbe(options) {
     liveSignal: null,
     offlineSignal: false,
     balance: null,
+    balanceStep: 1,
     balanceText: null,
     hasPointsButton: false,
     clicks: [],
@@ -349,7 +350,11 @@ function streamPageProbe(options) {
         : digits.replace(/[.,]/g, '');
     }
     const number = Number(digits);
-    return Number.isFinite(number) ? Math.round(number * multiplier) : null;
+    if (!Number.isFinite(number)) return null;
+    // A compact label such as 10.3K changes in steps of 100 points.
+    const places = digits.split('.')[1]?.length || 0;
+    result.balanceStep = Math.max(1, multiplier / 10 ** places);
+    return Math.round(number * multiplier);
   };
 
   const existingStyle = document.getElementById('field-station-stream-farm-style');

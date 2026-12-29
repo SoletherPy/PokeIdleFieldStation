@@ -8,7 +8,9 @@ Sono disponibili quattro temi: Lookout, Midnight OLED, Pine High Contrast e Ambe
 
 ## Barra di sistema e notifiche
 
-Puoi ridurre a icona nella barra di sistema, restare in esecuzione dopo la chiusura e abilitare le notifiche desktop per categoria: blocchi o errori di caricamento degli slot, popup o sfide di sicurezza non risolvibili che bloccano Farm Dirette (i banner dei cookie, gli avvisi per contenuti maturi e i modali di benvenuto vengono chiusi automaticamente, mentre i blocchi di sicurezza inviano un avviso con backoff progressivo), disconnessioni nelle dirette, fondi bassi per rifornimento, aggiornamenti pronti e catture di Pokémon Shiny.
+Puoi ridurre l'app a icona nell'area di notifica o mantenerla in esecuzione quando chiudi la finestra. Attiva le notifiche desktop e scegli le categorie. Sono disponibili avvisi per arresti ripetuti, blocchi della piattaforma, disconnessioni, fondi insufficienti per i rifornimenti, aggiornamenti pronti e catture Shiny.
+
+Gli avvisi usano la lingua scelta in Field Station. Quando il ripristino automatico viene sospeso, l'avviso porta a **Ricarica Sessione** per l'account interessato. Un avviso di rifornimento seleziona l'account in **Automazione**. In **Farm Dirette** l'avviso porta all'account e alla piattaforma che richiedono attenzione. Se viene richiesta una verifica, completala lì.
 
 ## Archiviazione
 

@@ -10,20 +10,20 @@ Usa **Ricarica sessione**, verifica l'URL ufficiale e completa il login nell'acc
 
 ## Sono disconnesso
 
-Accedi separatamente in ogni tab. Twitch/Kick richiede l'accesso dentro la partizione dell'account corrispondente e il pulsante **Show stream**.
+Accedi separatamente in ogni tab. Twitch/Kick richiede l'accesso dentro la partizione dell'account corrispondente e il pulsante **Accedi**.
 
 ## Memoria alta
 
 1. Seleziona Balanced o Ultra Eco.
 2. Ibera le farm inutilizzate.
-3. Usa Lite per Stream Farm.
+3. Riduci il limite di canali in Farm dirette.
 4. Apri Resource Monitor e usa **Trim RAM now**.
 5. Riduci il limite dei canali.
 6. Attiva RAM Guard.
 
 ## Stream Not live o Signed out
 
-**Not live** significa che la pagina o la playlist HLS non ha confermato lo stato live. **Signed out** richiede l'accesso dalla finestra stream. Una sfida anti-bot può far passare automaticamente Lite a Browser.
+Se la piattaforma non conferma la diretta, Farm dirette cerca un altro canale. Per disconnessioni o verifiche seleziona **Accedi**. In caso di arresti ripetuti o di 25 minuti senza punti usa **Riprova**.
 
 ## Aggiornamenti
 
